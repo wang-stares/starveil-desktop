@@ -1,0 +1,214 @@
+import { invoke, convertFileSrc, isTauri } from "@tauri-apps/api/core";
+import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+import { appDataDir } from "@tauri-apps/api/path";
+import type { ExportOptions, ExportResult, FfmpegStatus, Project, RecordRequest, SourceList } from "./types";
+import { DEMO_PROJECT, DEMO_SOURCES } from "./demo";
+import { normalizeProject } from "./edit";
+import { newId } from "./scene";
+
+export const IS_TAURI = isTauri();
+
+export interface ExportProgress {
+  percent: number;
+  stage: string;
+  message?: string;
+}
+
+export interface RecordingEvent {
+  kind: "click" | "marker" | "error" | "state" | "paused";
+  count?: number;
+  t?: number;
+  message?: string;
+  paused?: boolean;
+}
+
+let cachedDataDir: string | null = null;
+async function dataDir() {
+  if (!cachedDataDir) cachedDataDir = await appDataDir();
+  return cachedDataDir;
+}
+
+function browserSavedProjects(): Project[] {
+  try {
+    const raw = localStorage.getItem("starveil.browser.projects");
+    if (!raw) return [];
+    const arr = JSON.parse(raw) as Project[];
+    return Array.isArray(arr) ? arr.map(normalizeProject) : [];
+  } catch {
+    return [];
+  }
+}
+
+function browserSaveProject(project: Project) {
+  const list = browserSavedProjects().filter((p) => p.id !== project.id);
+  list.unshift(project);
+  localStorage.setItem("starveil.browser.projects", JSON.stringify(list.slice(0, 20)));
+}
+
+function cloneDemo(name: string): Project {
+  return normalizeProject({
+    ...structuredClone(DEMO_PROJECT),
+    id: newId("prj"),
+    name,
+    createdAt: new Date().toISOString(),
+    updatedAt: new Date().toISOString(),
+  });
+}
+
+export const api = {
+  mode: IS_TAURI ? ("tauri" as const) : ("browser" as const),
+
+  async listSources(): Promise<SourceList> {
+    if (!IS_TAURI) return DEMO_SOURCES;
+    return invoke<SourceList>("list_sources");
+  },
+
+  async getFfmpeg(): Promise<FfmpegStatus> {
+    if (!IS_TAURI) return { ok: true, path: "demo", version: "演示模式 · 浏览器内置" };
+    return invoke<FfmpegStatus>("get_ffmpeg");
+  },
+
+  async listProjects(): Promise<Project[]> {
+    if (!IS_TAURI) {
+      return [normalizeProject(structuredClone(DEMO_PROJECT)), ...browserSavedProjects()];
+    }
+    const list = await invoke<Project[]>("list_projects");
+    return list.map(normalizeProject);
+  },
+
+  async saveProject(project: Project): Promise<void> {
+    if (!IS_TAURI) {
+      browserSaveProject(project);
+      return;
+    }
+    await invoke("save_project", { project });
+  },
+
+  async deleteProject(id: string): Promise<void> {
+    if (!IS_TAURI) {
+      const list = browserSavedProjects().filter((p) => p.id !== id);
+      localStorage.setItem("starveil.browser.projects", JSON.stringify(list));
+      return;
+    }
+    await invoke("delete_project", { id });
+  },
+
+  async importVideo(srcPath: string): Promise<Project> {
+    if (!IS_TAURI) return cloneDemo("导入演示 · 星幕三分钟上手");
+    const p = await invoke<Project>("import_video", { srcPath });
+    return normalizeProject(p);
+  },
+
+  async projectVideoUrl(project: Project): Promise<string> {
+    if (!IS_TAURI) return `/demo/${project.asset.file}`;
+    const dir = await dataDir();
+    const path = `${dir}/projects/${project.id}/${project.asset.file}`.replace(/\\/g, "/");
+    return convertFileSrc(path);
+  },
+
+  async startRecording(req: RecordRequest): Promise<{ projectId: string }> {
+    if (!IS_TAURI) {
+      await new Promise((r) => setTimeout(r, 350));
+      return { projectId: "demo-recording" };
+    }
+    return invoke("start_recording", { req });
+  },
+
+  async pauseRecording(paused: boolean): Promise<void> {
+    if (!IS_TAURI) return;
+    await invoke("pause_recording", { paused });
+  },
+
+  async addRecordingMarker(): Promise<void> {
+    if (!IS_TAURI) return;
+    await invoke("add_recording_marker");
+  },
+
+  async stopRecording(): Promise<Project> {
+    if (!IS_TAURI) {
+      await new Promise((r) => setTimeout(r, 500));
+      return cloneDemo("演示录制 · 自动运镜");
+    }
+    const p = await invoke<Project>("stop_recording");
+    return normalizeProject(p);
+  },
+
+  async cancelRecording(): Promise<void> {
+    if (!IS_TAURI) return;
+    await invoke("cancel_recording");
+  },
+
+  async onRecordingEvent(cb: (ev: RecordingEvent) => void): Promise<UnlistenFn> {
+    if (!IS_TAURI) return () => {};
+    return listen<RecordingEvent>("recording:event", (e) => cb(e.payload));
+  },
+
+  async exportProject(project: Project, options: ExportOptions, onProgress: (p: ExportProgress) => void): Promise<ExportResult> {
+    if (!IS_TAURI) {
+      for (let i = 0; i <= 100; i += 4) {
+        await new Promise((r) => setTimeout(r, 40));
+        onProgress({ percent: i, stage: i < 100 ? "合成画面" : "封装完成" });
+      }
+      return { ok: true, path: options.outPath };
+    }
+    let unlisten: UnlistenFn | null = null;
+    try {
+      unlisten = await listen<ExportProgress>("export:progress", (e) => onProgress(e.payload));
+      return await invoke<ExportResult>("export_project", { project, options });
+    } finally {
+      if (unlisten) unlisten();
+    }
+  },
+
+  async cancelExport(): Promise<void> {
+    if (!IS_TAURI) return;
+    await invoke("cancel_export");
+  },
+
+  async pickVideoFile(): Promise<string | null> {
+    if (!IS_TAURI) return "demo";
+    const { open } = await import("@tauri-apps/plugin-dialog");
+    const res = await open({
+      multiple: false,
+      filters: [{ name: "视频文件", extensions: ["mp4", "mov", "mkv", "webm", "m4v"] }],
+    });
+    return typeof res === "string" ? res : null;
+  },
+
+  async pickTextFile(ext: string[]): Promise<string | null> {
+    if (!IS_TAURI) return null;
+    const { open } = await import("@tauri-apps/plugin-dialog");
+    const res = await open({ multiple: false, filters: [{ name: ext.join(" / "), extensions: ext }] });
+    return typeof res === "string" ? res : null;
+  },
+
+  async pickSavePath(defaultName: string, ext: string): Promise<string | null> {
+    if (!IS_TAURI) return `/demo/${defaultName}.${ext}`;
+    const { save } = await import("@tauri-apps/plugin-dialog");
+    const res = await save({ defaultPath: defaultName + "." + ext, filters: [{ name: ext.toUpperCase(), extensions: [ext] }] });
+    return typeof res === "string" ? res : null;
+  },
+
+  async readTextFile(path: string): Promise<string> {
+    return invoke<string>("read_text_file", { path });
+  },
+
+  async writeTextFile(path: string, content: string): Promise<void> {
+    await invoke("write_text_file", { path, content });
+  },
+
+  async revealInFolder(path: string): Promise<void> {
+    if (!IS_TAURI) return;
+    const { revealItemInDir } = await import("@tauri-apps/plugin-opener");
+    await revealItemInDir(path);
+  },
+
+  async openExternal(url: string): Promise<void> {
+    if (!IS_TAURI) {
+      window.open(url, "_blank");
+      return;
+    }
+    const { openUrl } = await import("@tauri-apps/plugin-opener");
+    await openUrl(url);
+  },
+};

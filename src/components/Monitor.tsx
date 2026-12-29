@@ -1,0 +1,367 @@
+import { useEffect, useRef, useState } from "react";
+import { Maximize2, Pause, Play, Repeat, SkipBack, SkipForward, Volume2, VolumeX } from "lucide-react";
+import { useEditor } from "../store/editor";
+import { useMedia } from "../store/media";
+import { api } from "../lib/tauri";
+import { renderStage } from "../lib/compose";
+import { ratioInfo } from "../lib/scene";
+import { clamp, timelineDuration, timelineToSource } from "../lib/zoom";
+import { generateThumbs, getCachedThumbs } from "../lib/thumbs";
+import { fmtTimecode } from "../lib/format";
+
+const SPEEDS = [0.5, 1, 1.5, 2];
+
+export function Monitor() {
+  const project = useEditor((s) => s.project)!;
+  const url = useMedia((s) => s.url);
+  const t = useEditor((s) => s.t);
+  const playing = useEditor((s) => s.playing);
+  const speed = useEditor((s) => s.speed);
+
+  const videoRef = useRef<HTMLVideoElement>(null);
+  const canvasRef = useRef<HTMLCanvasElement>(null);
+  const areaRef = useRef<HTMLDivElement>(null);
+  const internal = useRef(false);
+  const playSeg = useRef(0);
+  const [size, setSize] = useState({ w: 640, h: 360 });
+  const [muted, setMuted] = useState(false);
+  const [volume, setVolume] = useState(0.9);
+  const [loop, setLoop] = useState(false);
+  const [fullscreen, setFullscreen] = useState(false);
+  const ratio = ratioInfo(project.scene.ratio);
+  const total = timelineDuration(project);
+
+  // 载入视频 URL 与缩略图
+  useEffect(() => {
+    let alive = true;
+    useMedia.getState().reset(project.id);
+    useEditor.getState().setPlaying(false);
+    void (async () => {
+      try {
+        const u = await api.projectVideoUrl(project);
+        if (!alive) return;
+        useMedia.getState().setUrl(u);
+        const cached = getCachedThumbs(u, project.asset.duration, 12);
+        if (cached) {
+          useMedia.getState().setThumbs(cached);
+        } else {
+          const thumbs = await generateThumbs(u, project.asset.duration, 12);
+          if (alive) useMedia.getState().setThumbs(thumbs);
+        }
+      } catch {
+        /* 无法加载视频时仍展示背景 */
+      }
+    })();
+    return () => {
+      alive = false;
+    };
+  }, [project.id, project.asset.file, project.asset.duration]);
+
+  // 适配舞台尺寸
+  useEffect(() => {
+    const el = areaRef.current;
+    if (!el) return;
+    const measure = () => {
+      const rect = el.getBoundingClientRect();
+      const a = ratio.value;
+      const maxW = Math.max(120, rect.width);
+      const maxH = Math.max(120, rect.height);
+      let w = Math.min(maxW, maxH * a);
+      let h = w / a;
+      if (h > maxH) {
+        h = maxH;
+        w = h * a;
+      }
+      setSize({ w: Math.round(w), h: Math.round(h) });
+    };
+    measure();
+    const ro = new ResizeObserver(measure);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [ratio.value, fullscreen]);
+
+  useEffect(() => {
+    const v = videoRef.current;
+    if (!v) return;
+    v.volume = volume;
+    v.muted = muted;
+  }, [volume, muted, url]);
+
+  useEffect(() => {
+    const v = videoRef.current;
+    if (v) v.playbackRate = speed;
+  }, [speed, playing, url]);
+
+  // 播放 / 暂停
+  useEffect(() => {
+    const v = videoRef.current;
+    if (!v || !url) return;
+    if (!playing) {
+      v.pause();
+      return;
+    }
+    const st = useEditor.getState();
+    const p = st.project;
+    if (!p) return;
+    const dur = timelineDuration(p);
+    let startT = st.t;
+    if (startT >= dur - 0.03) {
+      startT = 0;
+      internal.current = true;
+      useEditor.setState({ t: 0, revision: st.revision + 1 });
+      internal.current = false;
+    }
+    const hit = timelineToSource(p.segments, startT);
+    if (!hit) {
+      st.setPlaying(false);
+      return;
+    }
+    playSeg.current = hit.index;
+    try {
+      if (Math.abs(v.currentTime - hit.sourceT) > 0.025) v.currentTime = hit.sourceT;
+    } catch {
+      /* noop */
+    }
+    v.playbackRate = st.speed;
+    void v.play().catch(() => useEditor.getState().setPlaying(false));
+  }, [playing, url]);
+
+  // 外部拖动播放头时，让视频跟随
+  useEffect(() => {
+    const unsub = useEditor.subscribe((state, prev) => {
+      if (state.t === prev.t || internal.current) return;
+      const p = state.project;
+      const v = videoRef.current;
+      if (!p || !v) return;
+      const hit = timelineToSource(p.segments, state.t);
+      if (!hit) return;
+      playSeg.current = hit.index;
+      if (Math.abs(v.currentTime - hit.sourceT) > 0.018) {
+        try {
+          v.currentTime = hit.sourceT;
+        } catch {
+          /* noop */
+        }
+      }
+      if (state.playing) {
+        v.playbackRate = state.speed;
+        void v.play().catch(() => {});
+      }
+    });
+    return unsub;
+  }, []);
+
+  // 合成循环
+  useEffect(() => {
+    let raf = 0;
+    let lastKey = "";
+    const loopFn = () => {
+      raf = requestAnimationFrame(loopFn);
+      const st = useEditor.getState();
+      const p = st.project;
+      const v = videoRef.current;
+      const cv = canvasRef.current;
+      if (!p || !cv) return;
+      const ctx = cv.getContext("2d");
+      if (!ctx) return;
+
+      const dpr = Math.min(window.devicePixelRatio || 1, 1.5);
+      const cw = Math.max(640, Math.min(1920, Math.round(size.w * dpr)));
+      const ch = Math.max(360, Math.round(cw / ratioInfo(p.scene.ratio).value));
+      if (cv.width !== cw || cv.height !== ch) {
+        cv.width = cw;
+        cv.height = ch;
+        lastKey = "";
+      }
+
+      // 视频播放 → 成片时间
+      if (st.playing && v && v.readyState >= 2) {
+        let segs = p.segments;
+        let idx = playSeg.current;
+        if (!segs[idx]) {
+          st.setPlaying(false);
+        } else {
+          const seg = segs[idx];
+          if (v.currentTime >= seg.end - 0.018) {
+            if (idx + 1 < segs.length) {
+              playSeg.current = idx + 1;
+              try {
+                v.currentTime = segs[idx + 1].start;
+              } catch {
+                /* noop */
+              }
+            } else if (loop) {
+              playSeg.current = 0;
+              try {
+                v.currentTime = segs[0].start;
+              } catch {
+                /* noop */
+              }
+              void v.play().catch(() => {});
+            } else {
+              internal.current = true;
+              const dur = timelineDuration(p);
+              useEditor.setState({ t: dur, revision: st.revision + 1 });
+              internal.current = false;
+              st.setPlaying(false);
+              v.pause();
+            }
+          } else {
+            let acc = 0;
+            for (let i = 0; i < idx; i++) acc += segs[i].end - segs[i].start;
+            const tt = clamp(acc + (v.currentTime - seg.start), 0, timelineDuration(p));
+            if (Math.abs(tt - st.t) > 0.002) {
+              internal.current = true;
+              useEditor.setState({ t: tt, revision: st.revision + 1 });
+              internal.current = false;
+            }
+          }
+        }
+      }
+
+      const now = useEditor.getState();
+      const key = `${now.revision}|${now.t.toFixed(4)}|${v?.currentTime.toFixed(4)}|${v?.readyState}|${v?.videoWidth}|${cw}`;
+      if (key === lastKey) return;
+      lastKey = key;
+      renderStage(ctx, cw, ch, v && v.readyState >= 2 ? v : null, p, now.t, {
+        selectedCaptionId: now.selectedCaptionId,
+      });
+    };
+    loopFn();
+    return () => cancelAnimationFrame(raf);
+  }, [size.w, size.h, loop]);
+
+  const togglePlay = () => {
+    const st = useEditor.getState();
+    if (!st.playing && st.t >= total - 0.03) st.setT(0);
+    st.setPlaying(!st.playing);
+  };
+
+  const step = (dir: 1 | -1) => {
+    const st = useEditor.getState();
+    st.setPlaying(false);
+    st.stepFrame(dir);
+  };
+
+  const seekTo = (e: React.MouseEvent<HTMLDivElement>) => {
+    const rect = e.currentTarget.getBoundingClientRect();
+    const p = clamp((e.clientX - rect.left) / rect.width, 0, 1);
+    useEditor.getState().setT(p * total);
+  };
+
+  const cycleSpeed = () => {
+    const cur = useEditor.getState().speed;
+    const next = SPEEDS[(SPEEDS.indexOf(cur) + 1) % SPEEDS.length];
+    useEditor.getState().setSpeed(next);
+  };
+
+  return (
+    <div className={`monitor ${fullscreen ? "is-fullscreen" : ""}`}>
+      <div className="monitor-area" ref={areaRef}>
+        <div
+          className="stage-shadow"
+          style={{ width: size.w, height: size.h, background: `linear-gradient(${project.scene.bgAngle}deg, ${project.scene.bgFrom}, ${project.scene.bgTo})` }}
+        >
+          <canvas ref={canvasRef} className="stage-canvas" style={{ width: size.w, height: size.h }} />
+        </div>
+        <div className="stage-badges">
+          <span className="stage-badge mono">{project.scene.ratio}</span>
+          <span className="stage-badge">{fmtTimecode(t, project.asset.fps)}</span>
+        </div>
+        <button
+          type="button"
+          className="stage-full-btn"
+          onClick={() => setFullscreen((v) => !v)}
+          title={fullscreen ? "退出专注看片" : "专注看片"}
+        >
+          <Maximize2 size={14} />
+        </button>
+      </div>
+
+      <div className="transport">
+        <div className="transport-left mono">
+          <span>{fmtTimecode(t, project.asset.fps)}</span>
+          <span className="dim">/ {fmtTimecode(total, project.asset.fps)}</span>
+        </div>
+        <div className="transport-center">
+          <button type="button" className="icon-btn" onClick={() => step(-1)} title="上一帧 ←">
+            <SkipBack size={16} />
+          </button>
+          <button type="button" className="play-btn" onClick={togglePlay} title="播放 / 暂停（空格）">
+            {playing ? <Pause size={18} fill="currentColor" /> : <Play size={18} fill="currentColor" />}
+          </button>
+          <button type="button" className="icon-btn" onClick={() => step(1)} title="下一帧 →">
+            <SkipForward size={16} />
+          </button>
+        </div>
+        <div className="transport-right">
+          <button type="button" className={`speed-btn mono ${speed !== 1 ? "is-active" : ""}`} onClick={cycleSpeed} title="预览倍速">
+            {speed}×
+          </button>
+          <button type="button" className={`icon-btn ${loop ? "is-on" : ""}`} onClick={() => setLoop((v) => !v)} title="循环回看">
+            <Repeat size={15} />
+          </button>
+          <button type="button" className="icon-btn" onClick={() => setMuted((v) => !v)} title="静音">
+            {muted || volume === 0 ? <VolumeX size={15} /> : <Volume2 size={15} />}
+          </button>
+          <input
+            type="range"
+            className="slider slider-volume"
+            min={0}
+            max={1}
+            step={0.01}
+            value={muted ? 0 : volume}
+            onChange={(e) => {
+              setVolume(Number(e.target.value));
+              setMuted(false);
+            }}
+            aria-label="监听音量"
+          />
+        </div>
+      </div>
+
+      <div className="monitor-scrub" onClick={seekTo}>
+        <div className="monitor-scrub-fill" style={{ width: `${total ? (t / total) * 100 : 0}%` }} />
+        {project.clicks
+          .filter((c) => c.enabled)
+          .map((c) => {
+            const hit = timelineToSource(project.segments, c.t);
+            const pos = hit ? ((timelineToSource(project.segments, c.t)?.sourceT ?? 0) / 1) : 0;
+            // 把点击的源时间映射到成片时间
+            let acc = 0;
+            let tl: number | null = null;
+            for (const seg of project.segments) {
+              const len = seg.end - seg.start;
+              if (c.t >= seg.start && c.t <= seg.end) {
+                tl = acc + (c.t - seg.start);
+                break;
+              }
+              acc += len;
+            }
+            if (tl === null) return null;
+            return <span key={c.id} className="scrub-tick" style={{ left: `${(tl / Math.max(total, 0.01)) * 100}%` }} />;
+          })}
+      </div>
+
+      <video
+        ref={videoRef}
+        src={url ?? undefined}
+        className="hidden-media"
+        muted={muted}
+        playsInline
+        preload="auto"
+        onLoadedMetadata={(e) => {
+          const v = e.currentTarget;
+          try {
+            v.currentTime = 0;
+          } catch {
+            /* noop */
+          }
+          useEditor.getState().bumpRevision();
+        }}
+        onLoadedData={() => useEditor.getState().bumpRevision()}
+        onSeeked={() => useEditor.getState().bumpRevision()}
+      />
+    </div>
+  );
+}

@@ -1,0 +1,400 @@
+import { useMemo } from "react";
+import {
+  Captions as CaptionsIcon,
+  Layers,
+  MousePointer2,
+  Palette,
+  Play,
+  RotateCcw,
+  SlidersHorizontal,
+  Sparkles,
+  Trash2,
+} from "lucide-react";
+import { useEditor } from "../store/editor";
+import { BACKGROUNDS, DEFAULT_SCENE, RATIOS } from "../lib/scene";
+import { buildZoomSessions, sourceToTimeline, timelineDuration } from "../lib/zoom";
+import { fmtTimecode } from "../lib/format";
+import { Segmented, Slider, Toggle } from "./ui";
+import type { Ratio } from "../lib/types";
+
+function Section({
+  icon,
+  title,
+  children,
+  hint,
+}: {
+  icon?: React.ReactNode;
+  title: string;
+  children: React.ReactNode;
+  hint?: string;
+}) {
+  return (
+    <section className="insp-section">
+      <div className="insp-section-head">
+        <span className="insp-section-title">
+          {icon}
+          {title}
+        </span>
+        {hint && <span className="insp-section-hint">{hint}</span>}
+      </div>
+      {children}
+    </section>
+  );
+}
+
+function CanvasSection() {
+  const project = useEditor((s) => s.project)!;
+  const scene = project.scene;
+  const mutateScene = (fn: (d: typeof project.scene) => void, coalesce?: string) =>
+    useEditor.getState().mutate((d) => fn(d.scene), { coalesce });
+
+  return (
+    <>
+      <Section icon={<Layers size={14} />} title="画布比例">
+        <div className="ratio-grid">
+          {RATIOS.map((r) => (
+            <button
+              key={r.id}
+              type="button"
+              className={`ratio-chip ${scene.ratio === r.id ? "is-active" : ""}`}
+              onClick={() => mutateScene((d) => (d.ratio = r.id as Ratio))}
+            >
+              <span className={`ratio-shape ${r.value >= 1 ? "is-wide" : "is-tall"}`} style={{ aspectRatio: `${r.value}` }} />
+              <span className="mono">{r.id}</span>
+            </button>
+          ))}
+        </div>
+      </Section>
+
+      <Section icon={<Palette size={14} />} title="背景" hint={scene.bgName}>
+        <div className="insp-swatches">
+          {BACKGROUNDS.map((bg) => {
+            const active = scene.bgFrom === bg.from && scene.bgTo === bg.to;
+            return (
+              <button
+                key={bg.name}
+                type="button"
+                title={bg.name}
+                className={`insp-swatch ${active ? "is-active" : ""}`}
+                style={{ background: `linear-gradient(${bg.angle}deg, ${bg.from}, ${bg.to})` }}
+                onClick={() =>
+                  mutateScene((d) => {
+                    d.bgName = bg.name;
+                    d.bgFrom = bg.from;
+                    d.bgTo = bg.to;
+                    d.bgAngle = bg.angle;
+                  })
+                }
+              />
+            );
+          })}
+        </div>
+        <div className="color-row">
+          <label className="color-field">
+            <input
+              type="color"
+              value={scene.bgFrom}
+              onChange={(e) => mutateScene((d) => ((d.bgFrom = e.target.value), (d.bgName = "自定义渐变")), "bg-from")}
+            />
+            <span className="mono">{scene.bgFrom.toUpperCase()}</span>
+          </label>
+          <label className="color-field">
+            <input
+              type="color"
+              value={scene.bgTo}
+              onChange={(e) => mutateScene((d) => ((d.bgTo = e.target.value), (d.bgName = "自定义渐变")), "bg-to")}
+            />
+            <span className="mono">{scene.bgTo.toUpperCase()}</span>
+          </label>
+        </div>
+        <Slider label="渐变角度" value={scene.bgAngle} min={0} max={360} step={1} unit="°" defaultValue={160}
+          onChange={(v) => mutateScene((d) => (d.bgAngle = v), "bg-angle")} />
+      </Section>
+
+      <Section icon={<SlidersHorizontal size={14} />} title="布局与边框" hint="双击滑杆复位">
+        <Slider label="边距" value={scene.padding} min={0} max={10} step={0.1} unit="%" defaultValue={DEFAULT_SCENE.padding}
+          onChange={(v) => mutateScene((d) => (d.padding = v), "padding")} />
+        <Slider label="圆角" value={scene.radius} min={0} max={6} step={0.1} unit="%" defaultValue={DEFAULT_SCENE.radius}
+          onChange={(v) => mutateScene((d) => (d.radius = v), "radius")} />
+        <Slider label="阴影" value={scene.shadow} min={0} max={100} step={1} unit="" defaultValue={DEFAULT_SCENE.shadow}
+          onChange={(v) => mutateScene((d) => (d.shadow = v), "shadow")} />
+        <div className="switch-row">
+          <div>
+            <div className="switch-title">点击涟漪</div>
+            <div className="switch-sub">在每次点击的位置显示一圈柔光反馈</div>
+          </div>
+          <Toggle checked={scene.showClicks} onChange={(v) => mutateScene((d) => (d.showClicks = v))} label="点击涟漪" />
+        </div>
+      </Section>
+    </>
+  );
+}
+
+function MotionSection() {
+  const project = useEditor((s) => s.project)!;
+  const selectedZoomId = useEditor((s) => s.selectedZoomId);
+  const zoom = project.zoom;
+  const mutateZoom = (fn: (d: typeof zoom) => void, coalesce?: string) =>
+    useEditor.getState().mutate((d) => fn(d.zoom), { coalesce });
+
+  const sessions = useMemo(() => buildZoomSessions(project.clicks, zoom), [project.clicks, zoom]);
+  const selectedSession = sessions.find((s) => s.id === selectedZoomId);
+  const selectedIndex = selectedSession ? sessions.indexOf(selectedSession) : -1;
+
+  return (
+    <>
+      <div className="switch-card insp-switch-card">
+        <div>
+          <div className="switch-title">自动运镜</div>
+          <div className="switch-sub">每次点击自动推近，停留后回落</div>
+        </div>
+        <Toggle checked={zoom.enabled} onChange={(v) => mutateZoom((d) => (d.enabled = v))} label="自动运镜" />
+      </div>
+
+      <Section icon={<Sparkles size={14} />} title="运镜风格">
+        <Segmented
+          full
+          value={zoom.mode}
+          onChange={(v) => mutateZoom((d) => (d.mode = v))}
+          options={[
+            { value: "classic", label: "经典" },
+            { value: "flow", label: "连续" },
+          ]}
+        />
+        <p className="insp-desc">
+          {zoom.mode === "classic"
+            ? "忠于点击的克制推近，焦点落在点击位置，适合大多数教程与演示。"
+            : "平移时保留一点额外推进，连续操作时镜头更贴近内容。"}
+        </p>
+      </Section>
+
+      <Section icon={<SlidersHorizontal size={14} />} title="节奏">
+        <Slider label="推近倍率" value={zoom.scale} min={1.2} max={3} step={0.05} unit="×"
+          format={(v) => `${v.toFixed(2)}×`} defaultValue={1.9}
+          onChange={(v) => mutateZoom((d) => (d.scale = v), "zoom-scale")} />
+        <Slider label="停留时长" value={zoom.dwell} min={1} max={5} step={0.1} unit="s"
+          format={(v) => `${v.toFixed(1)} s`} defaultValue={2.4}
+          onChange={(v) => mutateZoom((d) => (d.dwell = v), "zoom-dwell")} />
+        <div className="insp-field">
+          <span className="slider-label">缓动</span>
+          <Segmented
+            full
+            size="sm"
+            value={zoom.easing}
+            onChange={(v) => mutateZoom((d) => (d.easing = v))}
+            options={[
+              { value: "silky", label: "丝滑" },
+              { value: "snappy", label: "迅捷" },
+              { value: "gentle", label: "柔和" },
+            ]}
+          />
+        </div>
+      </Section>
+
+      <Section icon={<MousePointer2 size={14} />} title="选中的运镜">
+        {selectedSession ? (
+          <div className="selected-zoom-card">
+            <div className="selected-zoom-head">
+              <span>第 {selectedIndex + 1} 次运镜</span>
+              <span className="mono">{zoom.scale.toFixed(2)}×</span>
+            </div>
+            <div className="selected-zoom-meta">
+              {selectedSession.clicks.length} 次点击 · {fmtTimecode(selectedSession.start)} → {fmtTimecode(selectedSession.end)}
+            </div>
+            <div className="selected-zoom-actions">
+              <button
+                type="button"
+                className="btn btn-ghost btn-sm"
+                onClick={() => {
+                  const tl = sourceToTimeline(project, selectedSession.start);
+                  if (tl !== null) {
+                    useEditor.getState().setPlaying(false);
+                    useEditor.getState().setT(tl + 0.06, false);
+                  }
+                }}
+              >
+                <Play size={13} /> 跳到开始
+              </button>
+              <button type="button" className="btn btn-ghost btn-sm btn-danger-text" onClick={() => useEditor.getState().deleteSelection()}>
+                <Trash2 size={13} /> 移除这次运镜
+              </button>
+            </div>
+          </div>
+        ) : (
+          <div className="insp-empty">
+            <MousePointer2 size={16} />
+            <span>在时间线或左侧「运镜」里选中一次运镜，可以单独查看或移除它。</span>
+          </div>
+        )}
+      </Section>
+
+      <div className="insp-note">
+        <RotateCcw size={13} />
+        <span>运镜是非破坏性的：原片保持完整，只在预览和导出时按当前参数实时合成。</span>
+      </div>
+    </>
+  );
+}
+
+function CaptionSection() {
+  const project = useEditor((s) => s.project)!;
+  const selectedCaptionId = useEditor((s) => s.selectedCaptionId);
+  const scene = project.scene;
+  const cap = project.captions.find((c) => c.id === selectedCaptionId) ?? null;
+  const total = timelineDuration(project);
+  const mutateScene = (fn: (d: typeof scene) => void, coalesce?: string) =>
+    useEditor.getState().mutate((d) => fn(d.scene), { coalesce });
+
+  return (
+    <>
+      {cap ? (
+        <Section icon={<CaptionsIcon size={14} />} title="选中的字幕" hint={fmtTimecode(cap.start) + " 开始"}>
+          <textarea
+            className="field field-area"
+            rows={2}
+            value={cap.text}
+            placeholder="主字幕文字"
+            onChange={(e) =>
+              useEditor.getState().mutate(
+                (d) => {
+                  const item = d.captions.find((c) => c.id === cap.id);
+                  if (item) item.text = e.target.value;
+                },
+                { coalesce: `cap-text-${cap.id}` }
+              )
+            }
+          />
+          <textarea
+            className="field field-area"
+            rows={2}
+            value={cap.text2 ?? ""}
+            placeholder="第二语言（可选，例如 English）"
+            onChange={(e) =>
+              useEditor.getState().mutate(
+                (d) => {
+                  const item = d.captions.find((c) => c.id === cap.id);
+                  if (item) item.text2 = e.target.value;
+                },
+                { coalesce: `cap-text2-${cap.id}` }
+              )
+            }
+          />
+          <div className="cap-time-grid">
+            <label className="cap-time-field">
+              <span>开始</span>
+              <input
+                type="number"
+                step={0.05}
+                min={0}
+                max={cap.end - 0.1}
+                value={Number(cap.start.toFixed(2))}
+                onChange={(e) =>
+                  useEditor.getState().mutate(
+                    (d) => {
+                      const item = d.captions.find((c) => c.id === cap.id);
+                      if (item) item.start = Math.max(0, Math.min(Number(e.target.value) || 0, item.end - 0.1));
+                    },
+                    { coalesce: `cap-start-${cap.id}` }
+                  )
+                }
+              />
+            </label>
+            <label className="cap-time-field">
+              <span>结束</span>
+              <input
+                type="number"
+                step={0.05}
+                min={cap.start + 0.1}
+                max={total}
+                value={Number(cap.end.toFixed(2))}
+                onChange={(e) =>
+                  useEditor.getState().mutate(
+                    (d) => {
+                      const item = d.captions.find((c) => c.id === cap.id);
+                      if (item) item.end = Math.max(item.start + 0.1, Math.min(Number(e.target.value) || 0, total));
+                    },
+                    { coalesce: `cap-end-${cap.id}` }
+                  )
+                }
+              />
+            </label>
+          </div>
+          <div className="btn-row">
+            <button
+              type="button"
+              className="btn btn-ghost btn-sm btn-grow"
+              onClick={() => {
+                useEditor.getState().setT(cap.start + 0.01, false);
+                useEditor.getState().setPlaying(true);
+              }}
+            >
+              <Play size={13} /> 从这里播放
+            </button>
+            <button type="button" className="btn btn-ghost btn-sm btn-grow btn-danger-text" onClick={() => useEditor.getState().deleteSelection()}>
+              <Trash2 size={13} /> 删除字幕
+            </button>
+          </div>
+        </Section>
+      ) : (
+        <Section icon={<CaptionsIcon size={14} />} title="选中的字幕">
+          <div className="insp-empty">
+            <CaptionsIcon size={16} />
+            <span>在左侧列表或时间线上选一条字幕，就可以在这里修改文字、第二语言与起止时间。</span>
+          </div>
+        </Section>
+      )}
+
+      <Section icon={<SlidersHorizontal size={14} />} title="全部字幕样式" hint="作用于全片">
+        <div className="color-row">
+          <label className="color-field color-field-grow">
+            <input
+              type="color"
+              value={scene.captionColor}
+              onChange={(e) => mutateScene((d) => (d.captionColor = e.target.value), "cap-color")}
+            />
+            <span className="mono">{scene.captionColor.toUpperCase()} · 文字颜色</span>
+          </label>
+        </div>
+        <Slider label="字号" value={scene.captionSize} min={3.2} max={6} step={0.1} unit="%"
+          format={(v) => `${v.toFixed(1)}%`} defaultValue={DEFAULT_SCENE.captionSize}
+          onChange={(v) => mutateScene((d) => (d.captionSize = v), "cap-size")} />
+        <Slider label="底框不透明度" value={scene.captionBg} min={0} max={100} step={1} unit="%"
+          format={(v) => `${Math.round(v)}%`} defaultValue={DEFAULT_SCENE.captionBg}
+          onChange={(v) => mutateScene((d) => (d.captionBg = v), "cap-bg")} />
+        <Slider label="离底部" value={scene.captionBottom} min={78} max={94} step={0.5} unit="%"
+          format={(v) => `${v.toFixed(1)}%`} defaultValue={DEFAULT_SCENE.captionBottom}
+          onChange={(v) => mutateScene((d) => (d.captionBottom = v), "cap-bottom")} />
+        <p className="insp-desc">字幕在画布上实时预览；导出时会用同一组参数烧录进 MP4。</p>
+      </Section>
+    </>
+  );
+}
+
+export function Inspector() {
+  const focus = useEditor((s) => s.inspectorFocus);
+  const setFocus = useEditor((s) => s.setInspectorFocus);
+  return (
+    <aside className="inspector glass-panel">
+      <div className="inspector-head">
+        <div className="inspector-title">
+          {focus === "canvas" ? "画布" : focus === "motion" ? "运镜" : "字幕"}
+        </div>
+        <Segmented
+          size="sm"
+          value={focus}
+          onChange={setFocus}
+          options={[
+            { value: "canvas", label: "画布" },
+            { value: "motion", label: "运镜" },
+            { value: "captions", label: "字幕" },
+          ]}
+        />
+      </div>
+      <div className="inspector-scroll">
+        {focus === "canvas" && <CanvasSection />}
+        {focus === "motion" && <MotionSection />}
+        {focus === "captions" && <CaptionSection />}
+      </div>
+    </aside>
+  );
+}

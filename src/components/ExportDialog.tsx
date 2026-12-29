@@ -1,0 +1,300 @@
+import { useEffect, useMemo, useState } from "react";
+import { AudioLines, CheckCircle2, Film, FolderOpen, Sparkles, X } from "lucide-react";
+import { useEditor } from "../store/editor";
+import { useApp } from "../store/app";
+import { api } from "../lib/tauri";
+import { estimateSize, fmtBytes, fmtClock, fmtTimecode } from "../lib/format";
+import { timelineDuration } from "../lib/zoom";
+import { ratioInfo } from "../lib/scene";
+import type { ExportOptions } from "../lib/types";
+import { Modal, ModalHeader, Segmented } from "./ui";
+
+type Stage = "setup" | "exporting" | "done" | "error";
+
+export function ExportDialog({ open, onClose }: { open: boolean; onClose: () => void }) {
+  const project = useEditor((s) => s.project)!;
+  const toast = useApp((s) => s.toast);
+  const [format, setFormat] = useState<"mp4" | "m4a">("mp4");
+  const [height, setHeight] = useState(1080);
+  const [fps, setFps] = useState(project.asset.fps >= 60 ? 60 : 30);
+  const [quality, setQuality] = useState(18);
+  const [stage, setStage] = useState<Stage>("setup");
+  const [progress, setProgress] = useState({ percent: 0, stage: "" });
+  const [outPath, setOutPath] = useState("");
+  const [error, setError] = useState("");
+
+  useEffect(() => {
+    if (open) {
+      setStage("setup");
+      setProgress({ percent: 0, stage: "" });
+      setError("");
+      setOutPath("");
+      setFps(project.asset.fps >= 60 ? 60 : 30);
+    }
+  }, [open]);
+
+  const dur = timelineDuration(project);
+  const info = ratioInfo(project.scene.ratio);
+  const size = useMemo(
+    () => estimateSize(project, { fps, height, quality, format }),
+    [project, fps, height, quality, format]
+  );
+
+  const defaultName = `${project.name.replace(/[\\/:*?"<>|]/g, "_")}.${format === "mp4" ? "mp4" : "m4a"}`;
+
+  const start = async () => {
+    try {
+      const ext = format === "mp4" ? "mp4" : "m4a";
+      const path = await api.pickSavePath(defaultName.replace(/\.(mp4|m4a)$/, ""), ext);
+      if (!path) return;
+      setOutPath(path);
+      setStage("exporting");
+      setProgress({ percent: 0, stage: "准备导出" });
+      const options: ExportOptions = {
+        format,
+        fps: format === "mp4" ? fps : 0,
+        height: format === "mp4" ? height : 0,
+        quality,
+        outPath: path,
+      };
+      const res = await api.exportProject(project, options, (p) =>
+        setProgress({ percent: Math.max(0, Math.min(100, p.percent)), stage: p.stage })
+      );
+      if (res.ok) {
+        setStage("done");
+        setOutPath(res.path);
+        useApp.getState().toast("导出完成", "ok");
+      } else {
+        setError("导出未完成");
+        setStage("error");
+      }
+    } catch (err) {
+      const msg = String(err);
+      if (msg.includes("取消") || msg.toLowerCase().includes("cancel")) {
+        setStage("setup");
+        toast("已取消导出", "info");
+      } else {
+        setError(msg);
+        setStage("error");
+      }
+    }
+  };
+
+  const cancelExport = async () => {
+    try {
+      await api.cancelExport();
+    } catch {
+      /* noop */
+    }
+  };
+
+  const previewH = format === "mp4" ? height : 0;
+  const previewW = format === "mp4" ? Math.round((height * info.value) / 2) * 2 : 0;
+
+  return (
+    <Modal open={open} onClose={() => (stage === "exporting" ? undefined : onClose())} width={780} dismissable={stage !== "exporting"}>
+      <ModalHeader
+        title={stage === "done" ? "成片已就绪" : "导出成片"}
+        sub={stage === "setup" ? "选择规格，星幕会在本机逐帧合成画面与字幕" : undefined}
+        onClose={stage === "exporting" ? undefined : onClose}
+      />
+
+      {stage === "setup" && (
+        <div className="export-body">
+          <div className="export-left">
+            <div className="export-preview-wrap">
+              <div
+                className="export-preview"
+                style={{
+                  background: `linear-gradient(${project.scene.bgAngle}deg, ${project.scene.bgFrom}, ${project.scene.bgTo})`,
+                  aspectRatio: info.value >= 1 ? `${info.value}` : `${info.value}`,
+                }}
+              >
+                <div
+                  className="export-preview-inner"
+                  style={{ borderRadius: `${project.scene.radius * 1.6}px`, boxShadow: `0 14px 34px rgba(0,0,0,${project.scene.shadow / 130})` }}
+                >
+                  <Sparkles size={26} />
+                  <span>{project.scene.ratio}</span>
+                </div>
+              </div>
+            </div>
+            <div className="export-summary">
+              <div className="export-summary-title">{project.name}</div>
+              <div className="export-summary-grid">
+                <div>
+                  <span>时长</span>
+                  <strong className="mono">{fmtTimecode(dur, fps || 30)}</strong>
+                </div>
+                <div>
+                  <span>画面</span>
+                  <strong className="mono">{project.segments.length} 段</strong>
+                </div>
+                <div>
+                  <span>自动运镜</span>
+                  <strong className="mono">{project.clicks.filter((c) => c.enabled).length} 处</strong>
+                </div>
+                <div>
+                  <span>字幕</span>
+                  <strong className="mono">{project.captions.length} 条</strong>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div className="export-right">
+            <div className="export-format-row">
+              <button
+                type="button"
+                className={`export-format-card ${format === "mp4" ? "is-active" : ""}`}
+                onClick={() => setFormat("mp4")}
+              >
+                <Film size={18} />
+                <div>
+                  <strong>视频 · MP4</strong>
+                  <span>H.264 · AAC · 可直接发布</span>
+                </div>
+              </button>
+              <button
+                type="button"
+                className={`export-format-card ${format === "m4a" ? "is-active" : ""}`}
+                onClick={() => setFormat("m4a")}
+              >
+                <AudioLines size={18} />
+                <div>
+                  <strong>仅音频 · M4A</strong>
+                  <span>AAC 192 kbps · 保留剪辑</span>
+                </div>
+              </button>
+            </div>
+
+            {format === "mp4" && (
+              <>
+                <div className="export-field">
+                  <div className="export-label">
+                    <span>分辨率</span>
+                    <em className="mono">{previewW} × {previewH}</em>
+                  </div>
+                  <Segmented
+                    full
+                    value={String(height)}
+                    onChange={(v) => setHeight(Number(v))}
+                    options={[
+                      { value: "720", label: "720p" },
+                      { value: "1080", label: "1080p" },
+                      { value: "2160", label: "4K" },
+                    ]}
+                  />
+                </div>
+                <div className="export-field">
+                  <div className="export-label">
+                    <span>帧率</span>
+                  </div>
+                  <Segmented
+                    full
+                    value={String(fps)}
+                    onChange={(v) => setFps(Number(v))}
+                    options={[
+                      { value: "30", label: "30 fps" },
+                      { value: "60", label: "60 fps" },
+                    ]}
+                  />
+                </div>
+                <div className="export-field">
+                  <div className="export-label">
+                    <span>画质</span>
+                    <em>预计约 {fmtBytes(size)}</em>
+                  </div>
+                  <Segmented
+                    full
+                    value={String(quality)}
+                    onChange={(v) => setQuality(Number(v))}
+                    options={[
+                      { value: "14", label: "原画" },
+                      { value: "18", label: "精致" },
+                      { value: "22", label: "标准" },
+                      { value: "26", label: "轻量" },
+                    ]}
+                  />
+                </div>
+              </>
+            )}
+
+            {format === "m4a" && (
+              <div className="export-audio-note">
+                <AudioLines size={16} />
+                <span>仅导出成片音轨：自动应用时间线上的剪切，导出 48 kHz AAC 192 kbps 的 M4A 文件。</span>
+              </div>
+            )}
+
+            <div className="export-foot">
+              <span className="export-hint">导出期间可以继续查看工程，但请先别关闭星幕。</span>
+              <button type="button" className="btn btn-primary btn-lg" onClick={() => void start()}>
+                开始导出
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {stage === "exporting" && (
+        <div className="export-progress">
+          <div className="progress-ring">
+            <svg viewBox="0 0 120 120">
+              <circle cx="60" cy="60" r="52" className="ring-track" />
+              <circle cx="60" cy="60" r="52" className="ring-progress" style={{ strokeDashoffset: 326.7 * (1 - progress.percent / 100) }} />
+            </svg>
+            <div className="progress-num mono">{Math.round(progress.percent)}%</div>
+          </div>
+          <div className="progress-stage">{progress.stage || "准备导出"}</div>
+          <div className="progress-name">{project.name} · {format === "mp4" ? `${previewW}×${previewH} · ${fps} fps` : "M4A · AAC 192k"}</div>
+          <div className="progress-bar">
+            <span style={{ width: `${progress.percent}%` }} />
+          </div>
+          <button type="button" className="btn btn-ghost" onClick={() => void cancelExport()}>
+            取消导出
+          </button>
+        </div>
+      )}
+
+      {stage === "done" && (
+        <div className="export-done">
+          <div className="done-icon">
+            <CheckCircle2 size={38} />
+          </div>
+          <div className="done-title">成片已经准备好</div>
+          <div className="done-path mono">{outPath}</div>
+          <div className="done-meta mono">
+            {project.name} · {fmtClock(dur)} · {format === "mp4" ? `${previewW}×${previewH}` : "M4A"}
+          </div>
+          <div className="done-actions">
+            <button type="button" className="btn btn-ghost" onClick={() => void api.revealInFolder(outPath)}>
+              <FolderOpen size={15} /> 在文件夹中显示
+            </button>
+            <button type="button" className="btn btn-ghost" onClick={() => setStage("setup")}>
+              再导一版
+            </button>
+            <button type="button" className="btn btn-primary" onClick={onClose}>
+              <X size={14} /> 完成
+            </button>
+          </div>
+        </div>
+      )}
+
+      {stage === "error" && (
+        <div className="export-error">
+          <div className="error-title">导出没有完成</div>
+          <div className="error-msg">{error}</div>
+          <div className="done-actions">
+            <button type="button" className="btn btn-ghost" onClick={() => setStage("setup")}>
+              返回设置
+            </button>
+            <button type="button" className="btn btn-primary" onClick={onClose}>
+              关闭
+            </button>
+          </div>
+        </div>
+      )}
+    </Modal>
+  );
+}

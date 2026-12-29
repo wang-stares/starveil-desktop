@@ -1,0 +1,142 @@
+export type Ratio = "16:9" | "9:16" | "1:1" | "4:3" | "21:9";
+
+export interface ClickEvent {
+  id: string;
+  t: number;
+  x: number;
+  y: number;
+  button: "left" | "right" | "middle";
+  enabled: boolean;
+}
+
+export interface Segment {
+  id: string;
+  start: number;
+  end: number;
+}
+
+export interface Caption {
+  id: string;
+  start: number;
+  end: number;
+  text: string;
+  text2?: string;
+}
+
+export interface Marker {
+  id: string;
+  t: number;
+  label?: string;
+}
+
+export interface Scene {
+  ratio: Ratio;
+  bgName: string;
+  bgFrom: string;
+  bgTo: string;
+  bgAngle: number;
+  padding: number; // % of min canvas dimension
+  radius: number; // % of content short side
+  shadow: number; // 0..100
+  showClicks: boolean;
+  captionSize: number; // % of canvas height
+  captionBg: number; // 0..100 opacity
+  captionBottom: number; // % from top
+  captionColor: string;
+}
+
+export interface ZoomStyle {
+  enabled: boolean;
+  mode: "classic" | "flow";
+  scale: number;
+  dwell: number;
+  easing: "silky" | "snappy" | "gentle";
+}
+
+export interface Asset {
+  file: string;
+  width: number;
+  height: number;
+  duration: number;
+  fps: number;
+  hasAudio: boolean;
+}
+
+export interface Project {
+  id: string;
+  name: string;
+  createdAt: string;
+  updatedAt: string;
+  asset: Asset;
+  clicks: ClickEvent[];
+  segments: Segment[];
+  captions: Caption[];
+  markers: Marker[];
+  scene: Scene;
+  zoom: ZoomStyle;
+}
+
+export interface ScenePreset {
+  id: string;
+  name: string;
+  scene: Scene;
+}
+
+export interface ExportOptions {
+  format: "mp4" | "m4a";
+  fps: number;
+  height: number;
+  quality: number; // lower crf = better
+  outPath: string;
+}
+
+export interface MonitorInfo {
+  index: number;
+  name: string;
+  device: string;
+  width: number;
+  height: number;
+  x: number;
+  y: number;
+  primary: boolean;
+}
+
+export interface WindowInfo {
+  hwnd: number;
+  title: string;
+  process: string;
+  width: number;
+  height: number;
+}
+
+export interface SourceList {
+  monitors: MonitorInfo[];
+  windows: WindowInfo[];
+}
+
+export interface RecordRequest {
+  kind: "monitor" | "window";
+  monitorIndex?: number;
+  hwnd?: number;
+  fps: number;
+  crf: number;
+  mic: boolean;
+  systemAudio: boolean;
+  clicks: boolean;
+  title: string;
+}
+
+export interface RecordResult {
+  project: Project;
+}
+
+export interface FfmpegStatus {
+  ok: boolean;
+  path: string;
+  version: string;
+}
+
+export interface ExportResult {
+  ok: boolean;
+  path: string;
+}

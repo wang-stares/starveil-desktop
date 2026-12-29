@@ -1,0 +1,27 @@
+import { useEffect } from "react";
+import { useApp } from "./store/app";
+import { TitleBar } from "./components/TitleBar";
+import { HomeView } from "./components/HomeView";
+import { RecordView } from "./components/RecordView";
+import { EditorView } from "./components/EditorView";
+import { Toasts } from "./components/Toasts";
+
+export default function App() {
+  const screen = useApp((s) => s.screen);
+
+  useEffect(() => {
+    void useApp.getState().init();
+  }, []);
+
+  return (
+    <div className="app">
+      <TitleBar />
+      <div className="app-body">
+        {screen === "home" && <HomeView />}
+        {screen === "record" && <RecordView />}
+        {screen === "editor" && <EditorView />}
+      </div>
+      <Toasts />
+    </div>
+  );
+}

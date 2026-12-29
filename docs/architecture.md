@@ -1,0 +1,183 @@
+# 星幕 StarVeil · 架构说明
+
+## 1. 总览
+
+```
+┌──────────────────────────── 前端 React + TypeScript ────────────────────────────┐
+│  HomeView      RecordView        EditorView                                    │
+│  项目列表       来源/参数/倒计时     LeftPanel · Monitor(Canvas) · Timeline     │
+│                                   Inspector · ExportDialog                     │
+│         Zustand store: app / editor(撤销重做) / media                          │
+│         lib: scene compose zoom srt edit srt demo presets thumbs               │
+└───────────────────────────────┬─────────────────────────────────────────────────┘
+                   invoke / event │ tauri.ts（同时提供浏览器演示模式）
+┌───────────────────────────────┴─────────────────────────────────────────────────┐
+│                             Rust 后端（Tauri 2）                                 │
+│  commands.rs  工程 CRUD、导入、录制命令、导出命令、文本读写                         │
+│  recorder.rs  WGC 抓帧 → FrameSink → pacer 定速 → ffmpeg stdin → raw.mp4         │
+│  input_hook.rs WH_MOUSE_LL 低级钩子 → ClickEvent（归一化） / Marker               │
+│  audio.rs     cpal 麦克风 + WASAPI loopback → mic.wav / sys.wav → 混音             │
+│  sources.rs   显示器 / 窗口枚举                                                    │
+│  exporter.rs  逐帧合成器（背景→阴影→运镜→描边→涟漪→字幕）→ ffmpeg x264 编码        │
+│  ffmpeg.rs    定位 ffmpeg、无窗口子进程、探测视频元数据                              │
+└──────────────────────────────────────────────────────────────────────────────────┘
+```
+
+**设计原则**
+
+1. **原始素材与成片分离**：录制只保存一份 H.264 原始画面（`video.mp4`）和一份 `project.json`；运镜、场景、字幕都是「非破坏性」参数，仅在预览和导出时合成。
+2. **同一套几何，两处实现**：前端 `scene.ts / zoom.ts / compose.ts` 负责实时预览，Rust `exporter.rs` 负责离线导出，公式逐项对齐（见 §5）。
+3. **预览即真相**：首页 Hero 与剪辑台预览都用 `<video>` 取当前时间帧，在 Canvas 上用同一套 `renderStage` 实时合成，所见即所得。
+
+## 2. 录制管线
+
+```
+WGC (windows-capture 2.0.1, 自由线程)
+      │  on_frame_arrived(RGBA8)             MinimumUpdateInterval ≈ 帧间隔/2
+      ▼
+ FrameSink.latest: Mutex<Option<FrameData>>   ← 只保留最新一帧（覆盖式）
+      │
+ pacer 线程（固定节拍 1/fps，Instant 累加）
+      │  取最新帧；静止时复用 last_frame；暂停时跳过写入
+      ▼
+ ffmpeg.exe -f rawvideo -pix_fmt rgba -s WxH -r fps -i pipe:0 -c:v libx264 -crf …
+      ▼
+ raw.mp4（恒定帧率，不会掉帧导致时间线错位）
+```
+
+同时进行的旁路：
+
+- **音频**：`AudioSession::start` 在录制目录写 `mic.wav`（cpal，重采样到 48 kHz 立体声 16-bit）与 `sys.wav`（WASAPI loopback，混音格式直接拷贝 / 转 i16）。结束时 `AudioFiles` 只返回有效（> 0.1 s）的轨道。
+- **点击**：`input_hook.rs` 的低级鼠标钩子把屏幕物理坐标按捕获区域（显示器或窗口外接矩形）归一化到 `[0,1]`，时间取「排除暂停」的有效时间；每次点击 emit `recording:event { kind:"click", count, t }`。未启用「点击自动运镜」时不安装钩子。
+- **暂停**：`paused` 原子量控制 pacer 不写帧；`HookData.set_paused` 把暂停时长从点击时间中扣除。
+
+**结束录制** `stop_recording`：
+
+1. 卸钩子（`PostThreadMessage(WM_QUIT)` + join）→ 停 WGC（`CaptureControl::stop`）→ `stopping=true` 并 join pacer，pacer 关闭 ffmpeg stdin 等待其落盘。
+2. 若有音频：`ffmpeg -i raw.mp4 -i mic.wav [-i sys.wav] [-filter_complex "[1:a][2:a]amix=…"] -c:v copy -c:a aac -b:a 160k -shortest video.mp4`；失败时退回无声 `raw.mp4 → video.mp4`，保证内容不丢。
+3. 组装 `Project`：`asset.duration = frames_written / fps`，`segments=[0,duration]`，`clicks / markers` 过滤到时长内，默认 `Scene` 与 `ZoomStyle`，写 `project.json`，清理临时文件。
+
+> 为什么不用 `MinimumUpdateInterval` 直接控帧率？WGC 只在画面变化时回调，静止时没有帧。用 pacer 按真实时间重发最新帧，才能得到严格恒定帧率的素材，后续预览与导出才能把「点击时间」准确对上画面。
+
+## 3. 工程数据模型（`project.json`，camelCase）
+
+```jsonc
+{
+  "id": "prj_ab12cd34ef", "name": "星幕 · 三分钟上手",
+  "createdAt": "…", "updatedAt": "…",
+  "asset": { "file": "video.mp4", "width": 1920, "height": 1080, "duration": 42.0, "fps": 30, "hasAudio": true },
+  "clicks":   [{ "id": "clk_…", "t": 2.2, "x": 0.12, "y": 0.3, "button": "left", "enabled": true }],
+  "segments": [{ "id": "seg_…", "start": 0, "end": 42.0 }],     // 时间线顺序 = 源时间拼接顺序
+  "captions": [{ "id": "cap_…", "start": 1.0, "end": 4.0, "text": "主行", "text2": "Second line" }],
+  "markers":  [{ "id": "mrk_…", "t": 12.3, "label": "口误" }],
+  "scene":  { "ratio": "16:9", "bgFrom": "#221742", "bgTo": "#07060F", "bgAngle": 160,
+              "padding": 3.2, "radius": 2.2, "shadow": 45, "showClicks": true,
+              "captionSize": 4.4, "captionBg": 73, "captionBottom": 88.5, "captionColor": "#FFFFFF" },
+  "zoom":   { "enabled": true, "mode": "classic", "scale": 1.9, "dwell": 2.4, "easing": "silky" }
+}
+```
+
+- **时间线模型**：`segments` 是一组连续拼接的源区间；时间线时间 `T → 源时间 S` 由 `timelineToSource` 计算。预览播放器按播放头所在片段去 seek 源视频。
+- **运镜**基于**源时间**触发（点击的 `t` 是源时间），所以切掉口误不会让运镜错位。
+- **字幕**基于**时间线时间**（字幕属于成片节奏）。
+- Rust 侧 `model.rs` 用 `#[serde(rename_all="camelCase")]` 完整镜像；字段均有 `#[serde(default)]` 以便向前兼容。
+
+## 4. 命令与事件
+
+| 命令 | 参数 | 返回 |
+| --- | --- | --- |
+| `list_sources` | — | `{ monitors[], windows[] }` |
+| `get_ffmpeg` | — | `{ ok, path, version }` |
+| `list_projects` | — | `Project[]`（按 `updatedAt` 降序） |
+| `save_project` | `{ project }` | `()` |
+| `delete_project` | `{ id }` | `()` |
+| `import_video` | `{ srcPath }` | `Project`（复制到工程目录并探测元数据） |
+| `start_recording` | `{ req: RecordRequest }` | `{ projectId }` |
+| `pause_recording` | `{ paused }` | `()` |
+| `add_recording_marker` | — | `()` |
+| `stop_recording` | — | `Project` |
+| `cancel_recording` | — | `()` |
+| `export_project` | `{ project, options }` | `{ ok, path }` |
+| `cancel_export` | — | `()` |
+| `read_text_file` / `write_text_file` | `{ path[, content] }` | `string` / `()` |
+
+耗时命令（`import_video`、`start/stop/cancel_recording`、`export_project`、文件读写）都在 `spawn_blocking` 线程执行，避免阻塞主线程。
+
+| 事件 | 负载 |
+| --- | --- |
+| `recording:event` | `{ kind: "click" \| "marker" \| "error" \| "state" \| "paused", count?, t?, message?, paused? }` |
+| `export:progress` | `{ percent: 0–100, stage, message? }` |
+
+## 5. 合成规范（预览与导出逐项对齐）
+
+常量单位：画布 `(W,H)`，源尺寸 `(sw,sh)`，`srcAspect = sw/sh`，`minSide = min(W,H)`。
+
+1. **画布尺寸** `canvasSize(ratio, height)`：按基准比例乘以请求高度取偶数：`w = round(h·ratio/2)·2`。
+2. **内容框** `computeLayout`：
+   - `pad = padding/100 · minSide`，盒 = `[pad, W-pad] × [pad, H-pad]`；
+   - 画面在盒内 contain 居中得 `(x, y, w, h)`；
+   - `radius = radius/100 · min(w,h)`；
+   - `strength = shadow/100`：`shadowBlur = strength·minSide·0.075`，`shadowOffsetY = strength·minSide·0.028`，`shadowAlpha = strength·0.62`。
+3. **背景**：把 `bgAngle` 转成方向向量，全画布投影得到线性渐变 `bgFrom→bgTo`（区间 `±0.62·max(W,H)`），再叠两处径向光晕（§设计系统 2.4）。
+4. **取景** `zoomAt(t)`：
+   - 启用且 `enabled` 的点击按 `t` 排序；相邻间隔 `≤ dwell + zoomOut·0.55` 合并为一个会话；
+   - 会话 `start=first.t`，`holdEnd=last.t+dwell`，`end=holdEnd+zoomOut`；
+   - `k = smootherstep(start, start+zoomIn, t) × (1 − smootherstep(holdEnd, end, t))`，`z = 1 + (scale−1)·k`；
+   - 焦点先取第一次点击，然后对会话内后续点击按 `smootherstep(c.t−pan·0.35, c.t+pan·0.65, t)` 逐次 lerp；
+   - 不在任何会话内时 `z=1, fx=fy=0.5`；连续模式下取 `min(scale+0.08, z)`。
+   - `visibleRect`：`w=h=1/z`，`x=clamp(fx−w/2, 0, 1−w)`，`y` 同理。预览直接把源帧按 `vis` 归一化矩形绘制到内容框；导出先整数裁剪再 CatmullRom 缩放。
+5. **圆角与阴影**：导出用圆角矩形有向距离场（SDF）做抗锯齿裁剪；阴影 = 偏移后的同形状 SDF，`smoothstep` 衰减范围 `1.75·blur`。预览对应 CSS `box-shadow` / canvas 阴影。
+6. **玻璃描边**：沿内容边界 1px 内描 `rgba(255,255,255,0.10)`，线宽 `max(1, 0.0012·W)`。
+7. **点击涟漪**（`srcT` 基准，显示在内容框内并随圆角裁剪）：`dt = srcT − c.t ∈ [0, 0.72]`，`p = dt/0.72`，`ringR = (0.014 + 0.05·(1−(1−p)³))·unit`（`unit = w/srcAspect > h ? h : w/srcAspect`）；外环 `rgba(232,220,255, 0.85·(1−p)^1.4)`，线宽 `max(1.5, unit·0.0075)`；内圈柔光半径 `0.55·ringR`，`rgba(190,168,255, 0.14·alpha)`；中心星点半径 `0.011·unit`，`rgba(255,250,240, 0.95·alpha)`。点击坐标须落在当前可见矩形内。
+8. **字幕**（时间线时间基准）：进入 `smoothstep(start, start+0.18, T)`，退出 `1 − smoothstep(end−0.16, end, T)`，`offsetY = (1−enter)·0.012·H`；`fs = round(H·captionSize/100)`，副行 `0.68·fs`；`padX=0.55fs, padY=0.30fs, lineH1=1.22fs, lineH2=1.35fs`；底框宽 `min(0.92W, max(w1,w2)+2padX)`、高 `2padY+lineH1(+0.92·lineH2)`，圆角 `0.26fs`，底色 `rgba(9,7,18, captionBg/100)`，描边 `rgba(255,255,255,0.08)`；副行透明度 ×0.82；超宽时按比例缩小字号。
+
+**音轨**：导出仅支持单段顺序拼接的音频——每个 segment 用 `atrim=start:end,asetpts=PTS-STARTPTS` 后 `concat=n=N:v=0:a=1` 得到 `[aout]`，与视频共用 `-shortest`。
+
+## 6. 导出管线（Rust）
+
+```
+export_project(options)
+ ├─ 仅音频（format="m4a"）→ ffmpeg -filter_complex atrim/concat -c:a aac → .m4a
+ └─ 视频
+     ├─ 一次预计算：画布尺寸 / layout / 背景 RGB24 整幅 / 字体句柄
+     ├─ 启动编码器 ffmpeg：rawvideo rgb24 stdin → libx264 → out.mp4（带音频滤镜输入 video.mp4）
+     ├─ 对每个 segment：
+     │    ├─ Decoder：ffmpeg -ss (seg.start-0.4) -i video.mp4 -f rawvideo rgb24 pipe stdout
+     │    └─ 对每个输出帧 j：
+     │         srcT = min(seg.start + j/out_fps, seg.end)
+     │         targetIdx = floor(srcT · src_fps)；顺序丢帧直到对齐（高帧率输出复用当前帧）
+     │         Composer::render(srcT, timelineT, frame) → RGB24 字节
+     │         write_all 到编码器 stdin
+     │         每 ~2% emit export:progress
+     ├─ 关闭 stdin → 等待编码器 → 校验输出文件
+     └─ 取消：cancel 原子量 → kill 解码器/编码器、删除半成品、Err("已取消导出")
+```
+
+- **字幕图层缓存**：每张字幕按其 `id` 渲成预乘 alpha 的 RGBA f32 图层（含底框与描边），逐帧按 `enter/exit/offsetY` 整层合成，避免每帧重复排版。
+- **字体**：`C:\Windows\Fonts\msyhbd.ttc`（主行）/ `msyh.ttc`（副行，回退 `simhei.ttf` / `simsun.ttc`），加载失败时跳过字幕但不中断导出。
+- **性能**：2 核环境下以 1080p 输出约 8–15 fps 合成速度（取决于源分辨率与字幕数）；预计算背景与布局，帧循环内仅做裁剪/缩放/局部混合。
+
+## 7. 前端状态与撤销重做
+
+- `store/app.ts`：视图路由（home / record / editor）、弹窗、全局 Toast、FFmpeg 状态。
+- `store/editor.ts`：`project`、`t`、播放状态、选中对象；`mutate(draft => …)` 作为唯一修改入口，自动压入历史栈（上限 80 步），`undo()/redo()` 按快照恢复；`updateProject` 去抖后自动保存。
+- `store/media.ts`：预览用的 `<video>` 元数据与当前帧抓取（`requestVideoFrameCallback` 优先）。
+- 浏览器直接打开时 `tauri.ts` 自动进入 **演示模式**：使用内置 `DEMO_PROJECT` 与 `public/demo/demo.webm`，无需后端也能体验完整编辑与模拟导出；在 Tauri WebView 里则调用真实命令。
+
+## 8. 线程模型（Rust）
+
+| 线程 | 职责 | 结束方式 |
+| --- | --- | --- |
+| WGC 捕获线程（windows-capture 内部） | 回调 `on_frame_arrived` 写 `FrameSink.latest` | `CaptureControl::stop` |
+| `starveil-pacer` | 定速取帧写 ffmpeg | `stopping=true` + join |
+| `starveil-mouse-hook` | `SetWindowsHookEx(WH_MOUSE_LL)` + 消息循环 | `PostThreadMessage(WM_QUIT)` + join |
+| mic / sys 音频线程 | 写 WAV 直到 stop 标志 | `AudioSession::finish/abort` |
+| `spawn_blocking`（Tokio） | 命令里的文件、录制收尾、导出等阻塞任务 | 任务完成 / cancel 标志 |
+
+共享状态：`AppState { recording: Mutex<Option<RecordingSession>>, cancel_export: Arc<AtomicBool>, exporting: AtomicBool }`。
+
+## 9. 向 DogSC 学到的三件事（以及我们的不同做法）
+
+1. **点击是最好的镜头语言**：把光标轨迹当剪辑素材，而不是事后手动打关键帧。——我们把它做成两种运镜风格 + 三档节奏预设，并在剪辑台可视化每一次运镜。
+2. **画布是一块「舞台」**：录屏内容放在带圆角、阴影与渐变背景的画布上，立刻有了发布质感。——我们用 Rust 离线 SDF 合成，支持 4K 与逐帧涟漪。
+3. **原始素材不动**：所有效果是参数化的、可撤销的。——StarVeil 的 `project.json` 完全独立于画面，录制原片与导入素材统一进同一模型。

@@ -1,0 +1,982 @@
+use crate::ffmpeg::{command, ffmpeg_or_err};
+use crate::model::*;
+use fontdue::{Font, FontSettings};
+use std::collections::HashMap;
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use tauri::{AppHandle, Emitter, Manager};
+
+/* ============================ 几何 / 缩放（与前端 TS 保持一致） ============================ */
+
+#[inline]
+fn clamp(v: f64, a: f64, b: f64) -> f64 {
+    v.max(a).min(b)
+}
+
+fn smoothstep(a: f64, b: f64, x: f64) -> f64 {
+    if b <= a {
+        return if x >= b { 1.0 } else { 0.0 };
+    }
+    let t = clamp((x - a) / (b - a), 0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+fn smootherstep(a: f64, b: f64, x: f64) -> f64 {
+    if b <= a {
+        return if x >= b { 1.0 } else { 0.0 };
+    }
+    let t = clamp((x - a) / (b - a), 0.0, 1.0);
+    t * t * t * (t * (t * 6.0 - 15.0) + 10.0)
+}
+
+fn easing_params(easing: &str) -> (f64, f64, f64) {
+    match easing {
+        "snappy" => (0.27, 0.36, 0.36),
+        "gentle" => (0.62, 0.82, 0.72),
+        _ => (0.46, 0.62, 0.58),
+    }
+}
+
+#[derive(Clone, Copy)]
+struct ZoomSample {
+    z: f64,
+    fx: f64,
+    fy: f64,
+}
+
+fn zoom_at(t: f64, clicks: &[ClickEvent], style: &ZoomStyle) -> ZoomSample {
+    if !style.enabled {
+        return ZoomSample { z: 1.0, fx: 0.5, fy: 0.5 };
+    }
+    let (zoom_in_d, zoom_out_d, pan_d) = easing_params(&style.easing);
+    let mut enabled: Vec<&ClickEvent> = clicks.iter().filter(|c| c.enabled).collect();
+    enabled.sort_by(|a, b| a.t.partial_cmp(&b.t).unwrap_or(std::cmp::Ordering::Equal));
+    if enabled.is_empty() {
+        return ZoomSample { z: 1.0, fx: 0.5, fy: 0.5 };
+    }
+    // 合并相邻点击为运镜会话
+    let mut groups: Vec<Vec<&ClickEvent>> = Vec::new();
+    let mut current: Vec<&ClickEvent> = Vec::new();
+    for c in &enabled {
+        if current.is_empty() {
+            current.push(*c);
+            continue;
+        }
+        let last = *current.last().unwrap();
+        if c.t - last.t <= style.dwell + zoom_out_d * 0.55 {
+            current.push(*c);
+        } else {
+            groups.push(std::mem::take(&mut current));
+            current.push(*c);
+        }
+    }
+    if !current.is_empty() {
+        groups.push(current);
+    }
+    for g in &groups {
+        let first = g[0];
+        let last = *g.last().unwrap();
+        let start = first.t.max(0.0);
+        let hold_end = last.t + style.dwell;
+        let end = hold_end + zoom_out_d;
+        if t < start || t > end {
+            continue;
+        }
+        let zin = smootherstep(start, start + zoom_in_d, t);
+        let zout = 1.0 - smootherstep(hold_end, end, t);
+        let k = clamp(zin * zout, 0.0, 1.0);
+        let z = 1.0 + (style.scale - 1.0) * k;
+        let mut fx = clamp(g[0].x, 0.0, 1.0);
+        let mut fy = clamp(g[0].y, 0.0, 1.0);
+        for c in g.iter().skip(1) {
+            let a = smootherstep(c.t - pan_d * 0.35, c.t + pan_d * 0.65, t);
+            fx = fx + (clamp(c.x, 0.0, 1.0) - fx) * a;
+            fy = fy + (clamp(c.y, 0.0, 1.0) - fy) * a;
+        }
+        let effective = if style.mode == "flow" { (style.scale + 0.08).min(z) } else { z };
+        return ZoomSample { z: effective, fx, fy };
+    }
+    ZoomSample { z: 1.0, fx: 0.5, fy: 0.5 }
+}
+
+fn visible_rect(s: ZoomSample) -> (f64, f64, f64, f64) {
+    let w = 1.0 / s.z;
+    let h = 1.0 / s.z;
+    let x = clamp(s.fx - w / 2.0, 0.0, 1.0 - w);
+    let y = clamp(s.fy - h / 2.0, 0.0, 1.0 - h);
+    (x, y, w, h)
+}
+
+fn canvas_size(ratio: &str, height: u32) -> (u32, u32) {
+    let (bw, bh) = match ratio {
+        "9:16" => (1080u32, 1920u32),
+        "1:1" => (1080, 1080),
+        "4:3" => (1440, 1080),
+        "21:9" => (2520, 1080),
+        _ => (1920, 1080),
+    };
+    let h = height.max(240);
+    let w = (((h as f64) * (bw as f64 / bh as f64)) / 2.0).round() as u32 * 2;
+    (w.max(16), h)
+}
+
+struct Layout {
+    x: f64,
+    y: f64,
+    w: f64,
+    h: f64,
+    radius: f64,
+    shadow_blur: f64,
+    shadow_offset_y: f64,
+    shadow_alpha: f64,
+}
+
+fn compute_layout(cw: u32, ch: u32, scene: &Scene, src_aspect: f64) -> Layout {
+    let wf = cw as f64;
+    let hf = ch as f64;
+    let min_side = wf.min(hf);
+    let pad = scene.padding / 100.0 * min_side;
+    let box_w = (wf - pad * 2.0).max(1.0);
+    let box_h = (hf - pad * 2.0).max(1.0);
+    let mut c_w = box_w;
+    let mut c_h = c_w / src_aspect.max(0.01);
+    if c_h > box_h {
+        c_h = box_h;
+        c_w = c_h * src_aspect.max(0.01);
+    }
+    let x = pad + (box_w - c_w) / 2.0;
+    let y = pad + (box_h - c_h) / 2.0;
+    let radius = (scene.radius / 100.0) * c_w.min(c_h);
+    let strength = scene.shadow / 100.0;
+    Layout {
+        x,
+        y,
+        w: c_w,
+        h: c_h,
+        radius,
+        shadow_blur: strength * min_side * 0.075,
+        shadow_offset_y: strength * min_side * 0.028,
+        shadow_alpha: strength * 0.62,
+    }
+}
+
+fn hex_rgb(s: &str) -> [u8; 3] {
+    let h = s.trim().trim_start_matches('#');
+    let full = if h.len() == 3 {
+        h.chars().flat_map(|c| [c, c]).collect::<String>()
+    } else {
+        h.to_string()
+    };
+    let n = u32::from_str_radix(&full.chars().take(6).collect::<String>(), 16).unwrap_or(0xFFFFFF);
+    [((n >> 16) & 255) as u8, ((n >> 8) & 255) as u8, (n & 255) as u8]
+}
+
+/* ============================ 背景 ============================ */
+
+fn build_background(w: u32, h: u32, scene: &Scene) -> Vec<u8> {
+    let (wf, hf) = (w as f64, h as f64);
+    let c0 = hex_rgb(&scene.bg_from);
+    let c1 = hex_rgb(&scene.bg_to);
+    let rad = (scene.bg_angle - 90.0).to_radians();
+    let dx = rad.cos();
+    let dy = rad.sin();
+    let half = wf.max(hf) * 0.62;
+    let cx = wf / 2.0;
+    let cy = hf / 2.0;
+    let max_side = wf.max(hf);
+    // 紫星光晕
+    let gx = wf * 0.78;
+    let gy = hf * 0.16;
+    let gr = max_side * 0.55;
+    // 月银余辉
+    let mx = wf * 0.08;
+    let my = hf * 0.96;
+    let mr = max_side * 0.42;
+
+    let mut out = vec![0u8; (w * h * 3) as usize];
+    for y in 0..h {
+        let py = y as f64 + 0.5;
+        for x in 0..w {
+            let px = x as f64 + 0.5;
+            let t = clamp(((px - cx) * dx + (py - cy) * dy) / (2.0 * half) + 0.5, 0.0, 1.0);
+            let mut r = c0[0] as f64 + (c1[0] as f64 - c0[0] as f64) * t;
+            let mut g = c0[1] as f64 + (c1[1] as f64 - c0[1] as f64) * t;
+            let mut b = c0[2] as f64 + (c1[2] as f64 - c0[2] as f64) * t;
+
+            let d = ((px - gx).powi(2) + (py - gy).powi(2)).sqrt();
+            if d < gr {
+                let k = 1.0 - d / gr;
+                let a = if k > 0.5 { 0.16 + (0.04 - 0.16) * ((k - 0.5) / 0.5) } else { 0.04 * (k / 0.5) };
+                r = r * (1.0 - a) + 155.0 * a;
+                g = g * (1.0 - a) + 123.0 * a;
+                b = b * (1.0 - a) + 255.0 * a;
+            }
+            let dm = ((px - mx).powi(2) + (py - my).powi(2)).sqrt();
+            if dm < mr {
+                let a = 0.07 * (1.0 - dm / mr).powi(2);
+                r = r * (1.0 - a) + 244.0 * a;
+                g = g * (1.0 - a) + 230.0 * a;
+                b = b * (1.0 - a) + 198.0 * a;
+            }
+            let i = ((y * w + x) * 3) as usize;
+            out[i] = r.round().clamp(0.0, 255.0) as u8;
+            out[i + 1] = g.round().clamp(0.0, 255.0) as u8;
+            out[i + 2] = b.round().clamp(0.0, 255.0) as u8;
+        }
+    }
+    out
+}
+
+/* ============================ 像素混合工具 ============================ */
+
+#[inline]
+fn blend_px(canvas: &mut [u8], i: usize, r: f32, g: f32, b: f32, a: f32) {
+    if a <= 0.001 {
+        return;
+    }
+    let a = a.min(1.0);
+    let ia = 1.0 - a;
+    canvas[i] = (canvas[i] as f32 * ia + r * a) as u8;
+    canvas[i + 1] = (canvas[i + 1] as f32 * ia + g * a) as u8;
+    canvas[i + 2] = (canvas[i + 2] as f32 * ia + b * a) as u8;
+}
+
+#[inline]
+fn rrect_dist(px: f32, py: f32, x: f32, y: f32, w: f32, h: f32, r: f32) -> f32 {
+    let cx = x + w / 2.0;
+    let cy = y + h / 2.0;
+    let hx = (w / 2.0 - r).max(0.0);
+    let hy = (h / 2.0 - r).max(0.0);
+    let dx = (px - cx).abs() - hx;
+    let dy = (py - cy).abs() - hy;
+    let ox = dx.max(0.0);
+    let oy = dy.max(0.0);
+    (ox * ox + oy * oy).sqrt() + dx.max(dy).min(0.0) - r
+}
+
+fn draw_shadow(canvas: &mut [u8], cw: u32, ch: u32, l: &Layout) {
+    if l.shadow_alpha <= 0.004 {
+        return;
+    }
+    let blur = l.shadow_blur.max(1.0);
+    let ext = blur * 1.75;
+    let x0 = (l.x - ext).floor().max(0.0) as u32;
+    let x1 = ((l.x + l.w + ext).ceil()).min(cw as f64).max(0.0) as u32;
+    let y0 = (l.y + l.shadow_offset_y - ext).floor().max(0.0) as u32;
+    let y1 = ((l.y + l.h + l.shadow_offset_y + ext).ceil()).min(ch as f64).max(0.0) as u32;
+    let ex = ext as f32;
+    let (lx, ly, lw, lh, lr) = (
+        l.x as f32,
+        (l.y + l.shadow_offset_y) as f32,
+        l.w as f32,
+        l.h as f32,
+        l.radius as f32,
+    );
+    let base_alpha = l.shadow_alpha as f32;
+    for py in y0..y1 {
+        let fy = py as f32 + 0.5;
+        let row = (py * cw) as usize * 3;
+        for px in x0..x1 {
+            let fx = px as f32 + 0.5;
+            let d = rrect_dist(fx, fy, lx, ly, lw, lh, lr);
+            if d >= ex {
+                continue;
+            }
+            let s = (1.0 - d / ex).clamp(0.0, 1.0);
+            let a = base_alpha * s * s * (3.0 - 2.0 * s);
+            if a > 0.002 {
+                blend_px(canvas, row + px as usize * 3, 2.0, 1.0, 8.0, a);
+            }
+        }
+    }
+}
+
+/// 在画面圆角矩形内裁剪绘制，回调返回 (r,g,b,a)。
+fn draw_clipped<F: Fn(f32, f32) -> (f32, f32, f32, f32)>(
+    canvas: &mut [u8],
+    cw: u32,
+    ch: u32,
+    l: &Layout,
+    bx0: f32,
+    by0: f32,
+    bx1: f32,
+    by1: f32,
+    alpha_at: F,
+) {
+    let x0 = bx0.floor().max(0.0) as u32;
+    let x1 = bx1.ceil().min(cw as f32 - 1.0).max(0.0) as u32;
+    let y0 = by0.floor().max(0.0) as u32;
+    let y1 = by1.ceil().min(ch as f32 - 1.0).max(0.0) as u32;
+    let (lx, ly, lw, lh, lr) = (l.x as f32, l.y as f32, l.w as f32, l.h as f32, l.radius as f32);
+    for py in y0..=y1 {
+        let fy = py as f32 + 0.5;
+        let row = (py * cw) as usize * 3;
+        for px in x0..=x1 {
+            let fx = px as f32 + 0.5;
+            let clip = (0.5 - rrect_dist(fx, fy, lx, ly, lw, lh, lr)).clamp(0.0, 1.0);
+            if clip <= 0.0 {
+                continue;
+            }
+            let (r, g, b, a) = alpha_at(fx, fy);
+            if a > 0.001 {
+                blend_px(canvas, row + px as usize * 3, r, g, b, a * clip);
+            }
+        }
+    }
+}
+
+/* ============================ 字幕 ============================ */
+
+struct FontSet {
+    bold: Option<Font>,
+    regular: Option<Font>,
+}
+
+fn load_font(paths: &[&str]) -> Option<Font> {
+    for p in paths {
+        if let Ok(bytes) = std::fs::read(p) {
+            if let Ok(f) = Font::from_bytes(bytes, FontSettings { collection_index: 0, scale: 40.0, ..Default::default() }) {
+                return Some(f);
+            }
+        }
+    }
+    None
+}
+
+impl FontSet {
+    fn load() -> Self {
+        let fonts_dir = std::env::var("WINDIR").unwrap_or_else(|_| "C:\\Windows".into());
+        let bold_paths = [
+            format!("{fonts_dir}\\Fonts\\msyhbd.ttc"),
+            format!("{fonts_dir}\\Fonts\\msyhbd.ttf"),
+            format!("{fonts_dir}\\Fonts\\simhei.ttf"),
+        ];
+        let reg_paths = [
+            format!("{fonts_dir}\\Fonts\\msyh.ttc"),
+            format!("{fonts_dir}\\Fonts\\msyh.ttf"),
+            format!("{fonts_dir}\\Fonts\\simhei.ttf"),
+            format!("{fonts_dir}\\Fonts\\simsun.ttc"),
+        ];
+        let bp: Vec<&str> = bold_paths.iter().map(|s| s.as_str()).collect();
+        let rp: Vec<&str> = reg_paths.iter().map(|s| s.as_str()).collect();
+        Self { bold: load_font(&bp), regular: load_font(&rp) }
+    }
+
+    fn measure(&self, bold: bool, text: &str, px: f32) -> f32 {
+        let font = if bold { self.bold.as_ref() } else { self.regular.as_ref() };
+        match font {
+            Some(f) => text.chars().map(|ch| f.metrics(ch, px).advance_width).sum(),
+            None => text.chars().count() as f32 * px,
+        }
+    }
+}
+
+struct CaptionLayer {
+    box_w: f32,
+    box_h: f32,
+    lw: usize,
+    lh: usize,
+    /// 预乘 alpha 的 RGBA f32 图层，四周各留 PAD 像素
+    data: Vec<f32>,
+}
+
+const CAP_PAD: usize = 6;
+
+#[inline]
+fn layer_blend(layer: &mut [f32], lw: usize, x: i32, y: i32, r: f32, g: f32, b: f32, a: f32) {
+    if a <= 0.0 || x < 0 || y < 0 {
+        return;
+    }
+    let (ux, uy) = (x as usize, y as usize);
+    if ux >= lw || uy >= layer.len() / (lw * 4) {
+        return;
+    }
+    let i = (uy * lw + ux) * 4;
+    let ia = 1.0 - a;
+    layer[i] = r * a + layer[i] * ia;
+    layer[i + 1] = g * a + layer[i + 1] * ia;
+    layer[i + 2] = b * a + layer[i + 2] * ia;
+    layer[i + 3] = a + layer[i + 3] * ia;
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_text_to_layer(
+    layer: &mut [f32],
+    lw: usize,
+    lh: usize,
+    text: &str,
+    font: &Font,
+    px: f32,
+    center_x: f32,
+    baseline_y: f32,
+    color: [f32; 3],
+    alpha: f32,
+    max_width: f32,
+) {
+    if text.is_empty() {
+        return;
+    }
+    let mut width: f32 = text.chars().map(|ch| font.metrics(ch, px).advance_width).sum();
+    let mut px_eff = px;
+    if width > max_width && width > 0.0 {
+        px_eff = px * (max_width / width);
+        width = text.chars().map(|ch| font.metrics(ch, px_eff).advance_width).sum();
+    }
+    let mut pen_x = center_x - width / 2.0;
+    for ch in text.chars() {
+        let (m, bitmap) = font.rasterize(ch, px_eff);
+        let gx = pen_x + m.xmin as f32;
+        let gy = baseline_y - (m.ymin as f32 + m.height as f32);
+        for row in 0..m.height {
+            for col in 0..m.width {
+                let cov = bitmap[row * m.width + col] as f32 / 255.0;
+                if cov > 0.002 {
+                    let px_i = (gx + col as f32).round() as i32;
+                    let py_i = (gy + row as f32).round() as i32;
+                    let a = cov * alpha;
+                    layer_blend(layer, lw, lw as i32 - lw as i32 + px_i, py_i, color[0], color[1], color[2], a);
+                }
+            }
+        }
+        pen_x += m.advance_width;
+        let _ = lh;
+    }
+}
+
+fn build_caption_layer(W: f64, H: f64, text: &str, text2: Option<&str>, scene: &Scene, fonts: &FontSet) -> CaptionLayer {
+    let fs = ((H * (scene.caption_size / 100.0)).round() as f32).max(10.0);
+    let fs2 = (fs * 0.68).round().max(7.0);
+    let has2 = text2.map(|t| !t.trim().is_empty()).unwrap_or(false);
+    let t2 = text2.unwrap_or("");
+    let w1 = fonts.measure(true, text, fs);
+    let w2 = if has2 { fonts.measure(false, t2, fs2) } else { 0.0 };
+    let pad_x = fs * 0.55;
+    let pad_y = fs * 0.30;
+    let line_h1 = fs * 1.22;
+    let line_h2 = fs2 * 1.35;
+    let box_w = ((W * 0.92).min((w1.max(w2) + pad_x * 2.0) as f64)).max(4.0) as f32;
+    let box_h = (pad_y * 2.0 + line_h1 + if has2 { line_h2 * 0.92 } else { 0.0 }).max(4.0) as f32;
+    let lw = box_w.ceil() as usize + CAP_PAD * 2;
+    let lh = box_h.ceil() as usize + CAP_PAD * 2;
+    let box_wf = box_w;
+    let box_hf = box_h;
+    let mut layer = vec![0f32; lw * lh * 4];
+
+    let bg_alpha = clamp((scene.caption_bg) / 100.0, 0.0, 1.0) as f32;
+    let radius = fs * 0.26;
+    let lw_stroke = ((H * 0.0014) as f32).max(1.0);
+    // 底框
+    if bg_alpha > 0.005 || true {
+        let bx = CAP_PAD as f32;
+        let by = CAP_PAD as f32;
+        for py in 0..lh {
+            for px in 0..lw {
+                let fx = px as f32 + 0.5 - bx;
+                let fy = py as f32 + 0.5 - by;
+                let d = rrect_dist(fx, fy, 0.0, 0.0, box_wf, box_hf, radius);
+                let cov = (0.5 - d).clamp(0.0, 1.0);
+                if cov <= 0.0 {
+                    continue;
+                }
+                if bg_alpha > 0.005 {
+                    layer_blend(&mut layer, lw, px as i32, py as i32, 9.0 / 255.0, 7.0 / 255.0, 18.0 / 255.0, bg_alpha * cov);
+                }
+                // 玻璃描边
+                let band = (lw_stroke / 2.0 + 0.5 - (d + lw_stroke / 2.0).abs()).clamp(0.0, 1.0);
+                if band > 0.0 {
+                    layer_blend(&mut layer, lw, px as i32, py as i32, 1.0, 1.0, 1.0, 0.08 * band * cov);
+                }
+            }
+        }
+    }
+
+    let color = hex_rgb(&scene.caption_color);
+    let col = [color[0] as f32 / 255.0, color[1] as f32 / 255.0, color[2] as f32 / 255.0];
+    let max_w = (W * 0.88) as f32;
+    let center_x = CAP_PAD as f32 + box_wf / 2.0;
+    if let Some(font) = fonts.bold.as_ref() {
+        let baseline1 = CAP_PAD as f32 + pad_y + line_h1 * 0.46 + fs * 0.36;
+        draw_text_to_layer(&mut layer, lw, lh, text, font, fs, center_x, baseline1, col, 1.0, max_w);
+    }
+    if has2 {
+        if let Some(font) = fonts.regular.as_ref() {
+            let baseline2 = CAP_PAD as f32 + pad_y + line_h1 + line_h2 * 0.42 + fs2 * 0.36;
+            draw_text_to_layer(&mut layer, lw, lh, t2, font, fs2, center_x, baseline2, col, 0.82, max_w);
+        }
+    }
+    CaptionLayer { box_w, box_h, lw, lh, data: layer }
+}
+
+/* ============================ 合成一帧 ============================ */
+
+struct Composer {
+    w: u32,
+    h: u32,
+    bg: Vec<u8>,
+    layout: Layout,
+    scene: Scene,
+    zoom: ZoomStyle,
+    clicks: Vec<ClickEvent>,
+    captions: Vec<Caption>,
+    src_w: u32,
+    src_h: u32,
+    fonts: FontSet,
+    cap_cache: HashMap<String, CaptionLayer>,
+}
+
+impl Composer {
+    #[allow(clippy::too_many_arguments)]
+    fn render(&mut self, src_t: f64, timeline_t: f64, src: Option<&[u8]>) -> Vec<u8> {
+        let (w, h) = (self.w, self.h);
+        let mut canvas = self.bg.clone();
+        let l = &self.layout;
+        draw_shadow(&mut canvas, w, h, l);
+
+        // ---------- 画面 ----------
+        let (sw, sh) = if src.is_some() && self.src_w > 0 && self.src_h > 0 {
+            (self.src_w, self.src_h)
+        } else {
+            (self.src_w.max(16), self.src_h.max(16))
+        };
+        let src_aspect = sw as f64 / sh.max(1) as f64;
+        let sample = zoom_at(src_t, &self.clicks, &self.zoom);
+        let (vx, vy, vw, vh) = visible_rect(sample);
+
+        if let Some(src) = src {
+            if src.len() >= (sw * sh * 3) as usize {
+                let sx0 = ((vx * sw as f64).round() as i64).clamp(0, sw as i64 - 1) as u32;
+                let sy0 = ((vy * sh as f64).round() as i64).clamp(0, sh as i64 - 1) as u32;
+                let cw_src = ((vw * sw as f64).round() as u32).max(1).min(sw - sx0);
+                let ch_src = ((vh * sh as f64).round() as u32).max(1).min(sh - sy0);
+                let row_bytes = (cw_src * 3) as usize;
+                let mut crop = image::RgbImage::new(cw_src, ch_src);
+                let dst = crop.as_mut();
+                for row in 0..ch_src as usize {
+                    let s0 = (((sy0 as usize + row) * sw as usize) + sx0 as usize) * 3;
+                    let d0 = row * row_bytes;
+                    dst[d0..d0 + row_bytes].copy_from_slice(&src[s0..s0 + row_bytes]);
+                }
+                let out_w = (l.w.round() as u32).max(2);
+                let out_h = (l.h.round() as u32).max(2);
+                let resized = image::imageops::resize(&crop, out_w, out_h, image::imageops::FilterType::CatmullRom);
+                let rbuf = resized.as_raw();
+                let ox = l.x.round() as i32;
+                let oy = l.y.round() as i32;
+                let (lx, ly, lwf, lhf, lr) = (l.x as f32, l.y as f32, l.w as f32, l.h as f32, l.radius as f32);
+                for row in 0..out_h {
+                    let cy = oy + row as i32;
+                    if cy < 0 || cy >= h as i32 {
+                        continue;
+                    }
+                    let fy = cy as f32 + 0.5;
+                    for col in 0..out_w {
+                        let cx = ox + col as i32;
+                        if cx < 0 || cx >= w as i32 {
+                            continue;
+                        }
+                        let fx = cx as f32 + 0.5;
+                        let d = rrect_dist(fx, fy, lx, ly, lwf, lhf, lr);
+                        if d > 0.5 {
+                            continue;
+                        }
+                        let cov = (0.5 - d).clamp(0.0, 1.0);
+                        let si = ((row * out_w + col) * 3) as usize;
+                        let di = ((cy as u32 * w + cx as u32) * 3) as usize;
+                        if cov >= 0.999 {
+                            canvas[di] = rbuf[si];
+                            canvas[di + 1] = rbuf[si + 1];
+                            canvas[di + 2] = rbuf[si + 2];
+                        } else {
+                            let ia = 1.0 - cov;
+                            canvas[di] = (canvas[di] as f32 * ia + rbuf[si] as f32 * cov) as u8;
+                            canvas[di + 1] = (canvas[di + 1] as f32 * ia + rbuf[si + 1] as f32 * cov) as u8;
+                            canvas[di + 2] = (canvas[di + 2] as f32 * ia + rbuf[si + 2] as f32 * cov) as u8;
+                        }
+                    }
+                }
+                // ---------- 玻璃描边 ----------
+                let stroke = ((w as f64 * 0.0012) as f32).max(1.0);
+                let x0 = (l.x - 2.0).floor().max(0.0) as u32;
+                let x1 = (l.x + l.w + 2.0).ceil().min(w as f64).max(0.0) as u32;
+                let y0 = (l.y - 2.0).floor().max(0.0) as u32;
+                let y1 = (l.y + l.h + 2.0).ceil().min(h as f64).max(0.0) as u32;
+                for py in y0..y1 {
+                    let fy = py as f32 + 0.5;
+                    let row = (py * w) as usize * 3;
+                    for px in x0..x1 {
+                        let fx = px as f32 + 0.5;
+                        let d = rrect_dist(fx, fy, lx, ly, lwf, lhf, lr);
+                        if d > 1.0 || d < -stroke - 1.0 {
+                            continue;
+                        }
+                        let band = (stroke / 2.0 + 0.5 - (d + stroke / 2.0).abs()).clamp(0.0, 1.0);
+                        if band > 0.0 {
+                            blend_px(&mut canvas, row + px as usize * 3, 255.0, 255.0, 255.0, 0.10 * band);
+                        }
+                    }
+                }
+            }
+        }
+
+        // ---------- 点击涟漪 ----------
+        if self.scene.show_clicks {
+            let unit = if l.w / src_aspect > l.h { l.h } else { l.w / src_aspect };
+            let mut ripples: Vec<(f32, f32, f32, f32)> = Vec::new();
+            for c in &self.clicks {
+                if !c.enabled {
+                    continue;
+                }
+                let dt = src_t - c.t;
+                if !(0.0..=0.72).contains(&dt) {
+                    continue;
+                }
+                if c.x < vx || c.x > vx + vw || c.y < vy || c.y > vy + vh {
+                    continue;
+                }
+                let nx = (c.x - vx) / vw;
+                let ny = (c.y - vy) / vh;
+                if nx < -0.08 || nx > 1.08 || ny < -0.08 || ny > 1.08 {
+                    continue;
+                }
+                let p = clamp(dt / 0.72, 0.0, 1.0);
+                let eased = 1.0 - (1.0 - p).powi(3);
+                let alpha = (1.0 - p).powf(1.4) as f32;
+                let cxp = (l.x + nx * l.w) as f32;
+                let cyp = (l.y + ny * l.h) as f32;
+                let ring_r = ((0.014 + 0.05 * eased) * unit) as f32;
+                let ring_lw = ((unit * 0.0075) as f32).max(1.5);
+                let dot_r = (unit * 0.011) as f32;
+                // 内圈柔光
+                let inner_r = ring_r * 0.55;
+                let ext = inner_r + 1.5;
+                draw_clipped(&mut canvas, w, h, l, cxp - ext, cyp - ext, cxp + ext, cyp + ext, |fx, fy| {
+                    let dist = ((fx - cxp).powi(2) + (fy - cyp).powi(2)).sqrt();
+                    let cov = (0.5 + inner_r - dist).clamp(0.0, 1.0);
+                    (190.0, 168.0, 255.0, 0.14 * alpha * cov)
+                });
+                // 外环
+                let ext = ring_r + ring_lw + 1.5;
+                draw_clipped(&mut canvas, w, h, l, cxp - ext, cyp - ext, cxp + ext, cyp + ext, |fx, fy| {
+                    let dist = ((fx - cxp).powi(2) + (fy - cyp).powi(2)).sqrt();
+                    let cov = (0.5 + ring_lw / 2.0 - (dist - ring_r).abs()).clamp(0.0, 1.0);
+                    (232.0, 220.0, 255.0, 0.85 * alpha * cov)
+                });
+                // 中心星点
+                let ext = dot_r + 1.5;
+                draw_clipped(&mut canvas, w, h, l, cxp - ext, cyp - ext, cxp + ext, cyp + ext, |fx, fy| {
+                    let dist = ((fx - cxp).powi(2) + (fy - cyp).powi(2)).sqrt();
+                    let cov = (0.5 + dot_r - dist).clamp(0.0, 1.0);
+                    (255.0, 250.0, 240.0, 0.95 * alpha * cov)
+                });
+                ripples.push((cxp, cyp, ring_r, alpha));
+            }
+            let _ = ripples;
+        }
+
+        // ---------- 字幕 ----------
+        let wf = w as f64;
+        let hf = h as f64;
+        for cap in &self.captions {
+            if timeline_t < cap.start || timeline_t > cap.end {
+                continue;
+            }
+            let enter = smoothstep(cap.start, cap.start + 0.18, timeline_t);
+            let exit = 1.0 - smoothstep(cap.end - 0.16, cap.end, timeline_t);
+            let alpha = clamp(enter * exit, 0.0, 1.0) as f32;
+            if alpha <= 0.001 {
+                continue;
+            }
+            if !self.cap_cache.contains_key(&cap.id) {
+                let layer = build_caption_layer(wf, hf, &cap.text, cap.text2.as_deref(), &self.scene, &self.fonts);
+                self.cap_cache.insert(cap.id.clone(), layer);
+            }
+            let layer = self.cap_cache.get(&cap.id).unwrap();
+            let offset_y = (1.0 - enter) * hf * 0.012;
+            let bottom = hf * (self.scene.caption_bottom / 100.0);
+            let bx = wf / 2.0 - layer.box_w as f64 / 2.0;
+            let by = bottom - layer.box_h as f64 + offset_y;
+            let ox = bx.round() as i32 - CAP_PAD as i32;
+            let oy = by.round() as i32 - CAP_PAD as i32;
+            let lw = layer.lw;
+            let lh = layer.lh;
+            for ly in 0..lh {
+                let y = oy + ly as i32;
+                if y < 0 || y >= h as i32 {
+                    continue;
+                }
+                let row = (y as u32 * w) as usize * 3;
+                for lx in 0..lw {
+                    let x = ox + lx as i32;
+                    if x < 0 || x >= w as i32 {
+                        continue;
+                    }
+                    let p = (ly * lw + lx) * 4;
+                    let la = layer.data[p + 3];
+                    if la <= 0.001 {
+                        continue;
+                    }
+                    let a = la * alpha;
+                    let di = row + x as usize * 3;
+                    let ia = 1.0 - a;
+                    canvas[di] = ((canvas[di] as f32 * ia + layer.data[p] * alpha * 255.0).clamp(0.0, 255.0)) as u8;
+                    canvas[di + 1] = ((canvas[di + 1] as f32 * ia + layer.data[p + 1] * alpha * 255.0).clamp(0.0, 255.0)) as u8;
+                    canvas[di + 2] = ((canvas[di + 2] as f32 * ia + layer.data[p + 2] * alpha * 255.0).clamp(0.0, 255.0)) as u8;
+                }
+            }
+        }
+        canvas
+    }
+}
+
+/* ============================ 音频滤镜 ============================ */
+
+fn build_audio_filter(project: &Project, input_index: usize) -> Option<(String, String)> {
+    let mut parts: Vec<String> = Vec::new();
+    let mut labels: Vec<String> = Vec::new();
+    let mut idx = 0usize;
+    for seg in &project.segments {
+        let len = seg.end - seg.start;
+        if len <= 0.02 {
+            continue;
+        }
+        let start = seg.start.max(0.0);
+        let end = seg.end.max(start + 0.01);
+        parts.push(format!(
+            "[{}:a]atrim=start={:.4}:end={:.4},asetpts=PTS-STARTPTS[s{}]",
+            input_index, start, end, idx
+        ));
+        labels.push(format!("[s{}]", idx));
+        idx += 1;
+    }
+    if labels.is_empty() {
+        return None;
+    }
+    parts.push(format!("{}concat=n={}:v=0:a=1[aout]", labels.join(""), idx));
+    Some((parts.join(";"), "[aout]".to_string()))
+}
+
+fn emit_progress(app: &AppHandle, percent: u32, stage: &str, message: Option<String>) {
+    let _ = app.emit("export:progress", ExportProgress { percent, stage: stage.into(), message });
+}
+
+/* ============================ 导出主流程 ============================ */
+
+struct Decoder {
+    child: Child,
+    stdout: std::process::ChildStdout,
+}
+
+impl Decoder {
+    fn spawn(ffmpeg: &Path, video: &Path, seek: f64) -> Result<Self, String> {
+        let mut cmd = command(ffmpeg);
+        cmd.args(["-hide_banner", "-loglevel", "error", "-i"]).arg(video);
+        if seek > 0.001 {
+            cmd.arg("-ss").arg(format!("{:.3}", seek));
+        }
+        cmd.args(["-f", "rawvideo", "-pix_fmt", "rgb24", "-"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        let mut child = cmd.spawn().map_err(|e| format!("无法启动解码器: {e}"))?;
+        let stdout = child.stdout.take().ok_or_else(|| "解码器没有输出".to_string())?;
+        Ok(Self { child, stdout })
+    }
+
+    fn read_frame(&mut self, buf: &mut [u8]) -> bool {
+        self.stdout.read_exact(buf).is_ok()
+    }
+
+    fn kill(mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+pub fn export_project(
+    app: &AppHandle,
+    project: &Project,
+    options: &ExportOptions,
+    cancel: Arc<AtomicBool>,
+) -> Result<String, String> {
+    let ffmpeg = ffmpeg_or_err(app)?;
+    let base = app.path().app_data_dir().map_err(|e| format!("无法定位数据目录: {e}"))?;
+    let dir = base.join("projects").join(&project.id);
+    let video_path = dir.join(&project.asset.file);
+    if !video_path.is_file() {
+        return Err("找不到工程素材文件，可能已被移动或删除。".into());
+    }
+    let out_path = PathBuf::from(&options.out_path);
+    if let Some(parent) = out_path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let _ = std::fs::remove_file(&out_path);
+
+    emit_progress(app, 0, "准备素材", Some("读取工程与素材".into()));
+
+    // ---------- 仅音频导出 ----------
+    if options.format == "m4a" {
+        if !project.asset.has_audio {
+            return Err("源视频没有音轨，无法只导出音频。".into());
+        }
+        let (filter, label) = build_audio_filter(project, 0)
+            .ok_or_else(|| "时间线为空，无法导出音频。".to_string())?;
+        emit_progress(app, 30, "处理音轨", None);
+        let mut cmd = command(&ffmpeg);
+        cmd.args(["-y", "-hide_banner", "-loglevel", "error", "-i"]).arg(&video_path);
+        cmd.args(["-filter_complex", &filter, "-map", &label, "-c:a", "aac", "-b:a", "192k", "-ar", "48000"])
+            .arg(&out_path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let status = cmd.status().map_err(|e| format!("导出音频失败: {e}"))?;
+        if !status.success() {
+            return Err("FFmpeg 导出音频失败，请检查素材音轨是否完整。".into());
+        }
+        emit_progress(app, 100, "封装完成", None);
+        return Ok(out_path.to_string_lossy().to_string());
+    }
+
+    // ---------- 视频导出 ----------
+    let (W, H) = canvas_size(&project.scene.ratio, options.height);
+    let out_fps = options.fps.clamp(1, 120);
+    let src_fps = if project.asset.fps > 0.5 { project.asset.fps } else { 30.0 };
+    let (sw, sh) = if project.asset.width > 0 && project.asset.height > 0 {
+        (project.asset.width, project.asset.height)
+    } else {
+        (1920, 1080)
+    };
+    let total_frames: u64 = project
+        .segments
+        .iter()
+        .map(|s| ((s.end - s.start).max(0.0) * out_fps as f64).round() as u64)
+        .sum();
+    if total_frames == 0 {
+        return Err("时间线为空，请先在时间线上保留至少一段画面。".into());
+    }
+    let src_aspect = sw as f64 / sh.max(1) as f64;
+    let layout = compute_layout(W, H, &project.scene, src_aspect);
+    let bg = build_background(W, H, &project.scene);
+    let mut composer = Composer {
+        w: W,
+        h: H,
+        bg,
+        layout,
+        scene: project.scene.clone(),
+        zoom: project.zoom.clone(),
+        clicks: project.clicks.clone(),
+        captions: project.captions.clone(),
+        src_w: sw,
+        src_h: sh,
+        fonts: FontSet::load(),
+        cap_cache: HashMap::new(),
+    };
+
+    let has_audio = project.asset.has_audio;
+    let audio_filter = if has_audio { build_audio_filter(project, 1) } else { None };
+
+    // 启动编码器
+    let mut enc = command(&ffmpeg);
+    enc.args([
+        "-y", "-hide_banner", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s",
+        &format!("{W}x{H}"), "-r", &out_fps.to_string(), "-i", "pipe:0",
+    ]);
+    if let Some((filter, label)) = &audio_filter {
+        enc.arg("-i").arg(&video_path);
+        enc.args([
+            "-filter_complex", filter, "-map", "0:v:0", "-map", label, "-c:a", "aac", "-b:a", "192k",
+            "-ar", "48000",
+        ]);
+    } else {
+        enc.args(["-map", "0:v:0", "-an"]);
+    }
+    enc.args([
+        "-c:v", "libx264", "-preset", "medium", "-crf", &options.quality.clamp(8, 42).to_string(),
+        "-pix_fmt", "yuv420p", "-movflags", "+faststart",
+    ])
+    .arg(&out_path)
+    .stdin(Stdio::piped())
+    .stdout(Stdio::null())
+    .stderr(Stdio::null());
+    let mut encoder = enc.spawn().map_err(|e| format!("无法启动 FFmpeg 编码器: {e}"))?;
+    let mut enc_stdin = encoder.stdin.take().ok_or_else(|| "无法写入编码器".to_string())?;
+
+    let frame_bytes = (sw as usize) * (sh as usize) * 3;
+    let mut src_buf = vec![0u8; frame_bytes];
+    let mut done: u64 = 0;
+    let mut last_percent: i64 = -1;
+    emit_progress(app, 1, "合成画面", Some("逐帧合成画面、运镜与字幕".into()));
+
+    for seg in &project.segments {
+        let seg_len = (seg.end - seg.start).max(0.0);
+        let seg_frames = (seg_len * out_fps as f64).round() as u64;
+        if seg_frames == 0 {
+            continue;
+        }
+        let seek = (seg.start - 0.4).max(0.0);
+        let first_idx = (seek * src_fps).round() as i64;
+        let mut decoder = match Decoder::spawn(&ffmpeg, &video_path, seek) {
+            Ok(d) => d,
+            Err(e) => {
+                let _ = encoder.kill();
+                let _ = std::fs::remove_file(&out_path);
+                return Err(e);
+            }
+        };
+        let mut cur_idx = first_idx;
+        if !decoder.read_frame(&mut src_buf) {
+            decoder.kill();
+            continue;
+        }
+        for j in 0..seg_frames {
+            if cancel.load(Ordering::Relaxed) {
+                decoder.kill();
+                let _ = encoder.kill();
+                let _ = std::fs::remove_file(&out_path);
+                return Err("已取消导出".into());
+            }
+            let local_t = j as f64 / out_fps as f64;
+            let src_t = (seg.start + local_t).min(seg.end);
+            let timeline_t = seg.start + local_t;
+            let target = ((src_t * src_fps).floor() as i64).max(first_idx);
+            let mut eof = false;
+            while cur_idx < target {
+                if decoder.read_frame(&mut src_buf) {
+                    cur_idx += 1;
+                } else {
+                    eof = true;
+                    break;
+                }
+            }
+            let frame = composer.render(src_t, timeline_t, Some(&src_buf));
+            if enc_stdin.write_all(&frame).is_err() {
+                decoder.kill();
+                let _ = encoder.wait();
+                let _ = std::fs::remove_file(&out_path);
+                return Err("编码器意外退出，导出失败。".into());
+            }
+            done += 1;
+            let percent = ((done as f64 / total_frames as f64) * 97.0) as i64 + 2;
+            if percent != last_percent && (percent % 2 == 0 || done == total_frames) {
+                last_percent = percent;
+                emit_progress(app, percent.min(99) as u32, "合成画面", None);
+            }
+            if eof {
+                let _ = j;
+                // 素材帧耗尽：后续输出帧重复最后一帧
+            }
+        }
+        decoder.kill();
+    }
+    drop(enc_stdin);
+    emit_progress(app, 99, "封装完成", Some("正在写入 MP4 容器".into()));
+    let status = encoder.wait().map_err(|e| format!("等待编码器失败: {e}"))?;
+    if !status.success() || !out_path.is_file() {
+        let _ = std::fs::remove_file(&out_path);
+        return Err("FFmpeg 编码失败，请检查磁盘空间与素材完整性。".into());
+    }
+    emit_progress(app, 100, "封装完成", None);
+    Ok(out_path.to_string_lossy().to_string())
+}

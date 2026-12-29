@@ -1,0 +1,493 @@
+import { useEffect, useRef, useState } from "react";
+import {
+  ArrowUpRight,
+  Captions,
+  CircleHelp,
+  Clock3,
+  Film,
+  FolderOpen,
+  Info,
+  Layers,
+  MousePointer2,
+  Play,
+  Plus,
+  Scissors,
+  Sparkles,
+  Trash2,
+  Upload,
+  Video,
+} from "lucide-react";
+import { useApp } from "../store/app";
+import type { Project } from "../lib/types";
+import { api } from "../lib/tauri";
+import { DEMO_PROJECT } from "../lib/demo";
+import { renderStage } from "../lib/compose";
+import { getPoster } from "../lib/thumbs";
+import { fmtClock, fmtDate } from "../lib/format";
+import { ratioInfo, SCENE_PRESETS } from "../lib/scene";
+import { timelineDuration } from "../lib/zoom";
+import { BrandLockup, BrandMark } from "./Logo";
+import { Modal, ModalHeader } from "./ui";
+
+export function usePoster(project: Project) {
+  const [poster, setPoster] = useState<string | null>(null);
+  useEffect(() => {
+    let alive = true;
+    void (async () => {
+      try {
+        const url = await api.projectVideoUrl(project);
+        const p = await getPoster(url, project.asset.duration);
+        if (alive) setPoster(p);
+      } catch {
+        /* noop */
+      }
+    })();
+    return () => {
+      alive = false;
+    };
+  }, [project.id, project.asset.file]);
+  return poster;
+}
+
+function ProjectCard({ project, onOpen, onDelete }: { project: Project; onOpen: () => void; onDelete: () => void }) {
+  const poster = usePoster(project);
+  const dur = timelineDuration(project);
+  const stops = Math.max(0, project.segments.length - 1);
+  return (
+    <article className="project-card" onClick={onOpen}>
+      <div className="project-cover">
+        {poster ? (
+          <img src={poster} alt="" draggable={false} />
+        ) : (
+          <div className="project-cover-fallback">
+            <BrandMark size={38} />
+            <span>{project.name}</span>
+          </div>
+        )}
+        <div className="project-cover-shade" />
+        <div className="project-cover-top">
+          <span className="pill pill-glass">{project.scene.ratio}</span>
+          {stops > 0 && <span className="pill pill-glass">{stops} 处剪辑</span>}
+        </div>
+        <div className="project-cover-bottom">
+          <span className="project-cover-dur mono">{fmtClock(dur)}</span>
+          <div className="project-cover-actions">
+            <button
+              type="button"
+              className="cover-del"
+              aria-label="删除项目"
+              onClick={(e) => {
+                e.stopPropagation();
+                onDelete();
+              }}
+            >
+              <Trash2 size={14} />
+            </button>
+            <span className="cover-open">
+              <Play size={15} fill="currentColor" />
+            </span>
+          </div>
+        </div>
+      </div>
+      <div className="project-meta">
+        <div className="project-title">{project.name}</div>
+        <div className="project-sub">
+          <Clock3 size={12} />
+          <span>{fmtDate(project.updatedAt)}</span>
+          <span className="dot-sep">·</span>
+          <span>{project.clicks.filter((c) => c.enabled).length} 次点击运镜</span>
+        </div>
+      </div>
+    </article>
+  );
+}
+
+/** 首页主视觉：用真实合成器循环播放演示片段的自动运镜，而不是静态海报。 */
+function HeroPreview() {
+  const canvasRef = useRef<HTMLCanvasElement>(null);
+  const videoRef = useRef<HTMLVideoElement>(null);
+
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    const video = videoRef.current;
+    if (!canvas || !video) return;
+    const ctx = canvas.getContext("2d");
+    if (!ctx) return;
+    let raf = 0;
+    let start = performance.now();
+    let lastElapsed = -1;
+    const W = 1280;
+    const H = 720;
+    canvas.width = W;
+    canvas.height = H;
+    const loop = () => {
+      raf = requestAnimationFrame(loop);
+      const elapsed = ((performance.now() - start) / 1000) % 4.6;
+      const t = 3.9 + elapsed; // 3.9s → 8.5s，覆盖两次点击
+      if (video.readyState >= 2) {
+        try {
+          if (elapsed < lastElapsed || video.paused) {
+            // 循环回绕或自动播放被拦截时，手动回到片段起点
+            video.currentTime = t;
+          } else if (Math.abs(video.currentTime - t) > 0.35) {
+            video.currentTime = t;
+          }
+        } catch {
+          /* noop */
+        }
+      }
+      lastElapsed = elapsed;
+      renderStage(ctx, W, H, video.readyState >= 2 ? video : null, DEMO_PROJECT, t, { emptyLabel: "" });
+    };
+    const onReady = () => {
+      start = performance.now();
+      lastElapsed = -1;
+      try {
+        video.currentTime = 3.9;
+      } catch {
+        /* noop */
+      }
+      void video.play().catch(() => {
+        /* 自动播放被拦截时退回逐帧 seek */
+      });
+    };
+    video.addEventListener("loadeddata", onReady);
+    if (video.readyState >= 2) onReady();
+    loop();
+    return () => {
+      cancelAnimationFrame(raf);
+      video.removeEventListener("loadeddata", onReady);
+    };
+  }, []);
+
+  return (
+    <div className="hero-preview">
+      <div className="hero-preview-frame">
+        <div className="hero-preview-bar">
+          <span />
+          <span />
+          <span />
+          <div className="hero-preview-title">星幕 · 三分钟上手</div>
+          <div className="hero-preview-badge">
+            <MousePointer2 size={12} />
+            自动运镜
+          </div>
+        </div>
+        <canvas ref={canvasRef} className="hero-preview-canvas" />
+      </div>
+      <video ref={videoRef} src="/demo/demo.webm" muted playsInline preload="auto" className="hidden-media" />
+      <div className="hero-float-card">
+        <div className="hero-float-icon">
+          <Sparkles size={14} />
+        </div>
+        <div>
+          <div className="hero-float-title">点击 → 推近 1.9×</div>
+          <div className="hero-float-sub">慢快慢缓动，焦点跟随你的光标</div>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+export function HomeView() {
+  const { projects, loading, ffmpeg, openProject, goRecord, goHome } = useApp();
+  const [modal, setModal] = useState<"guide" | "about" | "templates" | null>(null);
+  const [importing, setImporting] = useState(false);
+  const removeProject = useApp((s) => s.removeProject);
+  const toast = useApp((s) => s.toast);
+
+  const onImport = async () => {
+    try {
+      const path = await api.pickVideoFile();
+      if (!path) return;
+      setImporting(true);
+      const p = await api.importVideo(path);
+      openProject(p);
+    } catch (err) {
+      toast(`导入失败：${String(err)}`, "warn");
+    } finally {
+      setImporting(false);
+    }
+  };
+
+  const onDelete = async (p: Project) => {
+    if (p.id === DEMO_PROJECT.id) {
+      toast("演示项目会一直留在这里陪你", "info");
+      return;
+    }
+    await removeProject(p.id);
+  };
+
+  const recent = projects.slice(0, 6);
+
+  return (
+    <div className="home">
+      <aside className="home-side">
+        <div className="home-brand" onClick={goHome} role="button" tabIndex={0}>
+          <BrandLockup />
+        </div>
+        <p className="home-tagline">把屏幕，录成一块星幕。</p>
+        <nav className="home-nav">
+          <button type="button" className="nav-item is-active">
+            <Film size={16} />
+            <span>创作台</span>
+          </button>
+          <button type="button" className="nav-item" onClick={() => setModal("templates")}>
+            <Layers size={16} />
+            <span>场景模板</span>
+          </button>
+          <button type="button" className="nav-item" onClick={() => setModal("guide")}>
+            <CircleHelp size={16} />
+            <span>使用指南</span>
+          </button>
+          <button type="button" className="nav-item" onClick={() => setModal("about")}>
+            <Info size={16} />
+            <span>关于星幕</span>
+          </button>
+        </nav>
+        <div className="home-side-foot">
+          <div className={`status-card ${ffmpeg?.ok ? "" : "is-warn"}`}>
+            <div className="status-dot" />
+            <div>
+              <div className="status-title">{ffmpeg?.ok ? "FFmpeg 已就绪" : "FFmpeg 未找到"}</div>
+              <div className="status-sub">{ffmpeg?.version ? ffmpeg.version.slice(0, 38) : "录制与导出需要它"}</div>
+            </div>
+          </div>
+          <div className="home-version">
+            <span>StarVeil Desktop</span>
+            <span className="mono">v0.1.0</span>
+          </div>
+        </div>
+      </aside>
+
+      <main className="home-main">
+        <section className="hero">
+          <div className="hero-copy">
+            <div className="eyebrow">
+              <span className="eyebrow-line" />
+              WINDOWS RECORDING &amp; MOTION STUDIO
+            </div>
+            <h1>
+              把屏幕，
+              <br />
+              录成一块<span className="grad-text">星幕</span>。
+            </h1>
+            <p className="hero-sub">
+              每次点击都会变成一次从容的运镜。录完即可在时间线上剪掉口误、微调镜头、配上双语字幕，再用你的专属场景导出成片。
+            </p>
+            <div className="hero-actions">
+              <button type="button" className="btn btn-primary btn-lg" onClick={goRecord}>
+                <Video size={17} />
+                开始录制
+              </button>
+              <button type="button" className="btn btn-ghost btn-lg" onClick={() => void onImport()} disabled={importing}>
+                <Upload size={16} />
+                {importing ? "正在导入…" : "导入视频"}
+              </button>
+            </div>
+            <div className="hero-pills">
+              <span className="feature-pill">
+                <MousePointer2 size={13} /> 点击自动运镜
+              </span>
+              <span className="feature-pill">
+                <Scissors size={13} /> 时间线精剪
+              </span>
+              <span className="feature-pill">
+                <Captions size={13} /> 双语字幕
+              </span>
+              <span className="feature-pill">
+                <Layers size={13} /> 场景预设
+              </span>
+            </div>
+          </div>
+          <HeroPreview />
+        </section>
+
+        <section className="home-section">
+          <div className="section-head">
+            <div>
+              <h2>继续创作</h2>
+              <p>最近的录制和导入都收在这里，选中即可回到上次的播放头。</p>
+            </div>
+            {projects.length > 0 && (
+              <span className="section-count">
+                <FolderOpen size={14} />
+                共 {projects.length} 个项目
+              </span>
+            )}
+          </div>
+
+          {loading ? (
+            <div className="project-grid">
+              {[0, 1, 2].map((i) => (
+                <div className="project-card skeleton" key={i}>
+                  <div className="project-cover" />
+                </div>
+              ))}
+            </div>
+          ) : recent.length === 0 ? (
+            <div className="empty-card">
+              <div className="empty-orb">
+                <BrandMark size={46} />
+              </div>
+              <div>
+                <h3>还没有录制，星幕已经准备好了</h3>
+                <p>按下「开始录制」，或导入一段已有的屏幕视频，第一次点击就会生成你的第一段运镜。</p>
+              </div>
+              <div className="empty-actions">
+                <button type="button" className="btn btn-primary" onClick={goRecord}>
+                  <Video size={15} /> 新建录制
+                </button>
+                <button type="button" className="btn btn-ghost" onClick={() => void onImport()}>
+                  <Upload size={15} /> 导入视频
+                </button>
+              </div>
+            </div>
+          ) : (
+            <div className="project-grid">
+              {recent.map((p) => (
+                <ProjectCard key={p.id} project={p} onOpen={() => openProject(p)} onDelete={() => void onDelete(p)} />
+              ))}
+              <button type="button" className="project-new" onClick={goRecord}>
+                <span className="project-new-icon">
+                  <Plus size={20} />
+                </span>
+                <span className="project-new-title">新建录制</span>
+                <span className="project-new-sub">屏幕 · 窗口 · 自动运镜</span>
+              </button>
+            </div>
+          )}
+        </section>
+
+        <section className="home-section">
+          <div className="section-head">
+            <div>
+              <h2>星幕的拿手好戏</h2>
+              <p>把 DogSC 的自动运镜、场景预设与多轨剪辑，带到 Windows 和你的工作流里。</p>
+            </div>
+          </div>
+          <div className="feature-grid">
+            {[
+              {
+                icon: <MousePointer2 size={18} />,
+                title: "点击成轨",
+                desc: "全局记录鼠标点击，自动生成推近、停留、平移与回落，按住缓动慢慢看。",
+              },
+              {
+                icon: <Scissors size={18} />,
+                title: "口误即剪",
+                desc: "S 切开、D 删除、Q/W 修剪到播放头，多段剪辑自动接上并同步字幕。",
+              },
+              {
+                icon: <Captions size={18} />,
+                title: "双语字幕",
+                desc: "在画布上看最终样式，支持第二语言、SRT 导入导出与烧录导出。",
+              },
+              {
+                icon: <Layers size={18} />,
+                title: "一块星幕，多种比例",
+                desc: "背景、边距、圆角、阴影与比例都能存成场景预设，竖屏方形一键切换。",
+              },
+            ].map((f) => (
+              <div className="feature-card" key={f.title}>
+                <div className="feature-icon">{f.icon}</div>
+                <div className="feature-title">{f.title}</div>
+                <div className="feature-desc">{f.desc}</div>
+              </div>
+            ))}
+          </div>
+        </section>
+      </main>
+
+      <Modal open={modal === "guide"} onClose={() => setModal(null)} width={560}>
+        <ModalHeader title="使用指南" sub="从第一次点击到第一支成片" onClose={() => setModal(null)} />
+        <div className="guide-list">
+          {[
+            ["01", "录一段操作", "在「新建录制」里选显示器或窗口，设置帧率与麦克风。开始后每次点击都会记录为运镜依据。"],
+            ["02", "让镜头自己动", "点击会生成推近与回落，连续的点击合并为一次运镜，焦点平滑移动。右栏可调倍率、停留与缓动。"],
+            ["03", "剪掉口误", "把播放头移到口误开头按 S 切开，移到结尾再按 S，选中中间片段按 D 删除，后面的画面自动接上。"],
+            ["04", "字幕与场景", "在字幕页添加并校对台词，在画布页调比例、背景与圆角；常用的组合存成场景预设。"],
+            ["05", "导出成片", "按 Ctrl + E 打开导出，选择 1080p / 720p、帧率与画质，导出为 MP4 或仅音频 M4A。"],
+          ].map(([n, t, d]) => (
+            <div className="guide-item" key={n}>
+              <span className="guide-num mono">{n}</span>
+              <div>
+                <div className="guide-title">{t}</div>
+                <div className="guide-desc">{d}</div>
+              </div>
+            </div>
+          ))}
+        </div>
+        <div className="modal-foot">
+          <span className="modal-hint">快捷键：空格 播放 · S 切开 · D 删除 · Q/W 修剪 · ←/→ 逐帧 · M 标记</span>
+          <button type="button" className="btn btn-primary" onClick={() => setModal(null)}>
+            知道了
+          </button>
+        </div>
+      </Modal>
+
+      <Modal open={modal === "templates"} onClose={() => setModal(null)} width={640}>
+        <ModalHeader title="场景模板" sub="编辑时可以随时套用，也可另存为你的专属预设" onClose={() => setModal(null)} />
+        <div className="template-grid">
+          {SCENE_PRESETS.map((preset) => {
+            const ratio = ratioInfo(preset.scene.ratio);
+            return (
+              <div className="template-card" key={preset.id}>
+                <div
+                  className="template-swatch"
+                  style={{ background: `linear-gradient(${preset.scene.bgAngle}deg, ${preset.scene.bgFrom}, ${preset.scene.bgTo})` }}
+                >
+                  <div
+                    className="template-inner"
+                    style={{ borderRadius: `${preset.scene.radius * 1.3}px`, boxShadow: `0 8px 20px rgba(0,0,0,${preset.scene.shadow / 140})` }}
+                  >
+                    <BrandMark size={22} />
+                  </div>
+                </div>
+                <div className="template-meta">
+                  <div className="template-name">{preset.name}</div>
+                  <div className="template-sub">
+                    {preset.scene.ratio} · 圆角 {preset.scene.radius} · 边距 {preset.scene.padding}
+                  </div>
+                </div>
+              </div>
+            );
+          })}
+        </div>
+        <div className="modal-foot">
+          <span className="modal-hint">套用入口在剪辑台右上角的「场景预设」。</span>
+          <button type="button" className="btn btn-primary" onClick={() => setModal(null)}>
+            好的
+          </button>
+        </div>
+      </Modal>
+
+      <Modal open={modal === "about"} onClose={() => setModal(null)} width={520}>
+        <ModalHeader title="关于星幕 StarVeil" sub="Windows 端的自动运镜录屏与剪辑工作室" onClose={() => setModal(null)} />
+        <div className="about-body">
+          <div className="about-brand">
+            <BrandMark size={58} />
+            <div>
+              <div className="about-name">StarVeil <span className="about-cn">星幕</span></div>
+              <div className="about-ver mono">Desktop v0.1.0 · 启明星</div>
+            </div>
+          </div>
+          <p className="about-p">
+            星幕的灵感来自开源项目 <strong>DogSC</strong>（神烦老狗，MIT License）：跟随点击自动运镜、录完还能微调取景。我们按 MIT 许可学习它的想法与特色，重写了 Windows 端的技术栈、界面与品牌，并补上适合 Windows 录制习惯的工作流。
+          </p>
+          <p className="about-p">
+            星幕不是 DogSC 的官方 Windows 版本，也与原作者没有隶属关系。界面、文案与图标均为原创设计。
+          </p>
+          <div className="about-links">
+            <button type="button" className="btn btn-ghost" onClick={() => void api.openExternal("https://github.com/laogou717/dogsc")}>
+              <ArrowUpRight size={14} /> 原项目 DogSC
+            </button>
+            <button type="button" className="btn btn-ghost" onClick={() => void api.openExternal("https://github.com/wang-stares")}>
+              <ArrowUpRight size={14} /> wang-stares
+            </button>
+          </div>
+        </div>
+      </Modal>
+    </div>
+  );
+}
