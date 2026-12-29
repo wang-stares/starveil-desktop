@@ -79,6 +79,7 @@ impl HookHandle {
         if let Some(tid) = self.thread_id.take() {
             unsafe {
                 
+                use windows::Win32::Foundation::{LPARAM, WPARAM};
                 use windows::Win32::UI::WindowsAndMessaging::{PostThreadMessageW, WM_QUIT};
                 let _ = PostThreadMessageW(tid, WM_QUIT, WPARAM(0), LPARAM(0));
             }

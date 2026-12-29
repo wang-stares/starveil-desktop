@@ -135,7 +135,7 @@ pub fn start_recording(app: &AppHandle, req: &RecordRequest) -> Result<Recording
     let crf = req.crf.clamp(10, 32);
 
     // 计算捕获区域（物理像素）
-    let mut region: (i32, i32, i32, i32) = (0, 0, 0, 0);
+    let region: (i32, i32, i32, i32);
     #[cfg(windows)]
     let mut monitor_item: Option<Monitor> = None;
     #[cfg(windows)]
