@@ -1,7 +1,6 @@
 import { create } from "zustand";
 import { api } from "../lib/tauri";
-import { upsertProbe } from "../lib/update";
-import type { ProbeResult, UpdateInfo, UpdateProgress, UpdateSource } from "../lib/types";
+import type { UpdateInfo, UpdateProgress } from "../lib/types";
 import { useApp } from "./app";
 
 export type UpdatePhase =
@@ -9,7 +8,6 @@ export type UpdatePhase =
   | "checking"
   | "upToDate"
   | "available"
-  | "probing"
   | "downloading"
   | "verifying"
   | "ready"
@@ -49,7 +47,6 @@ interface UpdateStore {
   dialogOpen: boolean;
   phase: UpdatePhase;
   info: UpdateInfo | null;
-  probes: ProbeResult[];
   progress: UpdateProgress | null;
   error: string | null;
   autoCheck: boolean;
@@ -74,7 +71,6 @@ export const useUpdate = create<UpdateStore>((set, get) => ({
   dialogOpen: false,
   phase: "idle",
   info: null,
-  probes: [],
   progress: null,
   error: null,
   autoCheck: readPref(PREF_AUTO_CHECK, true),
@@ -87,13 +83,10 @@ export const useUpdate = create<UpdateStore>((set, get) => ({
 
     void api.onUpdateProgress((p) => {
       const st = get();
-      if (!["probing", "downloading", "verifying"].includes(st.phase)) return;
-      const nextPhase: UpdatePhase = p.phase === "verifying" ? "verifying" : p.phase === "done" ? st.phase : "downloading";
+      if (!["downloading", "verifying"].includes(st.phase)) return;
+      const nextPhase: UpdatePhase = p.phase === "verifying" ? "verifying" : "downloading";
+      if (p.phase === "done") return;
       set({ progress: p, phase: nextPhase });
-    });
-    void api.onUpdateProbe((p) => {
-      if (get().phase !== "probing") return;
-      set((st) => ({ probes: upsertProbe(st.probes, p) }));
     });
 
     if (api.mode === "tauri" && get().autoCheck) {
@@ -116,7 +109,7 @@ export const useUpdate = create<UpdateStore>((set, get) => ({
     writePref(PREF_AUTO_CHECK, v);
     set({ autoCheck: v });
     const phase = get().phase;
-    if (v && api.mode === "tauri" && !["checking", "probing", "downloading", "verifying", "ready"].includes(phase)) {
+    if (v && api.mode === "tauri" && !["checking", "downloading", "verifying", "ready"].includes(phase)) {
       void get().checkForUpdates({ manual: false });
     }
   },
@@ -134,15 +127,15 @@ export const useUpdate = create<UpdateStore>((set, get) => ({
     const manual = opts.manual === true;
     const st = get();
     if (manual) set({ dialogOpen: true });
-    if (["checking", "probing", "downloading", "verifying", "ready"].includes(st.phase)) return;
+    if (["checking", "downloading", "verifying", "ready"].includes(st.phase)) return;
 
     downloadToken += 1;
     cancelRequested = false;
-    set({ phase: "checking", error: null, probes: [], progress: null, cancelling: false });
+    set({ phase: "checking", error: null, progress: null, cancelling: false });
     try {
       const info = await api.checkUpdate();
       if (!info.available) {
-        set({ phase: "upToDate", info, probes: [], progress: null, error: null });
+        set({ phase: "upToDate", info, progress: null, error: null });
         return;
       }
       if (info.downloadedPath) {
@@ -150,24 +143,23 @@ export const useUpdate = create<UpdateStore>((set, get) => ({
         set({
           phase: "ready",
           info,
-          probes: [],
           error: null,
           progress: { phase: "done", sourceId: null, sourceLabel: "已下载到本机", downloaded: size, total: size, speedBps: 0 },
         });
         if (!manual) useApp.getState().toast(`新版本 v${info.latestVersion} 已就绪，可在左下角安装`, "ok");
         return;
       }
-      set({ phase: "available", info, probes: [], progress: null, error: null });
+      set({ phase: "available", info, progress: null, error: null });
       if (get().autoDownload) {
-        if (!manual) useApp.getState().toast(`发现新版本 v${info.latestVersion}，正在后台测速下载`, "info");
+        if (!manual) useApp.getState().toast(`发现新版本 v${info.latestVersion}，正在后台下载`, "info");
         void get().startDownload(!manual);
       }
     } catch (err) {
       const msg = errorMessage(err);
       if (manual || get().dialogOpen) {
-        set({ phase: "error", error: msg });
+        set({ phase: "error", error: msg, info: null, progress: null });
       } else {
-        set({ phase: "idle", error: null, probes: [], progress: null });
+        set({ phase: "idle", error: null, progress: null });
       }
     }
   },
@@ -176,41 +168,32 @@ export const useUpdate = create<UpdateStore>((set, get) => ({
     const st = get();
     const info = st.info;
     if (!info?.available || !info.asset) return;
-    if (["probing", "downloading", "verifying", "ready"].includes(st.phase)) return;
+    if (["downloading", "verifying", "ready"].includes(st.phase)) return;
 
     const token = ++downloadToken;
     cancelRequested = false;
-    set({ phase: "probing", probes: [], progress: null, error: null, cancelling: false });
+    const prev = st.progress;
+    set({
+      phase: "downloading",
+      error: null,
+      cancelling: false,
+      progress: {
+        phase: "connecting",
+        sourceId: null,
+        sourceLabel: "",
+        downloaded: prev?.downloaded ?? 0,
+        total: info.asset.size,
+        speedBps: 0,
+      },
+    });
 
     try {
-      const results = await api.probeUpdateSources(info.sources);
-      if (token !== downloadToken) return;
-      const sorted = [...results].sort((a, b) => Number(b.ok) - Number(a.ok) || b.speedBps - a.speedBps);
-      set({ probes: sorted });
-      if (cancelRequested) {
-        set({ phase: "available", probes: [], progress: null, cancelling: false, error: null });
-        return;
-      }
-      const okProbes = sorted.filter((p) => p.ok);
-      if (okProbes.length === 0) {
-        set({ phase: "error", error: "所有下载源都不可用，请检查网络后重试" });
-        return;
-      }
-
-      const byId = new Map<string, UpdateSource>(info.sources.map((s) => [s.id, s]));
-      const ordered = okProbes.map((p) => byId.get(p.id)).filter((s): s is UpdateSource => Boolean(s));
-      const fastest = ordered[0];
-      set({
-        phase: "downloading",
-        progress: { phase: "downloading", sourceId: fastest.id, sourceLabel: fastest.label, downloaded: 0, total: info.asset.size, speedBps: 0 },
-      });
-
       const path = await api.downloadUpdate({
         version: info.latestVersion,
         assetName: info.asset.name,
         size: info.asset.size,
         sha256: info.asset.sha256,
-        sources: ordered,
+        sources: info.sources,
       });
       if (token !== downloadToken) return;
       const size = info.asset.size;
@@ -228,7 +211,7 @@ export const useUpdate = create<UpdateStore>((set, get) => ({
       if (token !== downloadToken) return;
       const msg = errorMessage(err);
       if (cancelRequested || msg.includes("取消")) {
-        set({ phase: "available", progress: null, error: null, cancelling: false });
+        set({ phase: "available", error: null, cancelling: false });
         return;
       }
       set({ phase: "error", error: msg, cancelling: false });
@@ -237,13 +220,8 @@ export const useUpdate = create<UpdateStore>((set, get) => ({
 
   cancelDownload() {
     const st = get();
-    if (!["probing", "downloading", "verifying"].includes(st.phase)) return;
+    if (!["downloading", "verifying"].includes(st.phase)) return;
     cancelRequested = true;
-    if (st.phase === "probing") {
-      downloadToken += 1;
-      set({ phase: "available", probes: [], progress: null, error: null, cancelling: false });
-      return;
-    }
     set({ cancelling: true });
     void api.cancelUpdateDownload();
   },

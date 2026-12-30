@@ -5,9 +5,7 @@ import {
   CheckCircle2,
   Download,
   ExternalLink,
-  Gauge,
   RefreshCw,
-  Server,
   Sparkles,
 } from "lucide-react";
 import { api } from "../lib/tauri";
@@ -17,18 +15,18 @@ import {
   formatBytes,
   formatReleaseDate,
   formatSpeed,
-  orderSourceRows,
   progressPercent,
 } from "../lib/update";
 import { useUpdate } from "../store/update";
 import { BrandMark } from "./Logo";
 import { Modal, ModalHeader, Toggle } from "./ui";
 
+const RELEASES_URL = "https://github.com/wang-stares/starveil-desktop/releases";
+
 export function UpdateDialog() {
   const dialogOpen = useUpdate((s) => s.dialogOpen);
   const phase = useUpdate((s) => s.phase);
   const info = useUpdate((s) => s.info);
-  const probes = useUpdate((s) => s.probes);
   const progress = useUpdate((s) => s.progress);
   const error = useUpdate((s) => s.error);
   const autoCheck = useUpdate((s) => s.autoCheck);
@@ -48,11 +46,11 @@ export function UpdateDialog() {
   const asset = info?.asset ?? null;
   const notes = cleanReleaseNotes(info?.notes ?? "");
   const released = formatReleaseDate(info?.publishedAt ?? "");
-  const rows = info ? orderSourceRows(info.sources, probes) : [];
-  const firstOkId = rows.find((r) => r.probe?.ok)?.source.id ?? null;
-  const percent = progressPercent(progress?.downloaded ?? 0, progress?.total ?? asset?.size ?? 0);
-  const showSourceRows = available && info != null && ["probing", "downloading", "verifying", "ready", "error"].includes(phase);
-  const isBusy = phase === "probing" || phase === "downloading" || phase === "verifying";
+  const total = progress?.total ?? asset?.size ?? 0;
+  const downloaded = progress?.downloaded ?? 0;
+  const percent = progressPercent(downloaded, total);
+  const isBusy = phase === "downloading" || phase === "verifying";
+  const hasPartial = available && !isBusy && phase !== "ready" && downloaded > 0;
 
   const stateChip =
     phase === "checking"
@@ -62,7 +60,9 @@ export function UpdateDialog() {
         : phase === "ready"
           ? "待安装"
           : phase === "error"
-            ? "更新失败"
+            ? available
+              ? "更新未完成"
+              : "检查失败"
             : available
               ? "发现新版本"
               : "版本更新";
@@ -77,9 +77,13 @@ export function UpdateDialog() {
     }
   };
 
+  const openReleasePage = () => {
+    void api.openExternal(info?.releaseUrl || RELEASES_URL);
+  };
+
   return (
     <Modal open={dialogOpen} onClose={closeDialog} width={620} className="update-dialog">
-      <ModalHeader title="版本更新" sub="自动识别新版本 · 多下载源测速 · 从最快线路下载" onClose={closeDialog} />
+      <ModalHeader title="版本更新" sub="自动识别新版本 · 断点续传 · 线路自动切换" onClose={closeDialog} />
       <div className="update-body">
         <div className={`update-hero ${available ? "is-new" : ""} ${phase === "ready" ? "is-ready" : ""}`}>
           <div className="update-hero-main">
@@ -106,10 +110,17 @@ export function UpdateDialog() {
             </div>
           </div>
           <div className="update-hero-sub">
-            {phase === "checking" && "正在连接 GitHub 检查最新版本…"}
-            {phase === "upToDate" && `已是最新版本，星幕会在启动时按设置自动检查更新。`}
-            {phase === "idle" && "点击「检查更新」识别 GitHub 上的最新版本，也可以开启自动更新。"}
-            {available && latest && phase !== "checking" && phase !== "upToDate" && (
+            {phase === "checking" && "正在检查最新版本…"}
+            {phase === "upToDate" && "当前已是最新版本，星幕会在启动时按设置自动检查更新。"}
+            {phase === "idle" && "点击「检查更新」识别最新版本，也可以开启自动更新。"}
+            {phase === "ready" && latest && (
+              <>
+                新版本 <strong>v{latest}</strong> 已下载并校验完成，点击下方按钮即可安装。
+              </>
+            )}
+            {phase === "error" && !available && "检查更新没有完成，请检查网络后重试。"}
+            {phase === "error" && available && "更新没有完成，点击下方按钮继续下载，或用浏览器打开发布页。"}
+            {phase === "available" && latest && (
               <>
                 发现新版本 <strong>v{latest}</strong>
                 {released && <> · 发布于 {released}</>}
@@ -131,7 +142,7 @@ export function UpdateDialog() {
           <div className="update-auto-row">
             <div>
               <strong>自动下载更新</strong>
-              <span>发现新版本后自动测速，并从最快下载源下载安装包。</span>
+              <span>发现新版本后自动分块下载，支持断点续传与线路切换。</span>
             </div>
             <Toggle checked={autoDownload} onChange={setAutoDownload} label="自动下载更新" />
           </div>
@@ -141,11 +152,7 @@ export function UpdateDialog() {
           <div className="update-notes-block">
             <div className="update-section-head">
               <span>更新内容{info?.releaseName ? ` · ${info.releaseName}` : ""}</span>
-              <button
-                type="button"
-                className="update-link"
-                onClick={() => void api.openExternal(info?.releaseUrl || "https://github.com/wang-stares/starveil-desktop/releases")}
-              >
+              <button type="button" className="update-link" onClick={openReleasePage}>
                 完整发布说明 <ExternalLink size={11} />
               </button>
             </div>
@@ -157,81 +164,43 @@ export function UpdateDialog() {
           <div className="update-progress-block">
             <div className="update-progress-head">
               <span className="update-progress-title">
-                <Gauge size={14} />
-                {phase === "probing" && "正在测试下载源速度…"}
-                {phase === "downloading" && `正在从 ${progress?.sourceLabel || "最快线路"} 下载`}
-                {phase === "verifying" && "正在校验安装包完整性…"}
+                <Download size={14} />
+                {phase === "downloading"
+                  ? progress?.sourceLabel
+                    ? `正在从 ${progress.sourceLabel} 下载`
+                    : "正在连接下载线路…"
+                  : "正在校验安装包完整性…"}
               </span>
-              <span className="update-progress-pct">{phase === "probing" ? "测速中" : `${percent}%`}</span>
+              <span className="update-progress-pct">{phase === "verifying" ? "校验中" : `${percent}%`}</span>
             </div>
             <div className="update-bar">
-              <span
-                className={phase === "probing" ? "is-indeterminate" : ""}
-                style={{ width: phase === "probing" ? "38%" : phase === "verifying" ? "100%" : `${Math.max(2, percent)}%` }}
-              />
+              <span style={{ width: phase === "verifying" ? "100%" : `${Math.max(2, percent)}%` }} />
             </div>
             <div className="update-progress-sub">
-              {phase === "probing" && "同时测试各下载源，选择速度最快的一条线路"}
               {phase === "downloading" &&
-                `${formatBytes(progress?.downloaded ?? 0)} / ${formatBytes(progress?.total ?? asset?.size ?? 0)} · ${formatSpeed(progress?.speedBps ?? 0)}`}
-              {phase === "verifying" && "正在核对文件大小与 SHA-256，请稍候"}
+                (progress?.sourceId
+                  ? `${formatBytes(downloaded)} / ${formatBytes(total)} · ${formatSpeed(progress?.speedBps ?? 0)} · 已开启断点续传`
+                  : "线路失败会自动切换，已下载的部分不会丢")}
+              {phase === "verifying" && "正在核对文件大小、SHA-256 与安装包格式，请稍候"}
             </div>
           </div>
         )}
 
-        {available && showSourceRows ? (
-          <div className="update-sources">
-            <div className="update-section-head">
-              <span>下载源测速</span>
-              <em>
-                {phase === "probing"
-                  ? "正在同时测试各线路速度…"
-                  : phase === "downloading"
-                    ? "已选择最快可用线路"
-                    : phase === "ready"
-                      ? "已完成下载与校验"
-                      : phase === "verifying"
-                        ? "下载完成，正在校验"
-                        : "自动选择最快线路"}
-              </em>
-            </div>
-            <div className="update-source-list">
-              {rows.map(({ source, probe }) => {
-                const active = phase === "downloading" && progress?.sourceId === source.id;
-                const state = probe == null ? (phase === "probing" ? "pending" : "waiting") : probe.ok ? "ok" : "fail";
-                const fastest = probe?.ok === true && source.id === firstOkId;
-                return (
-                  <div key={source.id} className={`update-source is-${state} ${active ? "is-active" : ""}`}>
-                    <span className="update-source-dot" />
-                    <div className="update-source-meta">
-                      <strong>{source.label}</strong>
-                      <span>
-                        {state === "pending" && "正在测速…"}
-                        {state === "waiting" && "等待测速"}
-                        {state === "fail" && `不可用${probe?.error ? ` · ${probe.error}` : ""}`}
-                        {state === "ok" &&
-                          (active
-                            ? `正在下载 · ${formatSpeed(progress?.speedBps ?? 0)} · 延迟 ${probe?.latencyMs ?? 0} ms`
-                            : `${source.url.startsWith("https://github.com/") ? "官方直连" : "镜像加速"} · 延迟 ${probe?.latencyMs ?? 0} ms`)}
-                      </span>
-                    </div>
-                    <div className="update-source-side">
-                      {state === "ok" && <span className="update-speed">{formatSpeed(probe?.speedBps ?? 0)}</span>}
-                      {state === "pending" && <span className="update-spinner" />}
-                      {fastest && active && <span className="update-best is-active-tag">使用中</span>}
-                      {fastest && !active && phase !== "downloading" && <span className="update-best">最快</span>}
-                    </div>
-                  </div>
-                );
-              })}
-            </div>
-          </div>
-        ) : available ? (
+        {hasPartial && (
           <div className="update-source-hint">
-            <Server size={15} />
-            <span>下载前会同时测试 GitHub 官方与 4 个镜像源的速度，自动从最快线路下载，并在完成后校验 SHA-256。</span>
+            <Download size={15} />
+            <span>
+              已下载 {formatBytes(downloaded)} / {formatBytes(total)}，继续下载会从断点接着传，不会从头开始。
+            </span>
           </div>
-        ) : null}
+        )}
+
+        {available && phase === "available" && !hasPartial && (
+          <div className="update-source-hint">
+            <Download size={15} />
+            <span>官方直连与加速线路会自动切换；下载中断后继续下载会从断点恢复，完成后校验 SHA-256 与安装包格式。</span>
+          </div>
+        )}
       </div>
 
       <div className="update-footer">
@@ -264,25 +233,26 @@ export function UpdateDialog() {
             </>
           )}
           {(phase === "available" || (phase === "error" && available)) && (
-            <div className="update-action-row">
-              <button type="button" className="btn btn-primary btn-lg" onClick={() => void startDownload(false)}>
-                <Download size={16} /> {phase === "error" ? "重新下载" : "立即下载"}
+            <>
+              <div className="update-action-row">
+                <button type="button" className="btn btn-primary btn-lg" onClick={() => void startDownload(false)}>
+                  <Download size={16} /> {hasPartial || error ? (downloaded > 0 ? "继续下载" : "重试下载") : "立即下载"}
+                </button>
+                <button type="button" className="btn btn-ghost btn-lg" onClick={openReleasePage}>
+                  <ExternalLink size={15} /> 用浏览器打开发布页
+                </button>
+              </div>
+              <button type="button" className="btn btn-ghost update-main-btn" onClick={() => void checkForUpdates({ manual: true })}>
+                <RefreshCw size={14} /> 重新检查
               </button>
-              <button type="button" className="btn btn-ghost btn-lg" onClick={() => void checkForUpdates({ manual: true })}>
-                <RefreshCw size={15} /> 重新检查
-              </button>
-            </div>
+            </>
           )}
           {phase === "upToDate" && (
             <div className="update-action-row">
               <button type="button" className="btn btn-primary btn-lg" onClick={() => void checkForUpdates({ manual: true })}>
                 <RefreshCw size={15} /> 重新检查更新
               </button>
-              <button
-                type="button"
-                className="btn btn-ghost btn-lg"
-                onClick={() => void api.openExternal(info?.releaseUrl || "https://github.com/wang-stares/starveil-desktop/releases")}
-              >
+              <button type="button" className="btn btn-ghost btn-lg" onClick={openReleasePage}>
                 <ExternalLink size={14} /> 历史版本
               </button>
             </div>

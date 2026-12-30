@@ -249,9 +249,10 @@ export function HomeView() {
   const updateInfo = useUpdate((s) => s.info);
   const updateProgress = useUpdate((s) => s.progress);
   const openUpdate = useUpdate((s) => s.openDialog);
+  const installUpdate = useUpdate((s) => s.install);
   const updateAvailable = updateInfo?.available === true;
   const updatePercent = progressPercent(updateProgress?.downloaded ?? 0, updateProgress?.total ?? updateInfo?.asset?.size ?? 0);
-  const updateBusy = updatePhase === "probing" || updatePhase === "downloading" || updatePhase === "verifying";
+  const updateBusy = updatePhase === "downloading" || updatePhase === "verifying";
   let updateTitle = "版本更新";
   let updateSub = `当前 v${APP_VERSION} · 检查更新`;
   let updateTone = "";
@@ -264,11 +265,9 @@ export function HomeView() {
     } else if (updateBusy) {
       updateTitle = `正在更新到 v${nextVersion}`;
       updateSub =
-        updatePhase === "probing"
-          ? "正在测试下载源速度…"
-          : updatePhase === "verifying"
-            ? "正在校验安装包…"
-            : `${updateProgress?.sourceLabel ?? "最快线路"} · ${formatSpeed(updateProgress?.speedBps ?? 0)}`;
+        updatePhase === "verifying"
+          ? "正在校验安装包…"
+          : `${updateProgress?.sourceLabel || "正在连接下载线路"} · ${formatSpeed(updateProgress?.speedBps ?? 0)}`;
       updateTone = "is-busy";
     } else if (updatePhase === "error") {
       updateTitle = `新版本 v${nextVersion} 未完成`;
@@ -375,7 +374,15 @@ export function HomeView() {
               <div className="status-sub">{ffmpeg?.version ? ffmpeg.version.slice(0, 38) : "录制与导出需要它"}</div>
             </div>
           </div>
-          <button type="button" className={`update-side-btn ${updateTone}`} onClick={openUpdate} title="版本更新">
+          <button
+            type="button"
+            className={`update-side-btn ${updateTone}`}
+            onClick={() => {
+              if (updatePhase === "ready") void installUpdate();
+              else openUpdate();
+            }}
+            title="版本更新"
+          >
             <span className="update-side-icon">
               <Download size={15} />
             </span>

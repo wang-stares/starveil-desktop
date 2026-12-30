@@ -198,7 +198,7 @@ export_project(options)
 
 | 位置 | 内容 | 数量 |
 | --- | --- | --- |
-| `src/lib/__tests__/*.test.ts`（Vitest） | `color`（HEX/HSV 往返、亮度）、`edit`（修剪/扩回/删区间/移动字幕的涟漪语义）、`zoom`（会话、连续模式 panBoost）、`srt`（解析/序列化往返）、`format`（毫秒取整、`safeFileName`）、`presets`（校验、重名序号、容量上限）、`scene`（画布基准表、布局）、`fps`（15–60 夹取、素材帧率取默认、常用预设）、`update`（字节/速度格式化、发布说明清理、测速排序与来源排序） | 67 项 |
+| `src/lib/__tests__/*.test.ts`（Vitest） | `color`（HEX/HSV 往返、亮度）、`edit`（修剪/扩回/删区间/移动字幕的涟漪语义）、`zoom`（会话、连续模式 panBoost）、`srt`（解析/序列化往返）、`format`（毫秒取整、`safeFileName`）、`presets`（校验、重名序号、容量上限）、`scene`（画布基准表、布局）、`fps`（15–60 夹取、素材帧率取默认、常用预设）、`update`（字节/速度格式化、发布说明清理、进度百分比） | 88 项（全套前端单测） |
 | `src-tauri/src/exporter.rs` `#[cfg(test)]` | `zoom_at`（恒等/单次/连续 boost）、`visible_rect`、`canvas_size` 基准表、`compute_layout`、`hex_rgb`、`build_audio_filter`（含 `apad`）、`timeline_offsets`（剪片头/多段）、段帧数取整、导出帧率夹取 15–60、`updater`（SemVer 比较、Release JSON 解析、下载源 URL 白名单、SHA-256 digest 解析、安装包名校验） | 随 `cargo test --lib`（共 21 项） |
 | `src-tauri/src/ffmpeg.rs` `#[cfg(test)]` | 探测输出解析（普通 / NTSC 分数帧率 / 无音频 / 错误与 NaN 时长 / 帧率范围校验） | 随 `cargo test --lib` |
 
@@ -206,6 +206,6 @@ GitHub Actions `.github/workflows/build.yml` 在 `windows-latest` 上依次执�
 
 ## 11. 版本更新（v0.4.0）
 
-- **后端**：`src-tauri/src/updater.rs`（`check_update` / `probe_update_sources` / `download_update` / `cancel_update_download` / `install_update`）+ `winhttp.rs`（原生 WinHTTP：系统代理、HTTPS、手动跟随最多 6 次重定向、连接/接收超时、Range 请求）。下载目录为 `%APPDATA%/cn.wangstares.starveil/updates/v<version>/`，先写 `.part` 临时文件，校验大小与 SHA-256 后原子重命名。
-- **前端**：`src/store/update.ts` 维护更新状态机（idle → checking → available → probing → downloading → verifying → ready/error），`UpdateDialog.tsx` 展示版本对比、自动检查/下载开关、更新说明、下载源测速列表与进度；`HomeView` 左下角常驻入口显示进度与「待安装」状态。
+- **后端**：`src-tauri/src/updater.rs`（`check_update` / `download_update` / `cancel_update_download` / `install_update`）+ `winhttp.rs`（原生 WinHTTP：系统代理、HTTPS、手动跟随最多 6 次重定向、连接/接收超时、Range 请求、Content-Type 与 Content-Range 读取）。检查更新在 GitHub API 直连失败时依次走 `gh-proxy.com` / `gh-proxy.org` 兜底；下载按 2 MiB 分块 Range 请求，遇到连接/读取超时、过慢线路、返回 HTML、分段不一致自动换源，失败或取消保留 `.part` 续传，完成校验大小、SHA-256 与 PE `MZ` 头后原子重命名。下载目录为 `%APPDATA%/cn.wangstares.starveil/updates/v<version>/`。
+- **前端**：`src/store/update.ts` 维护更新状态机（idle → checking → available → downloading → verifying → ready/error），`UpdateDialog.tsx` 展示版本对比、自动检查/下载开关、更新说明、单条下载进度与浏览器兜底入口；`HomeView` 左下角常驻入口显示进度，就绪时点击即可启动安装。
 - **安全**：下载源 URL 必须是以本仓库 Release 资产直链或 4 个内置镜像前缀包裹的链接；版本号 / 资产名仅允许安全字符；安装路径必须经 canonicalize 后位于应用数据目录的 `updates` 内且为 `.exe`。

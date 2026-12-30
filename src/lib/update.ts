@@ -1,5 +1,3 @@
-import type { ProbeResult, UpdateSource } from "./types";
-
 /** 把字节数格式化为易读文本（1024 进制）。 */
 export function formatBytes(bytes: number): string {
   if (!Number.isFinite(bytes) || bytes <= 0) return "0 B";
@@ -49,41 +47,4 @@ export function formatReleaseDate(iso: string): string {
   const date = new Date(iso);
   if (Number.isNaN(date.getTime())) return "";
   return `${date.getFullYear()}年${date.getMonth() + 1}月${date.getDate()}日`;
-}
-
-export function sortProbes(probes: ProbeResult[]): ProbeResult[] {
-  return [...probes].sort((a, b) => {
-    if (a.ok !== b.ok) return a.ok ? -1 : 1;
-    return b.speedBps - a.speedBps;
-  });
-}
-
-export function upsertProbe(list: ProbeResult[], next: ProbeResult): ProbeResult[] {
-  const without = list.filter((p) => p.id !== next.id);
-  return sortProbes([...without, next]);
-}
-
-/** 测速完成后按速度排序，只保留可用的下载源。 */
-export function pickRankedSources(sources: UpdateSource[], probes: ProbeResult[]): UpdateSource[] {
-  const byId = new Map(probes.filter((p) => p.ok).map((p) => [p.id, p]));
-  return sources
-    .filter((s) => byId.has(s.id))
-    .sort((a, b) => (byId.get(b.id)?.speedBps ?? 0) - (byId.get(a.id)?.speedBps ?? 0));
-}
-
-/** 列表中按“可用且更快优先、失败在后、待测速居中”的顺序展示。 */
-export function orderSourceRows(
-  sources: UpdateSource[],
-  probes: ProbeResult[],
-): { source: UpdateSource; probe: ProbeResult | null }[] {
-  const map = new Map(probes.map((p) => [p.id, p]));
-  const weight = (p: ProbeResult | null) => (p == null ? 1 : p.ok ? 0 : 2);
-  return sources
-    .map((source) => ({ source, probe: map.get(source.id) ?? null }))
-    .sort((a, b) => {
-      const wa = weight(a.probe);
-      const wb = weight(b.probe);
-      if (wa !== wb) return wa - wb;
-      return (b.probe?.speedBps ?? 0) - (a.probe?.speedBps ?? 0);
-    });
 }

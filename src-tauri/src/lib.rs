@@ -44,7 +44,6 @@ pub fn run() {
             commands::read_text_file,
             commands::write_text_file,
             updater::check_update,
-            updater::probe_update_sources,
             updater::download_update,
             updater::cancel_update_download,
             updater::install_update,

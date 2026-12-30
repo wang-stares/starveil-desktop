@@ -9,14 +9,12 @@ import type {
   LibraryItem,
   LibraryKind,
   MusicTrack,
-  ProbeResult,
   Project,
   RecordRequest,
   ScanCandidate,
   SourceList,
   UpdateInfo,
   UpdateProgress,
-  UpdateSource,
 } from "./types";
 import { APP_VERSION } from "./version";
 import { DEMO_PROJECT, DEMO_SOURCES } from "./demo";
@@ -415,11 +413,6 @@ export const api = {
     return invoke<UpdateInfo>("check_update");
   },
 
-  async probeUpdateSources(sources: UpdateSource[]): Promise<ProbeResult[]> {
-    if (!IS_TAURI) return [];
-    return invoke<ProbeResult[]>("probe_update_sources", { sources });
-  },
-
   async downloadUpdate(req: DownloadUpdateRequest): Promise<string> {
     if (!IS_TAURI) throw new Error("更新下载仅在桌面客户端中可用");
     return invoke<string>("download_update", { req });
@@ -440,8 +433,4 @@ export const api = {
     return listen<UpdateProgress>("update:progress", (e) => cb(e.payload));
   },
 
-  async onUpdateProbe(cb: (p: ProbeResult) => void): Promise<UnlistenFn> {
-    if (!IS_TAURI) return () => {};
-    return listen<ProbeResult>("update:probe", (e) => cb(e.payload));
-  },
 };

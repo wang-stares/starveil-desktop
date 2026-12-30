@@ -277,16 +277,6 @@ export interface UpdateInfo {
   downloadedPath: string | null;
 }
 
-export interface ProbeResult {
-  id: string;
-  label: string;
-  url: string;
-  ok: boolean;
-  latencyMs: number;
-  speedBps: number;
-  error: string | null;
-}
-
 export interface UpdateProgress {
   phase: string;
   sourceId: string | null;

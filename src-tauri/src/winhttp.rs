@@ -14,7 +14,8 @@ use windows::Win32::Networking::WinHttp::{
     WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_FLAG_SECURE,
     WINHTTP_OPEN_REQUEST_FLAGS, WINHTTP_OPTION_CONNECT_TIMEOUT, WINHTTP_OPTION_RECEIVE_TIMEOUT,
     WINHTTP_OPTION_REDIRECT_POLICY, WINHTTP_OPTION_SEND_TIMEOUT, WINHTTP_QUERY_CONTENT_LENGTH,
-    WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_LOCATION, WINHTTP_QUERY_STATUS_CODE,
+    WINHTTP_QUERY_CONTENT_RANGE, WINHTTP_QUERY_CONTENT_TYPE, WINHTTP_QUERY_FLAG_NUMBER,
+    WINHTTP_QUERY_LOCATION, WINHTTP_QUERY_STATUS_CODE,
 };
 
 fn wide(s: &str) -> Vec<u16> {
@@ -83,6 +84,14 @@ impl Response {
 
     pub fn content_length(&self) -> Option<u64> {
         self.header(WINHTTP_QUERY_CONTENT_LENGTH)?.parse::<u64>().ok()
+    }
+
+    pub fn content_type(&self) -> Option<String> {
+        self.header(WINHTTP_QUERY_CONTENT_TYPE)
+    }
+
+    pub fn content_range(&self) -> Option<String> {
+        self.header(WINHTTP_QUERY_CONTENT_RANGE)
     }
 
     /// 读取下一块数据；返回 0 表示响应结束。

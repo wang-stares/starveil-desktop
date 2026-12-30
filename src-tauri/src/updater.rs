@@ -1,9 +1,9 @@
-//! 版本更新：识别 GitHub 最新 Release、多下载源测速、从最快源下载并校验安装包。
+//! 版本更新：识别 GitHub 最新 Release（直连 + 加速线路兜底）、自适应分块断点续传下载并校验安装包。
 //! 网络传输走 Windows 自带的 WinHTTP（见 winhttp.rs），版本比较 / 资源选择等纯逻辑可单元测试。
 
 use std::cmp::Ordering;
 use std::fs::{self, File, OpenOptions};
-use std::io::{Seek, SeekFrom, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use std::sync::Arc;
@@ -18,19 +18,35 @@ use crate::winhttp;
 
 const REPO: &str = "wang-stares/starveil-desktop";
 const LATEST_API_URL: &str = "https://api.github.com/repos/wang-stares/starveil-desktop/releases/latest";
+const API_FALLBACK_PREFIXES: &[&str] = &["https://gh-proxy.com/", "https://gh-proxy.org/"];
 const RELEASE_DOWNLOAD_PREFIX: &str = "https://github.com/wang-stares/starveil-desktop/releases/download/";
-const PROBE_BYTES: u64 = 256 * 1024;
+/// 每个分块 2 MiB：既能让单连接不必从头传完，也方便失败时按块续传。
+const CHUNK_BYTES: u64 = 2 * 1024 * 1024;
 const MAX_SOURCES: usize = 8;
+const CONNECT_TIMEOUT_MS: u32 = 5_000;
+const READ_TIMEOUT_MS: u32 = 8_000;
+const SLOW_WINDOW_MS: u64 = 6_000;
+const SLOW_MIN_BYTES: u64 = 128 * 1024;
+const MAX_FAILURES_PER_SOURCE: u32 = 2;
 
-/// 内置下载源：GitHub 官方直连 + 可用性较高的公开加速镜像。
-/// 实际下载前会并发测速，只从测速成功的源里按速度从高到低尝试。
+/// 内置下载源：GitHub 官方直连 + 实测稳定可用的公共加速线路。
+/// 按顺序尝试；单条线路连接失败、返回网页、过慢或分段不连续时会自动换到下一条，
+/// 已下载的 `.part` 文件保留，重试或换源后从断点继续。
 const MIRRORS: &[(&str, &str, &str)] = &[
     ("github-direct", "GitHub 官方直连", ""),
-    ("ghproxy-net", "ghproxy.net 镜像", "https://ghproxy.net/"),
-    ("gh-proxy-com", "gh-proxy.com 镜像", "https://gh-proxy.com/"),
-    ("gh-proxy-org", "gh-proxy.org 镜像", "https://gh-proxy.org/"),
-    ("ghproxy-cfd", "ghproxy.cfd 镜像", "https://ghproxy.cfd/"),
+    ("gh-proxy-com", "gh-proxy.com 加速线路", "https://gh-proxy.com/"),
+    ("gh-proxy-org", "gh-proxy.org 加速线路", "https://gh-proxy.org/"),
+    ("ghproxy-net", "ghproxy.net 加速线路", "https://ghproxy.net/"),
 ];
+
+/// 检查更新接口的候选地址：GitHub 直连失败时改走加速线路读取同一份 Release JSON。
+pub fn update_api_urls() -> Vec<String> {
+    let mut urls = vec![LATEST_API_URL.to_string()];
+    for prefix in API_FALLBACK_PREFIXES {
+        urls.push(format!("{prefix}{LATEST_API_URL}"));
+    }
+    urls
+}
 
 /* ============================ 前端通信结构 ============================ */
 
@@ -64,18 +80,6 @@ pub struct UpdateInfo {
     pub asset: Option<UpdateAsset>,
     pub sources: Vec<UpdateSource>,
     pub downloaded_path: Option<String>,
-}
-
-#[derive(Clone, Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ProbeResult {
-    pub id: String,
-    pub label: String,
-    pub url: String,
-    pub ok: bool,
-    pub latency_ms: u64,
-    pub speed_bps: u64,
-    pub error: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -246,6 +250,48 @@ pub fn build_sources(asset_url: &str) -> Result<Vec<UpdateSource>, String> {
     Ok(list)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ContentRange {
+    start: u64,
+    end: u64,
+    total: Option<u64>,
+}
+
+/// 解析 `Content-Range: bytes 0-2097151/55694430`；`*` 总大小视为未知。
+fn parse_content_range(raw: &str) -> Option<ContentRange> {
+    let text = raw.trim();
+    let (unit, rest) = text.split_once(' ')?;
+    if !unit.eq_ignore_ascii_case("bytes") {
+        return None;
+    }
+    let (range_part, total_part) = rest.trim().split_once('/')?;
+    let (start_part, end_part) = range_part.split_once('-')?;
+    let start = start_part.trim().parse::<u64>().ok()?;
+    let end = end_part.trim().parse::<u64>().ok()?;
+    if end < start {
+        return None;
+    }
+    if total_part.trim() == "*" {
+        return Some(ContentRange { start, end, total: None });
+    }
+    let total = total_part.trim().parse::<u64>().ok()?;
+    if total == 0 || end >= total {
+        return None;
+    }
+    Some(ContentRange { start, end, total: Some(total) })
+}
+
+/// 加速线路被劫持或失效时可能返回 200 的 HTML 页面，绝不能当作安装包。
+fn is_html_content_type(raw: Option<&str>) -> bool {
+    let Some(raw) = raw else { return false };
+    let lower = raw.to_ascii_lowercase();
+    lower.contains("text/html") || lower.contains("application/xhtml")
+}
+
+fn has_pe_magic(bytes: &[u8]) -> bool {
+    bytes.len() >= 2 && bytes[0] == b'M' && bytes[1] == b'Z'
+}
+
 fn is_allowed_source_url(url: &str) -> bool {
     if !url.starts_with("https://") {
         return false;
@@ -385,37 +431,6 @@ pub async fn check_update(app: AppHandle) -> Result<UpdateInfo, String> {
 }
 
 #[tauri::command]
-pub async fn probe_update_sources(app: AppHandle, sources: Vec<UpdateSource>) -> Result<Vec<ProbeResult>, String> {
-    if sources.is_empty() {
-        return Err("没有可测速的下载源".into());
-    }
-    if sources.len() > MAX_SOURCES {
-        return Err("下载源数量过多".into());
-    }
-    for s in &sources {
-        if !is_allowed_source_url(&s.url) {
-            return Err("下载源地址不在允许列表内".into());
-        }
-    }
-    tauri::async_runtime::spawn_blocking(move || {
-        let mut handles = Vec::new();
-        for source in sources {
-            let app = app.clone();
-            handles.push(std::thread::spawn(move || {
-                let result = probe_source(&source);
-                let _ = app.emit("update:probe", &result);
-                result
-            }));
-        }
-        let mut results: Vec<ProbeResult> = handles.into_iter().filter_map(|h| h.join().ok()).collect();
-        results.sort_by(|a, b| b.ok.cmp(&a.ok).then_with(|| b.speed_bps.cmp(&a.speed_bps)));
-        Ok(results)
-    })
-    .await
-    .map_err(|e| format!("下载源测速失败：{e}"))?
-}
-
-#[tauri::command]
 pub async fn download_update(
     app: AppHandle,
     state: State<'_, UpdateState>,
@@ -516,19 +531,36 @@ fn check_update_blocking(app: &AppHandle) -> Result<UpdateInfo, String> {
             ("Accept", "application/vnd.github+json"),
             ("X-GitHub-Api-Version", "2022-11-28"),
         ];
-        let resp = winhttp::get(LATEST_API_URL, &headers, 8_000, 12_000)
-            .map_err(|e| format!("无法连接 GitHub 检查更新：{e}"))?;
-        let status = resp.status();
-        let body = resp
-            .read_all_limited(2 * 1024 * 1024)
-            .map_err(|e| format!("读取更新信息失败：{e}"))?;
-        if status != 200 {
-            if let Some(msg) = api_error_message(&body) {
-                return Err(msg);
+        let mut last_error = String::from("未知错误");
+        let mut info_opt: Option<UpdateInfo> = None;
+        for api_url in update_api_urls() {
+            let attempt = (|| -> Result<UpdateInfo, String> {
+                let resp = winhttp::get(&api_url, &headers, CONNECT_TIMEOUT_MS, READ_TIMEOUT_MS)
+                    .map_err(|e| e.to_string())?;
+                if is_html_content_type(resp.content_type().as_deref()) {
+                    return Err("线路返回了网页而不是版本信息".into());
+                }
+                let status = resp.status();
+                let body = resp
+                    .read_all_limited(2 * 1024 * 1024)
+                    .map_err(|e| format!("读取更新信息失败：{e}"))?;
+                if status != 200 {
+                    if let Some(msg) = api_error_message(&body) {
+                        return Err(msg);
+                    }
+                    return Err(format!("HTTP {status}"));
+                }
+                parse_release_json(&body, env!("CARGO_PKG_VERSION"))
+            })();
+            match attempt {
+                Ok(info) => {
+                    info_opt = Some(info);
+                    break;
+                }
+                Err(err) => last_error = err,
             }
-            return Err(format!("检查更新失败（HTTP {status}）"));
         }
-        let mut info = parse_release_json(&body, env!("CARGO_PKG_VERSION"))?;
+        let mut info = info_opt.ok_or_else(|| format!("检查更新失败，请检查网络后重试（{last_error}）"))?;
         if info.available {
             if let Some(asset) = &info.asset {
                 if let Ok(dir) = version_dir(app, &info.latest_version) {
@@ -570,58 +602,6 @@ fn emit_progress(
     let _ = app.emit("update:progress", payload);
 }
 
-fn probe_source(source: &UpdateSource) -> ProbeResult {
-    let base = |ok: bool, latency_ms: u64, speed_bps: u64, error: Option<String>| ProbeResult {
-        id: source.id.clone(),
-        label: source.label.clone(),
-        url: source.url.clone(),
-        ok,
-        latency_ms,
-        speed_bps,
-        error,
-    };
-    #[cfg(windows)]
-    {
-        let start = Instant::now();
-        let range = format!("bytes=0-{}", PROBE_BYTES - 1);
-        let headers = [("Accept", "*/*"), ("Range", range.as_str())];
-        let resp = match winhttp::get(&source.url, &headers, 4_000, 5_000) {
-            Ok(r) => r,
-            Err(e) => return base(false, 0, 0, Some(e)),
-        };
-        let status = resp.status();
-        if status != 200 && status != 206 {
-            return base(false, 0, 0, Some(format!("HTTP {status}")));
-        }
-        let latency_ms = start.elapsed().as_millis() as u64;
-        let mut buf = vec![0u8; 32 * 1024];
-        let mut total_read: u64 = 0;
-        while total_read < PROBE_BYTES {
-            let want = ((PROBE_BYTES - total_read) as usize).min(buf.len());
-            match resp.read_chunk(&mut buf[..want]) {
-                Ok(0) => break,
-                Ok(n) => total_read += n as u64,
-                Err(e) => {
-                    if total_read == 0 {
-                        return base(false, latency_ms, 0, Some(e));
-                    }
-                    break;
-                }
-            }
-        }
-        if total_read == 0 {
-            return base(false, latency_ms, 0, Some("下载源未返回数据".into()));
-        }
-        let elapsed = start.elapsed().as_secs_f64().max(0.001);
-        let speed_bps = (total_read as f64 / elapsed) as u64;
-        base(true, latency_ms, speed_bps, None)
-    }
-    #[cfg(not(windows))]
-    {
-        base(false, 0, 0, Some("测速仅支持 Windows 桌面端".into()))
-    }
-}
-
 fn validate_install_path_cached(req: &DownloadRequest) -> Result<String, String> {
     validate_download_request(req)?;
     Ok(normalize_version(&req.version).ok_or_else(|| "版本号格式不正确".to_string())?)
@@ -658,68 +638,38 @@ fn download_blocking(app: &AppHandle, req: &DownloadRequest, cancel: &AtomicBool
         let _ = fs::remove_file(&part_path);
         offset = 0;
     }
-
-    emit_progress(app, "downloading", None, "准备下载", offset, total, 0);
-
-    let mut last_error = String::from("未知错误");
-    let mut success = false;
-    for source in &req.sources {
-        if cancel.load(AtomicOrdering::SeqCst) {
-            let _ = fs::remove_file(&part_path);
-            return Err("已取消下载".into());
-        }
-        if total > 0 && offset == total {
-            success = true;
-            break;
-        }
-        emit_progress(app, "connecting", Some(&source.id), &source.label, offset, total, 0);
-        match download_from_source(app, source, &part_path, offset, total, cancel) {
-            Ok(done) => {
-                if total > 0 && done != total {
-                    if done > total {
-                        let _ = fs::remove_file(&part_path);
-                        offset = 0;
-                    } else {
-                        offset = done;
-                    }
-                    last_error = format!("{} 返回的文件不完整", source.label);
-                    continue;
-                }
-                offset = done;
-                success = true;
-                break;
-            }
-            Err(err) => {
-                if cancel.load(AtomicOrdering::SeqCst) || err == "已取消下载" {
-                    let _ = fs::remove_file(&part_path);
-                    return Err("已取消下载".into());
-                }
-                last_error = format!("{}：{}", source.label, err);
-                offset = fs::metadata(&part_path).map(|m| m.len()).unwrap_or(0);
-                if total > 0 && offset > total {
-                    let _ = fs::remove_file(&part_path);
-                    offset = 0;
-                }
-            }
-        }
+    if offset == 0 || total == 0 || offset < total {
+        emit_progress(app, "connecting", None, "正在连接下载线路", offset, total, 0);
     }
 
-    if !success {
-        return Err(format!("所有下载源均下载失败（{last_error}）"));
-    }
-
-    emit_progress(app, "verifying", None, "正在校验安装包", offset, total.max(offset), 0);
+    let done_total = download_adaptive(app, req, &part_path, offset, total, cancel)?;
     let actual_size = fs::metadata(&part_path).map(|m| m.len()).unwrap_or(0);
-    if total > 0 && actual_size != total {
+    let expected_total = if done_total > 0 { done_total } else { total };
+    if expected_total > 0 && actual_size != expected_total {
         let _ = fs::remove_file(&part_path);
-        return Err(format!("安装包大小校验失败（应为 {total} 字节，实际 {actual_size} 字节）"));
+        return Err(format!(
+            "安装包大小校验失败（应为 {expected_total} 字节，实际 {actual_size} 字节），请重试下载"
+        ));
     }
+
+    emit_progress(app, "verifying", None, "正在校验安装包", actual_size, actual_size.max(expected_total), 0);
     if let Some(expected) = &req.sha256 {
         let actual = sha256_file(&part_path)?;
         if !actual.eq_ignore_ascii_case(expected) {
             let _ = fs::remove_file(&part_path);
-            return Err("安装包 SHA-256 校验失败，已删除损坏文件".into());
+            return Err("安装包 SHA-256 校验失败，已删除损坏文件，请重新下载".into());
         }
+    }
+
+    // 简单确认是 Windows 可执行文件（PE 头 MZ），拒绝把网页或其它文件当安装包运行。
+    let mut magic = [0u8; 2];
+    let pe_ok = File::open(&part_path)
+        .and_then(|mut f| f.read(&mut magic))
+        .map(|n| n == 2 && has_pe_magic(&magic))
+        .unwrap_or(false);
+    if !pe_ok {
+        let _ = fs::remove_file(&part_path);
+        return Err("安装包格式校验失败（不是有效的 Windows 安装程序），已删除损坏文件".into());
     }
 
     if final_path.exists() {
@@ -735,58 +685,182 @@ fn download_blocking(_app: &AppHandle, _req: &DownloadRequest, _cancel: &AtomicB
     Err("在线更新下载仅支持 Windows 桌面端".into())
 }
 
+/// 按 2 MiB 分块请求并断点续传：单条线路失败/过慢/返回网页/分段不一致时自动换源重试。
+/// 每条线路最多连续失败 2 次；失败时保留 `.part`，重试时从已写入的字节数继续。
 #[cfg(windows)]
-fn download_from_source(
+fn download_adaptive(
     app: &AppHandle,
-    source: &UpdateSource,
+    req: &DownloadRequest,
     part_path: &Path,
-    start_offset: u64,
-    expected_size: u64,
+    initial_offset: u64,
+    initial_total: u64,
     cancel: &AtomicBool,
 ) -> Result<u64, String> {
-    let mut offset = start_offset;
-    let range = format!("bytes={offset}-");
-    let headers = [("Accept", "*/*"), ("Range", range.as_str())];
-    let resp = winhttp::get(&source.url, &headers, 10_000, 10_000).map_err(|e| e.to_string())?;
-    let status = resp.status();
+    let mut total = initial_total;
+    let mut offset = initial_offset;
+    let mut failures = vec![0u32; req.sources.len()];
+    let mut active: Option<usize> = None;
+    let mut last_error = String::from("未知错误");
 
-    let mut file = if status == 200 {
-        if offset > 0 {
-            offset = 0;
-        }
-        File::create(part_path).map_err(|e| format!("无法写入安装包：{e}"))?
-    } else if status == 206 {
-        let mut f = OpenOptions::new()
-            .create(true)
-            .write(true)
-            .open(part_path)
-            .map_err(|e| format!("无法写入安装包：{e}"))?;
-        f.set_len(offset).map_err(|e| format!("无法写入安装包：{e}"))?;
-        f.seek(SeekFrom::Start(offset)).map_err(|e| format!("无法写入安装包：{e}"))?;
-        f
-    } else if status == 416 && expected_size > 0 && offset == expected_size {
+    if total > 0 && offset >= total {
         return Ok(offset);
-    } else {
-        return Err(format!("HTTP {status}"));
-    };
+    }
 
-    let total = if expected_size > 0 {
-        expected_size
-    } else {
-        resp.content_length()
-            .map(|len| if status == 206 { offset + len } else { len })
-            .unwrap_or(0)
-    };
-
-    let start_time = Instant::now();
-    let start_bytes = offset;
-    let mut last_emit = Instant::now();
-    let mut buf = vec![0u8; 64 * 1024];
     loop {
         if cancel.load(AtomicOrdering::SeqCst) {
             return Err("已取消下载".into());
         }
-        let n = match resp.read_chunk(&mut buf) {
+        offset = fs::metadata(part_path).map(|m| m.len()).unwrap_or(0);
+        if total > 0 && offset > total {
+            let _ = fs::remove_file(part_path);
+            offset = 0;
+            active = None;
+        }
+        if total > 0 && offset >= total {
+            return Ok(offset);
+        }
+
+        if active.is_none() {
+            active = (0..req.sources.len()).find(|&i| failures[i] < MAX_FAILURES_PER_SOURCE);
+            match active {
+                Some(i) => {
+                    let source = &req.sources[i];
+                    emit_progress(app, "connecting", Some(&source.id), &source.label, offset, total, 0);
+                }
+                None => {
+                    return Err(format!(
+                        "所有下载线路都未能完成下载（{last_error}）。已下载的部分会保留，重试可继续。"
+                    ));
+                }
+            }
+        }
+        let idx = active.unwrap_or(0);
+        let source = &req.sources[idx];
+        let chunk_end = if total > 0 {
+            (offset + CHUNK_BYTES - 1).min(total - 1)
+        } else {
+            offset + CHUNK_BYTES - 1
+        };
+
+        match download_chunk(app, source, part_path, offset, chunk_end, total, cancel) {
+            Ok(server_total) => {
+                let new_offset = fs::metadata(part_path).map(|m| m.len()).unwrap_or(0);
+                if new_offset <= offset {
+                    failures[idx] += 1;
+                    last_error = format!("{}：未收到新数据", source.label);
+                    if failures[idx] >= MAX_FAILURES_PER_SOURCE {
+                        active = None;
+                    }
+                    continue;
+                }
+                if server_total > 0 {
+                    if total > 0 && server_total != total {
+                        failures[idx] += 1;
+                        last_error = format!("{}：返回的文件大小与发布信息不一致", source.label);
+                        if failures[idx] >= MAX_FAILURES_PER_SOURCE {
+                            active = None;
+                        }
+                        continue;
+                    }
+                    total = server_total;
+                }
+                failures[idx] = 0;
+                offset = new_offset;
+                if total > 0 && offset >= total {
+                    return Ok(offset);
+                }
+            }
+            Err(err) => {
+                if cancel.load(AtomicOrdering::SeqCst) || err == "已取消下载" {
+                    return Err("已取消下载".into());
+                }
+                failures[idx] += 1;
+                last_error = format!("{}：{}", source.label, err);
+                if failures[idx] >= MAX_FAILURES_PER_SOURCE {
+                    active = None;
+                }
+            }
+        }
+    }
+}
+
+/// 请求一个 Range 分块并写入 `.part` 文件。
+/// 返回服务器给出的文件总大小（未知时返回 0）；失败时已写入的字节保留供续传。
+#[cfg(windows)]
+fn download_chunk(
+    app: &AppHandle,
+    source: &UpdateSource,
+    part_path: &Path,
+    start: u64,
+    chunk_end: u64,
+    expected_total: u64,
+    cancel: &AtomicBool,
+) -> Result<u64, String> {
+    let range = format!("bytes={start}-{chunk_end}");
+    let headers = [("Accept", "*/*"), ("Range", range.as_str())];
+    let resp = winhttp::get(&source.url, &headers, CONNECT_TIMEOUT_MS, READ_TIMEOUT_MS)
+        .map_err(|e| e.to_string())?;
+
+    if is_html_content_type(resp.content_type().as_deref()) {
+        return Err("线路返回了网页而不是安装包".into());
+    }
+
+    let status = resp.status();
+    let (mut file, total_hint) = if status == 200 {
+        if start > 0 {
+            return Err("线路不支持断点续传".into());
+        }
+        let hint = if expected_total > 0 {
+            expected_total
+        } else {
+            resp.content_length().unwrap_or(0)
+        };
+        let file = File::create(part_path).map_err(|e| format!("无法写入安装包：{e}"))?;
+        (file, hint)
+    } else if status == 206 {
+        let range_raw = resp.content_range().ok_or_else(|| "线路未返回分段范围".to_string())?;
+        let parsed = parse_content_range(&range_raw).ok_or_else(|| "线路返回的分段范围无效".to_string())?;
+        if parsed.start != start {
+            return Err("线路返回的分段起点不一致".into());
+        }
+        if parsed.end < parsed.start || parsed.end > chunk_end {
+            return Err("线路返回的分段范围超出请求".into());
+        }
+        if expected_total > 0 && matches!(parsed.total, Some(t) if t != expected_total) {
+            return Err("线路返回的文件大小不一致".into());
+        }
+        let hint = if expected_total > 0 {
+            expected_total
+        } else {
+            parsed.total.unwrap_or(0)
+        };
+        let mut file = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .open(part_path)
+            .map_err(|e| format!("无法写入安装包：{e}"))?;
+        file.set_len(start).map_err(|e| format!("无法写入安装包：{e}"))?;
+        file.seek(SeekFrom::Start(start)).map_err(|e| format!("无法写入安装包：{e}"))?;
+        (file, hint)
+    } else if status == 416 && expected_total > 0 && start == expected_total {
+        return Ok(expected_total);
+    } else {
+        return Err(format!("HTTP {status}"));
+    };
+
+    let limit = (chunk_end - start + 1).min(CHUNK_BYTES);
+    let display_total = expected_total.max(total_hint);
+    let start_time = Instant::now();
+    let mut last_emit = Instant::now();
+    let mut written: u64 = 0;
+    let mut buf = vec![0u8; 64 * 1024];
+
+    while written < limit {
+        if cancel.load(AtomicOrdering::SeqCst) {
+            return Err("已取消下载".into());
+        }
+        let want = ((limit - written) as usize).min(buf.len());
+        let n = match resp.read_chunk(&mut buf[..want]) {
             Ok(n) => n,
             Err(e) => {
                 if cancel.load(AtomicOrdering::SeqCst) {
@@ -799,19 +873,47 @@ fn download_from_source(
             break;
         }
         file.write_all(&buf[..n]).map_err(|e| format!("写入安装包失败：{e}"))?;
-        offset += n as u64;
+        written += n as u64;
+
+        let elapsed = start_time.elapsed();
+        if limit > SLOW_MIN_BYTES
+            && elapsed >= Duration::from_millis(SLOW_WINDOW_MS)
+            && written < SLOW_MIN_BYTES
+        {
+            return Err("下载速度过慢".into());
+        }
         if last_emit.elapsed() >= Duration::from_millis(120) {
-            let elapsed = start_time.elapsed().as_secs_f64().max(0.001);
-            let speed = ((offset.saturating_sub(start_bytes)) as f64 / elapsed) as u64;
-            emit_progress(app, "downloading", Some(&source.id), &source.label, offset, total, speed);
+            let speed = (written as f64 / elapsed.as_secs_f64().max(0.001)) as u64;
+            emit_progress(
+                app,
+                "downloading",
+                Some(&source.id),
+                &source.label,
+                start + written,
+                display_total,
+                speed,
+            );
             last_emit = Instant::now();
         }
     }
     let _ = file.flush();
     let elapsed = start_time.elapsed().as_secs_f64().max(0.001);
-    let speed = ((offset.saturating_sub(start_bytes)) as f64 / elapsed) as u64;
-    emit_progress(app, "downloading", Some(&source.id), &source.label, offset, total, speed);
-    Ok(offset)
+    let speed = (written as f64 / elapsed) as u64;
+    emit_progress(
+        app,
+        "downloading",
+        Some(&source.id),
+        &source.label,
+        start + written,
+        display_total,
+        speed,
+    );
+
+    let known_total = if expected_total > 0 { expected_total.max(total_hint) } else { total_hint };
+    if written < limit && (known_total == 0 || start + written < known_total) {
+        return Err("连接提前断开".into());
+    }
+    Ok(total_hint.max(expected_total))
 }
 
 /* ============================ 单元测试 ============================ */
@@ -857,8 +959,10 @@ mod tests {
         assert_eq!(info.sources.len(), MIRRORS.len());
         assert_eq!(info.sources[0].label, "GitHub 官方直连");
         assert_eq!(info.sources[0].url, asset.url);
-        assert!(info.sources[1].url.starts_with("https://ghproxy.net/https://github.com/"));
+        assert!(info.sources[1].url.starts_with("https://gh-proxy.com/https://github.com/"));
         assert!(info.sources.iter().all(|s| is_allowed_source_url(&s.url)));
+        assert!(info.sources.iter().all(|s| !s.url.contains("ghproxy.cfd")));
+        assert!(info.sources.iter().all(|s| s.label != "ghproxy.cfd 镜像"));
 
         let same = parse_release_json(SAMPLE.as_bytes(), "0.4.0").unwrap();
         assert!(!same.available);
@@ -877,7 +981,13 @@ mod tests {
             "https://github.com/wang-stares/starveil-desktop/releases/download/v0.4.0/StarVeil_0.4.0_x64-setup.exe"
         ));
         assert!(is_allowed_source_url(
+            "https://gh-proxy.com/https://github.com/wang-stares/starveil-desktop/releases/download/v0.4.0/StarVeil_0.4.0_x64-setup.exe"
+        ));
+        assert!(is_allowed_source_url(
             "https://ghproxy.net/https://github.com/wang-stares/starveil-desktop/releases/download/v0.4.0/StarVeil_0.4.0_x64-setup.exe"
+        ));
+        assert!(!is_allowed_source_url(
+            "https://ghproxy.cfd/https://github.com/wang-stares/starveil-desktop/releases/download/v0.4.0/StarVeil_0.4.0_x64-setup.exe"
         ));
         assert!(!is_allowed_source_url("https://evil.example.com/file.exe"));
         assert!(!is_allowed_source_url("http://github.com/wang-stares/starveil-desktop/releases/download/x.exe"));
@@ -899,4 +1009,32 @@ mod tests {
         assert_eq!(parse_digest(Some("sha256:1234")), None);
         assert_eq!(parse_digest(None), None);
     }
+    #[test]
+    fn builds_fallback_api_urls() {
+        let urls = update_api_urls();
+        assert_eq!(urls.len(), 3);
+        assert!(urls[0].starts_with("https://api.github.com/"));
+        assert!(urls[1].starts_with("https://gh-proxy.com/https://api.github.com/"));
+        assert!(urls[2].starts_with("https://gh-proxy.org/https://api.github.com/"));
+    }
+
+    #[test]
+    fn parses_content_range_and_rejects_html() {
+        let range = parse_content_range("bytes 2097152-4194303/55694430").expect("range");
+        assert_eq!(range.start, 2_097_152);
+        assert_eq!(range.end, 4_194_303);
+        assert_eq!(range.total, Some(55_694_430));
+        assert_eq!(parse_content_range("bytes 0-100/*").and_then(|r| r.total), None);
+        assert!(parse_content_range("bytes 100-50/1000").is_none());
+        assert!(parse_content_range("bytes 0-1000/1000").is_none());
+        assert!(parse_content_range("garbage").is_none());
+        assert!(is_html_content_type(Some("text/html; charset=utf-8")));
+        assert!(is_html_content_type(Some("application/xhtml+xml")));
+        assert!(!is_html_content_type(Some("application/octet-stream")));
+        assert!(!is_html_content_type(None));
+        assert!(has_pe_magic(b"MZ\x90\x00"));
+        assert!(!has_pe_magic(b"<html>"));
+        assert!(!has_pe_magic(b"M"));
+    }
+
 }
