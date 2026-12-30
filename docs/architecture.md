@@ -209,3 +209,8 @@ GitHub Actions `.github/workflows/build.yml` 在 `windows-latest` 上依次执�
 - **后端**：`src-tauri/src/updater.rs`（`check_update` / `download_update` / `cancel_update_download` / `install_update`）+ `winhttp.rs`（原生 WinHTTP：系统代理、HTTPS、手动跟随最多 6 次重定向、连接/接收超时、Range 请求、Content-Type 与 Content-Range 读取）。检查更新在 GitHub API 直连失败时依次走 `gh-proxy.com` / `gh-proxy.org` 兜底；下载按 2 MiB 分块 Range 请求，遇到连接/读取超时、过慢线路、返回 HTML、分段不一致自动换源，失败或取消保留 `.part` 续传，完成校验大小、SHA-256 与 PE `MZ` 头后原子重命名。下载目录为 `%APPDATA%/cn.wangstares.starveil/updates/v<version>/`。
 - **前端**：`src/store/update.ts` 维护更新状态机（idle → checking → available → downloading → verifying → ready/error），`UpdateDialog.tsx` 展示版本对比、自动检查/下载开关、更新说明、单条下载进度与浏览器兜底入口；`HomeView` 左下角常驻入口显示进度，就绪时点击即可启动安装。
 - **安全**：下载源 URL 必须是以本仓库 Release 资产直链或 4 个内置镜像前缀包裹的链接；版本号 / 资产名仅允许安全字符；安装路径必须经 canonicalize 后位于应用数据目录的 `updates` 内且为 `.exe`。
+
+## 12. 系统托盘（v0.10.2）
+
+- `src-tauri/src/tray.rs`：通过 Tauri 2 `tray-icon` 创建常驻托盘图标，使用默认应用图标与「显示主窗口 / 隐藏到托盘 / 退出星幕」菜单；左键单击或双击调用 `show` / `unminimize` / `set_focus` 唤回主窗口。
+- `src-tauri/src/lib.rs`：在 `setup` 注册托盘；`on_window_event` 拦截主窗口的 `CloseRequested` 并 `prevent_close()` + `hide()`，仅托盘「退出星幕」设置退出标记后调用 `app.exit(0)` 真正退出。

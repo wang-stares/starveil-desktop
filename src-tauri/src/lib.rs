@@ -7,15 +7,40 @@ pub mod input_hook;
 pub mod model;
 pub mod recorder;
 pub mod sources;
+mod tray;
 pub mod updater;
 #[cfg(windows)]
 pub mod winhttp;
 
 use commands::AppState;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    let quitting = Arc::new(AtomicBool::new(false));
+    let quitting_for_tray = quitting.clone();
+    let quitting_for_window = quitting.clone();
     tauri::Builder::default()
+        .setup(move |app| {
+            if let Err(err) = tray::setup(app, quitting_for_tray) {
+                eprintln!("创建系统托盘失败：{err}");
+            }
+            Ok(())
+        })
+        .on_window_event(move |window, event| {
+            if window.label() != "main" {
+                return;
+            }
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                if !quitting_for_window.load(Ordering::SeqCst) {
+                    api.prevent_close();
+                    if let Err(err) = window.hide() {
+                        eprintln!("隐藏到系统托盘失败：{err}");
+                    }
+                }
+            }
+        })
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
         .manage(AppState::default())

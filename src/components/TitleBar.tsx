@@ -60,7 +60,7 @@ export function TitleBar() {
           <button type="button" className="win-btn" onClick={() => void winAction("max")} aria-label="最大化">
             {maximized ? <Copy size={13} /> : <Square size={12} />}
           </button>
-          <button type="button" className="win-btn win-close" onClick={() => void winAction("close")} aria-label="关闭">
+          <button type="button" className="win-btn win-close" onClick={() => void winAction("close")} aria-label="关闭到托盘" title="关闭到托盘（托盘右键菜单可退出星幕）">
             <X size={15} />
           </button>
         </div>
