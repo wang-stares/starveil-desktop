@@ -4,6 +4,7 @@ import {
   Captions,
   CircleHelp,
   Clock3,
+  Download,
   Film,
   FolderOpen,
   Info,
@@ -30,6 +31,8 @@ import { timelineDuration } from "../lib/zoom";
 import { BrandLockup, BrandMark } from "./Logo";
 import { ConfirmDialog, Modal, ModalHeader } from "./ui";
 import { APP_VERSION } from "../lib/version";
+import { formatSpeed, progressPercent } from "../lib/update";
+import { useUpdate } from "../store/update";
 
 export function usePoster(project: Project) {
   const [poster, setPoster] = useState<string | null>(null);
@@ -220,6 +223,41 @@ function HeroPreview() {
 export function HomeView() {
   const { projects, loading, ffmpeg, openProject, goRecord, goHome, refreshProjects } = useApp();
   const [modal, setModal] = useState<"guide" | "about" | "templates" | null>(null);
+  const updatePhase = useUpdate((s) => s.phase);
+  const updateInfo = useUpdate((s) => s.info);
+  const updateProgress = useUpdate((s) => s.progress);
+  const openUpdate = useUpdate((s) => s.openDialog);
+  const updateAvailable = updateInfo?.available === true;
+  const updatePercent = progressPercent(updateProgress?.downloaded ?? 0, updateProgress?.total ?? updateInfo?.asset?.size ?? 0);
+  const updateBusy = updatePhase === "probing" || updatePhase === "downloading" || updatePhase === "verifying";
+  let updateTitle = "版本更新";
+  let updateSub = `当前 v${APP_VERSION} · 检查更新`;
+  let updateTone = "";
+  if (updateAvailable) {
+    const nextVersion = updateInfo?.latestVersion ?? "";
+    if (updatePhase === "ready") {
+      updateTitle = `新版本 v${nextVersion} 已就绪`;
+      updateSub = "点击立即安装";
+      updateTone = "is-ready";
+    } else if (updateBusy) {
+      updateTitle = `正在更新到 v${nextVersion}`;
+      updateSub =
+        updatePhase === "probing"
+          ? "正在测试下载源速度…"
+          : updatePhase === "verifying"
+            ? "正在校验安装包…"
+            : `${updateProgress?.sourceLabel ?? "最快线路"} · ${formatSpeed(updateProgress?.speedBps ?? 0)}`;
+      updateTone = "is-busy";
+    } else if (updatePhase === "error") {
+      updateTitle = `新版本 v${nextVersion} 未完成`;
+      updateSub = "点击查看并重试";
+      updateTone = "is-error";
+    } else {
+      updateTitle = `发现新版本 v${nextVersion}`;
+      updateSub = "点击查看更新内容并下载";
+      updateTone = "is-new";
+    }
+  }
   const [importing, setImporting] = useState(false);
   const [renaming, setRenaming] = useState<Project | null>(null);
   const [renameDraft, setRenameDraft] = useState("");
@@ -311,6 +349,21 @@ export function HomeView() {
               <div className="status-sub">{ffmpeg?.version ? ffmpeg.version.slice(0, 38) : "录制与导出需要它"}</div>
             </div>
           </div>
+          <button type="button" className={`update-side-btn ${updateTone}`} onClick={openUpdate} title="版本更新">
+            <span className="update-side-icon">
+              <Download size={15} />
+            </span>
+            <span className="update-side-text">
+              <strong>{updateTitle}</strong>
+              <em>{updateSub}</em>
+            </span>
+            {updateBusy && <span className="update-side-pct">{updatePercent}%</span>}
+            {updateBusy && (
+              <span className="update-side-bar">
+                <i style={{ width: `${Math.max(4, updatePercent)}%` }} />
+              </span>
+            )}
+          </button>
           <div className="home-version">
             <span>StarVeil Desktop</span>
             <span className="mono">v{APP_VERSION}</span>
@@ -543,6 +596,16 @@ export function HomeView() {
             星幕不是 DogSC 的官方 Windows 版本，也与原作者没有隶属关系。界面、文案与图标均为原创设计。
           </p>
           <div className="about-links">
+            <button
+              type="button"
+              className="btn btn-ghost"
+              onClick={() => {
+                setModal(null);
+                openUpdate();
+              }}
+            >
+              <Sparkles size={14} /> 版本更新
+            </button>
             <button type="button" className="btn btn-ghost" onClick={() => void api.openExternal("https://github.com/laogou717/dogsc")}>
               <ArrowUpRight size={14} /> 原项目 DogSC
             </button>

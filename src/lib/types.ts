@@ -140,3 +140,57 @@ export interface ExportResult {
   ok: boolean;
   path: string;
 }
+/* ---------- 版本更新 ---------- */
+
+export interface UpdateSource {
+  id: string;
+  label: string;
+  url: string;
+}
+
+export interface UpdateAsset {
+  name: string;
+  size: number;
+  sha256: string | null;
+  url: string;
+}
+
+export interface UpdateInfo {
+  currentVersion: string;
+  latestVersion: string;
+  available: boolean;
+  releaseName: string;
+  notes: string;
+  publishedAt: string;
+  releaseUrl: string;
+  asset: UpdateAsset | null;
+  sources: UpdateSource[];
+  downloadedPath: string | null;
+}
+
+export interface ProbeResult {
+  id: string;
+  label: string;
+  url: string;
+  ok: boolean;
+  latencyMs: number;
+  speedBps: number;
+  error: string | null;
+}
+
+export interface UpdateProgress {
+  phase: string;
+  sourceId: string | null;
+  sourceLabel: string;
+  downloaded: number;
+  total: number;
+  speedBps: number;
+}
+
+export interface DownloadUpdateRequest {
+  version: string;
+  assetName: string;
+  size: number;
+  sha256: string | null;
+  sources: UpdateSource[];
+}

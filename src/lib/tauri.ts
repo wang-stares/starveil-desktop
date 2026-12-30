@@ -1,7 +1,20 @@
 import { invoke, convertFileSrc, isTauri } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { appDataDir } from "@tauri-apps/api/path";
-import type { ExportOptions, ExportResult, FfmpegStatus, Project, RecordRequest, SourceList } from "./types";
+import type {
+  DownloadUpdateRequest,
+  ExportOptions,
+  ExportResult,
+  FfmpegStatus,
+  ProbeResult,
+  Project,
+  RecordRequest,
+  SourceList,
+  UpdateInfo,
+  UpdateProgress,
+  UpdateSource,
+} from "./types";
+import { APP_VERSION } from "./version";
 import { DEMO_PROJECT, DEMO_SOURCES } from "./demo";
 import { normalizeProject } from "./edit";
 import { newId } from "./scene";
@@ -217,5 +230,53 @@ export const api = {
     }
     const { openUrl } = await import("@tauri-apps/plugin-opener");
     await openUrl(url);
+  },
+
+  async checkUpdate(): Promise<UpdateInfo> {
+    if (!IS_TAURI) {
+      return {
+        currentVersion: APP_VERSION,
+        latestVersion: APP_VERSION,
+        available: false,
+        releaseName: "",
+        notes: "",
+        publishedAt: "",
+        releaseUrl: "https://github.com/wang-stares/starveil-desktop/releases",
+        asset: null,
+        sources: [],
+        downloadedPath: null,
+      };
+    }
+    return invoke<UpdateInfo>("check_update");
+  },
+
+  async probeUpdateSources(sources: UpdateSource[]): Promise<ProbeResult[]> {
+    if (!IS_TAURI) return [];
+    return invoke<ProbeResult[]>("probe_update_sources", { sources });
+  },
+
+  async downloadUpdate(req: DownloadUpdateRequest): Promise<string> {
+    if (!IS_TAURI) throw new Error("更新下载仅在桌面客户端中可用");
+    return invoke<string>("download_update", { req });
+  },
+
+  async cancelUpdateDownload(): Promise<void> {
+    if (!IS_TAURI) return;
+    await invoke("cancel_update_download");
+  },
+
+  async installUpdate(path: string): Promise<void> {
+    if (!IS_TAURI) throw new Error("安装更新仅在桌面客户端中可用");
+    await invoke("install_update", { path });
+  },
+
+  async onUpdateProgress(cb: (p: UpdateProgress) => void): Promise<UnlistenFn> {
+    if (!IS_TAURI) return () => {};
+    return listen<UpdateProgress>("update:progress", (e) => cb(e.payload));
+  },
+
+  async onUpdateProbe(cb: (p: ProbeResult) => void): Promise<UnlistenFn> {
+    if (!IS_TAURI) return () => {};
+    return listen<ProbeResult>("update:probe", (e) => cb(e.payload));
   },
 };

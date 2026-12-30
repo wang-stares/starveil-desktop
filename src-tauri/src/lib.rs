@@ -6,6 +6,9 @@ pub mod input_hook;
 pub mod model;
 pub mod recorder;
 pub mod sources;
+pub mod updater;
+#[cfg(windows)]
+pub mod winhttp;
 
 use commands::AppState;
 
@@ -15,6 +18,7 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
         .manage(AppState::default())
+        .manage(updater::UpdateState::default())
         .invoke_handler(tauri::generate_handler![
             commands::list_sources,
             commands::get_ffmpeg,
@@ -31,6 +35,11 @@ pub fn run() {
             commands::cancel_export,
             commands::read_text_file,
             commands::write_text_file,
+            updater::check_update,
+            updater::probe_update_sources,
+            updater::download_update,
+            updater::cancel_update_download,
+            updater::install_update,
         ])
         .run(tauri::generate_context!())
         .expect("error while running StarVeil");

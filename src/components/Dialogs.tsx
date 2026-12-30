@@ -1,9 +1,10 @@
-import { ArrowUpRight, FolderOpen, Keyboard, Sparkles } from "lucide-react";
+import { ArrowUpRight, FolderOpen, Keyboard, RefreshCw, Sparkles } from "lucide-react";
 import { api } from "../lib/tauri";
 import { useApp } from "../store/app";
 import { BrandMark } from "./Logo";
 import { Kbd, Modal, ModalHeader } from "./ui";
 import { APP_VERSION } from "../lib/version";
+import { useUpdate } from "../store/update";
 
 export const SHORTCUTS: [string, string][] = [
   ["Space", "播放 / 暂停"],
@@ -108,6 +109,16 @@ export function SettingsDialog({ open, onClose }: { open: boolean; onClose: () =
             灵感与功能对标来自开源项目 DogSC（神烦老狗，MIT）。星幕是独立实现的 Windows 版本，界面、品牌与代码均为原创。
           </p>
           <div className="about-links">
+            <button
+              type="button"
+              className="btn btn-ghost btn-sm"
+              onClick={() => {
+                onClose();
+                useUpdate.getState().openDialog();
+              }}
+            >
+              <RefreshCw size={13} /> 检查更新
+            </button>
             <button type="button" className="btn btn-ghost btn-sm" onClick={() => void api.openExternal("https://github.com/laogou717/dogsc")}>
               <ArrowUpRight size={13} /> DogSC 原项目
             </button>

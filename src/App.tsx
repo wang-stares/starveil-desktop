@@ -5,12 +5,15 @@ import { HomeView } from "./components/HomeView";
 import { RecordView } from "./components/RecordView";
 import { EditorView } from "./components/EditorView";
 import { Toasts } from "./components/Toasts";
+import { UpdateDialog } from "./components/UpdateDialog";
+import { useUpdate } from "./store/update";
 
 export default function App() {
   const screen = useApp((s) => s.screen);
 
   useEffect(() => {
     void useApp.getState().init();
+    useUpdate.getState().init();
   }, []);
 
   return (
@@ -21,6 +24,7 @@ export default function App() {
         {screen === "record" && <RecordView />}
         {screen === "editor" && <EditorView />}
       </div>
+      <UpdateDialog />
       <Toasts />
     </div>
   );
