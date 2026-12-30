@@ -301,6 +301,7 @@ export function createProject(partial: Partial<Project> & Pick<Project, "asset">
     scene: { ...DEFAULT_SCENE },
     zoom: { ...DEFAULT_ZOOM },
     audioMute: false,
+    music: null,
     ...partial,
   };
 }

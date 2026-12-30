@@ -1,12 +1,12 @@
 import { create } from "zustand";
-import type { Project } from "../lib/types";
+import type { LibraryKind, Project } from "../lib/types";
 import { api } from "../lib/tauri";
 import { deleteSegment, splitProjectAt, trimSegmentAt } from "../lib/edit";
 import { buildZoomSessions, clamp, sourceToTimeline, timelineDuration, timelineToSource } from "../lib/zoom";
 import { newId } from "../lib/scene";
 import { useApp } from "./app";
 
-export type LeftTab = "media" | "captions" | "motion" | "scenes" | "assistant";
+export type LeftTab = "media" | "captions" | "motion" | "scenes" | "assistant" | "library";
 export type InspectorFocus = "canvas" | "motion" | "grade" | "captions";
 
 interface EditorState {
@@ -22,6 +22,7 @@ interface EditorState {
   selectedMarkerId: string | null;
   selectedZoomId: string | null;
   leftTab: LeftTab;
+  libraryKind: LibraryKind;
   inspectorFocus: InspectorFocus;
   pickingFocus: boolean;
   revision: number;
@@ -37,6 +38,7 @@ interface EditorState {
   setPlaying: (b: boolean) => void;
   setSpeed: (s: number) => void;
   setLeftTab: (tab: LeftTab) => void;
+  setLibraryKind: (kind: LibraryKind) => void;
   setInspectorFocus: (focus: InspectorFocus) => void;
   setPickingFocus: (b: boolean) => void;
   selectCaption: (id: string | null, focus?: boolean, seek?: boolean) => void;
@@ -108,6 +110,7 @@ export const useEditor = create<EditorState>((set, get) => {
     selectedMarkerId: null,
     selectedZoomId: null,
     leftTab: "media",
+    libraryKind: "video",
     inspectorFocus: "canvas",
     pickingFocus: false,
     revision: 0,
@@ -252,6 +255,9 @@ export const useEditor = create<EditorState>((set, get) => {
 
     setLeftTab(tab) {
       set({ leftTab: tab });
+    },
+    setLibraryKind(kind) {
+      set({ libraryKind: kind });
     },
 
     setInspectorFocus(focus) {

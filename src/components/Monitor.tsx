@@ -22,6 +22,7 @@ export function Monitor() {
   const toast = useApp((s) => s.toast);
 
   const videoRef = useRef<HTMLVideoElement>(null);
+  const musicRef = useRef<HTMLAudioElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const areaRef = useRef<HTMLDivElement>(null);
   const internal = useRef(false);
@@ -32,6 +33,7 @@ export function Monitor() {
   const [loop, setLoop] = useState(false);
   const [fullscreen, setFullscreen] = useState(false);
   const [bgImage, setBgImage] = useState<HTMLImageElement | null>(null);
+  const [musicUrl, setMusicUrl] = useState<string | null>(null);
   const ratio = ratioInfo(project.scene.ratio);
   const total = timelineDuration(project);
 
@@ -87,6 +89,54 @@ export function Monitor() {
       alive = false;
     };
   }, [project.id, project.scene.bgImage]);
+
+  // 工程配乐：从工程目录加载音频 URL（仅当音乐文件变化时重新加载）
+  useEffect(() => {
+    let alive = true;
+    if (!project.music?.file) {
+      setMusicUrl(null);
+      return;
+    }
+    void (async () => {
+      try {
+        const u = await api.projectMusicUrl(project);
+        if (alive) setMusicUrl(u);
+      } catch {
+        if (alive) setMusicUrl(null);
+      }
+    })();
+    return () => {
+      alive = false;
+    };
+  }, [project.id, project.music?.file]);
+
+  // 配乐跟随播放 / 暂停
+  useEffect(() => {
+    const m = musicRef.current;
+    if (!m || !musicUrl) return;
+    if (!playing) {
+      m.pause();
+      return;
+    }
+    const st = useEditor.getState();
+    try {
+      const md = m.duration;
+      m.currentTime = md > 0 && Number.isFinite(md) ? st.t % md : 0;
+    } catch {
+      /* noop */
+    }
+    m.playbackRate = st.speed;
+    void m.play().catch(() => {});
+  }, [playing, musicUrl]);
+
+  // 配乐音量 / 静音 / 倍速跟随预览控件
+  useEffect(() => {
+    const m = musicRef.current;
+    if (!m) return;
+    m.volume = clamp(((project.music?.volume ?? 80) / 100) * volume, 0, 1);
+    m.muted = muted;
+    m.playbackRate = speed;
+  }, [project.music?.volume, volume, muted, speed, musicUrl]);
 
   // 适配舞台尺寸
   useEffect(() => {
@@ -178,6 +228,15 @@ export function Monitor() {
         v.playbackRate = state.speed;
         void v.play().catch(() => {});
       }
+      const m = musicRef.current;
+      if (m && m.readyState >= 1 && Number.isFinite(m.duration) && m.duration > 0) {
+        try {
+          m.currentTime = ((state.t % m.duration) + m.duration) % m.duration;
+          m.playbackRate = state.speed;
+        } catch {
+          /* noop */
+        }
+      }
     });
     return unsub;
   }, []);
@@ -251,6 +310,24 @@ export function Monitor() {
       }
 
       const now = useEditor.getState();
+
+      // 配乐与成片时间对齐：循环播放，漂移超过 0.28s 时拉回
+      const m = musicRef.current;
+      const musicDur = m && Number.isFinite(m.duration) ? m.duration : 0;
+      if (m && now.playing && musicDur > 0.1) {
+        const want = ((now.t % musicDur) + musicDur) % musicDur;
+        let diff = Math.abs(m.currentTime - want);
+        diff = Math.min(diff, Math.abs(musicDur - diff));
+        if ((diff > 0.28 || m.ended) && m.readyState >= 1) {
+          try {
+            m.currentTime = want;
+          } catch {
+            /* noop */
+          }
+        }
+        if (m.paused) void m.play().catch(() => {});
+      }
+
       const key = `${now.revision}|${now.t.toFixed(4)}|${v?.currentTime.toFixed(4)}|${v?.readyState}|${v?.videoWidth}|${cw}`;
       if (key === lastKey) return;
       lastKey = key;
@@ -429,6 +506,7 @@ export function Monitor() {
           })}
       </div>
 
+      <audio ref={musicRef} src={musicUrl ?? undefined} className="hidden-media" preload="auto" />
       <video
         ref={videoRef}
         src={url ?? undefined}

@@ -41,6 +41,7 @@ function fmtWait(sec: number) {
 
 export function ExportDialog({ open, onClose }: { open: boolean; onClose: () => void }) {
   const project = useEditor((s) => s.project)!;
+  const audioReady = (project.asset.hasAudio && !project.audioMute) || !!project.music;
   const toast = useApp((s) => s.toast);
   const [format, setFormat] = useState<"mp4" | "m4a">("mp4");
   const [codec, setCodec] = useState<"h264" | "hevc">("h264");
@@ -67,7 +68,7 @@ export function ExportDialog({ open, onClose }: { open: boolean; onClose: () => 
       setCancelling(false);
       setEta("");
       const prefs = loadPrefs();
-      setFormat(prefs.format === "m4a" && !project.audioMute ? "m4a" : "mp4");
+      setFormat(prefs.format === "m4a" && audioReady ? "m4a" : "mp4");
       setCodec(prefs.codec === "hevc" ? "hevc" : "h264");
       setHeight(prefs.height === 720 || prefs.height === 1080 || prefs.height === 2160 ? prefs.height : 1080);
       setFps(typeof prefs.fps === "number" ? clampFps(prefs.fps, fpsFromAsset(project.asset.fps)) : fpsFromAsset(project.asset.fps));
@@ -99,8 +100,8 @@ export function ExportDialog({ open, onClose }: { open: boolean; onClose: () => 
 
   const start = async () => {
     try {
-      if (format === "m4a" && project.audioMute) {
-        toast("工程已静音原声，请先在画布面板关闭静音再导出 M4A", "warn");
+      if (format === "m4a" && !audioReady) {
+        toast("工程没有可用音轨，请先关闭静音原声或添加配乐再导出 M4A", "warn");
         return;
       }
       const ext = format === "mp4" ? "mp4" : "m4a";
@@ -231,17 +232,25 @@ export function ExportDialog({ open, onClose }: { open: boolean; onClose: () => 
               <button
                 type="button"
                 className={`export-format-card ${format === "m4a" ? "is-active" : ""}`}
-                disabled={project.audioMute}
+                disabled={!audioReady}
                 onClick={() => {
-                  if (project.audioMute) return;
+                  if (!audioReady) return;
                   setFormat("m4a");
                 }}
-                title={project.audioMute ? "工程已静音原声，无法导出 M4A" : undefined}
+                title={!audioReady ? "工程没有可用音轨，无法导出 M4A" : undefined}
               >
                 <AudioLines size={18} />
                 <div>
                   <strong>仅音频 · M4A</strong>
-                  <span>{project.audioMute ? "已静音原声 · 不可导出" : "AAC 192 kbps · 保留剪辑"}</span>
+                  <span>
+                    {!audioReady
+                      ? "没有可用音轨 · 不可导出"
+                      : project.music
+                        ? project.audioMute || !project.asset.hasAudio
+                          ? "原声静音 · 仅导出配乐"
+                          : "原声 + 配乐混音 · AAC 192 kbps"
+                        : "AAC 192 kbps · 保留剪辑"}
+                  </span>
                 </div>
               </button>
             </div>
@@ -302,17 +311,21 @@ export function ExportDialog({ open, onClose }: { open: boolean; onClose: () => 
               </>
             )}
 
-            {format === "m4a" && project.audioMute && (
+            {format === "m4a" && !audioReady && (
               <div className="export-audio-note">
                 <AudioLines size={16} />
-                <span>当前工程已开启「静音原声」，无法导出 M4A。请到画布面板关闭静音后再试。</span>
+                <span>当前工程没有可用音轨：原声已静音或素材本身无声，也没有配乐。请先关闭静音原声或添加音乐再试。</span>
               </div>
             )}
 
-            {format === "m4a" && !project.audioMute && (
+            {format === "m4a" && audioReady && (
               <div className="export-audio-note">
                 <AudioLines size={16} />
-                <span>仅导出成片音轨：自动应用时间线上的剪切，导出 48 kHz AAC 192 kbps 的 M4A 文件。</span>
+                <span>
+                  {project.music
+                    ? "仅导出混音后的成片音轨：原声（静音时不包含）与配乐自动循环、裁到成片时长并混合，导出 48 kHz AAC 192 kbps 的 M4A 文件。"
+                    : "仅导出成片音轨：自动应用时间线上的剪切，导出 48 kHz AAC 192 kbps 的 M4A 文件。"}
+                </span>
               </div>
             )}
 

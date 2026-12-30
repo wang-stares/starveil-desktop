@@ -1,6 +1,7 @@
 pub mod audio;
 pub mod commands;
 pub mod exporter;
+mod library;
 pub mod ffmpeg;
 pub mod input_hook;
 pub mod model;
@@ -27,6 +28,12 @@ pub fn run() {
             commands::delete_project,
             commands::import_video,
             commands::import_background_image,
+            library::list_library,
+            library::scan_local_media,
+            library::add_library_item,
+            library::remove_library_item,
+            library::create_project_from_library,
+            library::attach_library_music,
             commands::start_recording,
             commands::pause_recording,
             commands::add_recording_marker,

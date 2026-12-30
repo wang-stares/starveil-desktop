@@ -8,6 +8,7 @@ import {
   Film,
   Keyboard,
   Layers,
+  LibraryBig,
   MousePointer2,
   Pencil,
   Settings2,
@@ -35,6 +36,7 @@ const RAIL: { tab: LeftTab; label: string; icon: React.ReactNode }[] = [
   { tab: "motion", label: "运镜", icon: <MousePointer2 size={18} /> },
   { tab: "scenes", label: "场景", icon: <Layers size={18} /> },
   { tab: "assistant", label: "助手", icon: <Sparkles size={18} /> },
+  { tab: "library", label: "素材库", icon: <LibraryBig size={18} /> },
 ];
 
 export function EditorView() {

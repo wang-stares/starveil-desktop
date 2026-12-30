@@ -165,6 +165,35 @@ fn parse_probe_text(text: &str) -> Result<VideoMeta, String> {
     Ok(meta)
 }
 
+/// 解析 `ffmpeg -i` 输出中的时长（音频文件没有视频流时使用）。
+pub fn parse_duration_text(text: &str) -> Option<f64> {
+    for line in text.lines() {
+        let l = line.trim();
+        if let Some(idx) = l.find("Duration:") {
+            let rest = &l[idx + 9..];
+            if let Some(tok) = rest.split(',').next() {
+                if let Some(d) = parse_hms(tok.trim()) {
+                    if d > 0.0 {
+                        return Some(d);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+/// 读取音频文件时长（秒）；用于本地音乐扫描入库。
+pub fn probe_audio_duration(ffmpeg: &Path, path: &Path) -> Result<f64, String> {
+    let out = command(ffmpeg)
+        .args(["-hide_banner", "-i"])
+        .arg(path)
+        .output()
+        .map_err(|e| format!("无法运行 FFmpeg: {e}"))?;
+    let text = String::from_utf8_lossy(&out.stderr);
+    parse_duration_text(&text).ok_or_else(|| "无法识别该音频文件的时长".to_string())
+}
+
 /// 通过 `ffmpeg -i` 的 stderr 元数据解析视频信息，避免额外依赖 ffprobe。
 pub fn probe_video(ffmpeg: &Path, path: &Path) -> Result<VideoMeta, String> {
     let out = command(ffmpeg)
@@ -211,6 +240,13 @@ mod tests {
         assert!(parse_probe_text("Invalid data found when processing input").is_err());
         let no_dur = SAMPLE.replace("Duration: 00:00:12.34", "Duration: N/A");
         assert!(parse_probe_text(&no_dur).is_err());
+    }
+
+    #[test]
+    fn parses_duration_from_audio_only_probe() {
+        let text = "Input #0, mp3, from 'song.mp3':\n  Duration: 00:03:20.50, start: 0.000000, bitrate: 192 kb/s\n  Stream #0:0: Audio: mp3, 44100 Hz, stereo";
+        assert!((parse_duration_text(text).unwrap() - 200.5).abs() < 1e-6);
+        assert!(parse_duration_text("no duration here").is_none());
     }
 
     #[test]

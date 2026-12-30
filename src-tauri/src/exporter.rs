@@ -1197,6 +1197,51 @@ fn build_audio_filter(project: &Project, input_index: usize) -> Option<(String, 
     Some((parts.join(";"), "[aout]".to_string()))
 }
 
+/// 把原声（按片段重排）与配乐（自动循环并裁到成片时长）混合成一条音轨。
+/// `orig_idx` 是原视频输入索引，`music_idx` 是配乐输入索引；两者可为 None。
+fn build_mix_audio_filter(
+    project: &Project,
+    orig_idx: Option<usize>,
+    music_idx: Option<usize>,
+    total_duration: f64,
+) -> Option<(String, String)> {
+    let mut parts: Vec<String> = Vec::new();
+    let orig_label = orig_idx.and_then(|idx| {
+        build_audio_filter(project, idx).map(|(f, label)| {
+            parts.push(f);
+            label
+        })
+    });
+    let music_label = music_idx.map(|idx| {
+        let vol = project.music.as_ref().map(|m| m.volume).unwrap_or(80.0).clamp(0.0, 100.0) / 100.0;
+        let dur = total_duration.max(0.05);
+        parts.push(format!(
+            "[{}:a]atrim=start=0:end={:.4},asetpts=PTS-STARTPTS,volume={:.3}[mout]",
+            idx, dur, vol
+        ));
+        "[mout]".to_string()
+    });
+    match (orig_label, music_label) {
+        (Some(_o), Some(_m)) => {
+            parts.push("[aout][mout]amix=inputs=2:duration=longest:dropout_transition=0:normalize=0,alimiter=limit=0.96[amixout]".into());
+            Some((parts.join(";"), "[amixout]".into()))
+        }
+        (Some(o), None) => Some((parts.join(";"), o)),
+        (None, Some(m)) => Some((parts.join(";"), m)),
+        (None, None) => None,
+    }
+}
+
+fn resolve_music_path(dir: &Path, project: &Project) -> Result<Option<PathBuf>, String> {
+    let Some(music) = project.music.as_ref() else { return Ok(None) };
+    let path = dir.join(&music.file);
+    if path.is_file() {
+        Ok(Some(path))
+    } else {
+        Err("找不到工程配乐文件，请重新选择配乐。".into())
+    }
+}
+
 fn emit_progress(app: &AppHandle, percent: u32, stage: &str, message: Option<String>) {
     let _ = app.emit("export:progress", ExportProgress { percent, stage: stage.into(), message });
 }
@@ -1257,17 +1302,31 @@ pub fn export_project(
 
     // ---------- 仅音频导出 ----------
     if options.format == "m4a" {
-        if project.audio_mute {
-            return Err("工程已静音原声，请先关闭「静音原声」再导出音频。".into());
+        let has_original = project.asset.has_audio && !project.audio_mute;
+        let music_path = resolve_music_path(&dir, project)?;
+        if !has_original && music_path.is_none() {
+            return Err(if project.audio_mute {
+                "工程已静音原声且没有配乐，请先关闭「静音原声」或添加音乐再导出音频。".into()
+            } else {
+                "源视频没有音轨且没有配乐，无法只导出音频。".into()
+            });
         }
-        if !project.asset.has_audio {
-            return Err("源视频没有音轨，无法只导出音频。".into());
-        }
-        let (filter, label) = build_audio_filter(project, 0)
-            .ok_or_else(|| "时间线为空，无法导出音频。".to_string())?;
-        emit_progress(app, 30, "处理音轨", None);
+        let total_duration: f64 = project.segments.iter().map(|s| (s.end - s.start).max(0.0)).sum();
         let mut cmd = command(&ffmpeg);
         cmd.args(["-y", "-hide_banner", "-loglevel", "error", "-i"]).arg(&video_path);
+        let mut music_idx = None;
+        if let Some(mp) = &music_path {
+            cmd.args(["-stream_loop", "-1", "-i"]).arg(mp);
+            music_idx = Some(1usize);
+        }
+        let (filter, label) = build_mix_audio_filter(
+            project,
+            if has_original { Some(0) } else { None },
+            music_idx,
+            total_duration,
+        )
+        .ok_or_else(|| "时间线为空，无法导出音频。".to_string())?;
+        emit_progress(app, 30, "处理音轨", None);
         cmd.args(["-filter_complex", &filter, "-map", &label, "-c:a", "aac", "-b:a", "192k", "-ar", "48000"])
             .arg(&out_path)
             .stdin(Stdio::null())
@@ -1300,7 +1359,7 @@ pub fn export_project(
         };
         if !status.success() || !out_path.is_file() {
             let _ = std::fs::remove_file(&out_path);
-            return Err("FFmpeg 导出音频失败，请检查素材音轨是否完整。".into());
+            return Err("FFmpeg 导出音频失败，请检查素材音轨与配乐是否完整。".into());
         }
         emit_progress(app, 100, "封装完成", None);
         return Ok(out_path.to_string_lossy().to_string());
@@ -1346,8 +1405,9 @@ pub fn export_project(
         duration: total_frames as f64 / out_fps as f64,
     };
 
-    let has_audio = project.asset.has_audio && !project.audio_mute;
-    let audio_filter = if has_audio { build_audio_filter(project, 1) } else { None };
+    let has_original_audio = project.asset.has_audio && !project.audio_mute;
+    let music_path = resolve_music_path(&dir, project)?;
+    let total_duration = total_frames as f64 / out_fps as f64;
 
     // 启动编码器
     let mut enc = command(&ffmpeg);
@@ -1355,8 +1415,23 @@ pub fn export_project(
         "-y", "-hide_banner", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s",
         &format!("{W}x{H}"), "-r", &out_fps.to_string(), "-i", "pipe:0",
     ]);
-    if let Some((filter, label)) = &audio_filter {
+    let mut next_input = 1usize;
+    let mut orig_input = None;
+    if has_original_audio {
         enc.arg("-i").arg(&video_path);
+        orig_input = Some(next_input);
+        next_input += 1;
+    }
+    let music_input = if let Some(mp) = &music_path {
+        enc.args(["-stream_loop", "-1", "-i"]).arg(mp);
+        let idx = next_input;
+        let _ = idx;
+        Some(idx)
+    } else {
+        None
+    };
+    let audio_filter = build_mix_audio_filter(project, orig_input, music_input, total_duration);
+    if let Some((filter, label)) = &audio_filter {
         enc.args([
             "-filter_complex", filter, "-map", "0:v:0", "-map", label, "-c:a", "aac", "-b:a", "192k",
             "-ar", "48000",
@@ -1491,6 +1566,7 @@ mod tests {
             scene: Scene::default(),
             zoom: ZoomStyle::default(),
             audio_mute: false,
+            music: None,
         }
     }
 
@@ -1673,6 +1749,42 @@ mod tests {
         for (i, o) in off.iter().enumerate() {
             assert!((*o - i as f64 * (seg_out_frames(0.51, fps) as f64 / fps)).abs() < 1e-9);
         }
+    }
+
+    #[test]
+    fn music_only_mix_loops_and_trims_to_timeline() {
+        let mut p = project_with_segments(vec![seg("a", 0.0, 2.5), seg("b", 5.0, 6.0)]);
+        p.music = Some(MusicTrack {
+            file: "music.mp3".into(),
+            name: "配乐".into(),
+            duration: 30.0,
+            volume: 50.0,
+            library_id: "lib_x".into(),
+        });
+        let (filter, label) = build_mix_audio_filter(&p, None, Some(1), 3.5).unwrap();
+        assert_eq!(label, "[mout]");
+        assert!(filter.contains("[1:a]atrim=start=0:end=3.5000"));
+        assert!(filter.contains("volume=0.500"));
+        assert!(!filter.contains("amix"));
+    }
+
+    #[test]
+    fn original_plus_music_uses_normalized_mix_and_limiter() {
+        let mut p = project_with_segments(vec![seg("a", 0.0, 2.0), seg("b", 4.0, 5.0)]);
+        p.music = Some(MusicTrack {
+            file: "music.wav".into(),
+            name: "配乐".into(),
+            duration: 8.0,
+            volume: 80.0,
+            library_id: String::new(),
+        });
+        let (filter, label) = build_mix_audio_filter(&p, Some(0), Some(1), 3.0).unwrap();
+        assert_eq!(label, "[amixout]");
+        assert!(filter.contains("apad=whole_dur=2.0000"));
+        assert!(filter.contains("[aout][mout]amix=inputs=2:duration=longest:dropout_transition=0:normalize=0,alimiter=limit=0.96[amixout]"));
+        let (solo, solo_label) = build_mix_audio_filter(&p, Some(0), None, 3.0).unwrap();
+        assert_eq!(solo_label, "[aout]");
+        assert!(!solo.contains("amix"));
     }
 
     #[test]

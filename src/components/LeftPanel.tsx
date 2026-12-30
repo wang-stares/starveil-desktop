@@ -11,6 +11,7 @@ import {
   Flag,
   FolderOpen,
   Layers,
+  Music,
   MousePointer2,
   Plus,
   Scissors,
@@ -30,6 +31,7 @@ import { ratioInfo, BACKGROUNDS, newId } from "../lib/scene";
 import { allPresets, isBuiltinPreset, loadUserPresets, makeUserPreset, MAX_USER_PRESETS, saveUserPresets } from "../lib/presets";
 import { parseSrt, toSrt } from "../lib/srt";
 import { Toggle } from "./ui";
+import { LibraryBrowser } from "./LibraryBrowser";
 import type { ScenePreset } from "../lib/types";
 
 const ZOOM_QUICK = [
@@ -66,6 +68,81 @@ function MediaPanel() {
             <span className="mini-tag">{project.segments.length} 段画面</span>
           </div>
         </div>
+      </div>
+
+      <div className={`music-card ${project.music ? "has-music" : ""}`}>
+        <div className="music-card-head">
+          <div className="music-card-title">
+            <Music size={14} />
+            配乐
+            {project.music && <span className="mini-tag">已添加</span>}
+          </div>
+          <button
+            type="button"
+            className="mini-btn"
+            onClick={() => {
+              useEditor.getState().setLibraryKind("audio");
+              useEditor.getState().setLeftTab("library");
+            }}
+          >
+            <Plus size={12} /> {project.music ? "更换" : "添加音乐"}
+          </button>
+        </div>
+        {project.music ? (
+          <>
+            <div className="music-current">
+              <span className="music-disc">
+                <Music size={15} />
+              </span>
+              <div className="music-current-main">
+                <div className="music-current-name" title={project.music.name}>
+                  {project.music.name}
+                </div>
+                <div className="music-current-sub mono">
+                  {project.music.duration > 0 ? `时长 ${fmtClock(project.music.duration)} · ` : ""}
+                  自动循环{project.audioMute ? " · 原声静音" : ""}
+                </div>
+              </div>
+              <button
+                type="button"
+                className="music-remove"
+                aria-label="移除配乐"
+                title="移除配乐"
+                onClick={() =>
+                  useEditor.getState().mutate((d) => {
+                    d.music = null;
+                  })
+                }
+              >
+                <Trash2 size={13} />
+              </button>
+            </div>
+            <div className="music-volume">
+              <span>配乐音量</span>
+              <input
+                type="range"
+                min={0}
+                max={100}
+                step={1}
+                value={Math.round(project.music.volume)}
+                aria-label="配乐音量"
+                onChange={(e) =>
+                  useEditor.getState().mutate(
+                    (d) => {
+                      if (d.music) d.music.volume = Number(e.target.value);
+                    },
+                    { coalesce: "music-volume" },
+                  )
+                }
+              />
+              <span className="mono music-volume-val">{Math.round(project.music.volume)}%</span>
+            </div>
+          </>
+        ) : (
+          <div className="music-empty">
+            还没有配乐。点「添加音乐」从素材库选择，或一键扫描本地音乐；入库后每个工程都能复用，导出时自动混入成片。
+          </div>
+        )}
       </div>
 
       <div className="panel-section-head">
@@ -799,6 +876,16 @@ function AssistantPanel() {
   );
 }
 
+function LibraryPanel() {
+  const kind = useEditor((s) => s.libraryKind);
+  const setKind = useEditor((s) => s.setLibraryKind);
+  return (
+    <div className="panel-scroll">
+      <LibraryBrowser kind={kind} onKindChange={setKind} canUseMusic />
+    </div>
+  );
+}
+
 export function LeftPanel() {
   const tab = useEditor((s) => s.leftTab);
   return (
@@ -808,6 +895,7 @@ export function LeftPanel() {
       {tab === "motion" && <MotionPanel />}
       {tab === "scenes" && <ScenesPanel />}
       {tab === "assistant" && <AssistantPanel />}
+      {tab === "library" && <LibraryPanel />}
     </aside>
   );
 }

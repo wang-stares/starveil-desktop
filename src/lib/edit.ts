@@ -38,6 +38,15 @@ export function normalizeProject(p: Project): Project {
     },
     zoom: { ...DEFAULT_ZOOM, ...(p.zoom ?? {}) },
     audioMute: p.audioMute === true,
+    music: p.music && typeof p.music.file === "string" && p.music.file
+      ? {
+          file: p.music.file,
+          name: p.music.name || "未命名配乐",
+          duration: Number.isFinite(p.music.duration) ? Math.max(0, p.music.duration) : 0,
+          volume: clamp(Number.isFinite(p.music.volume) ? p.music.volume : 80, 0, 100),
+          libraryId: p.music.libraryId || "",
+        }
+      : null,
   };
 }
 

@@ -1,0 +1,456 @@
+use crate::ffmpeg::{ffmpeg_or_err, probe_audio_duration, probe_video};
+use crate::model::*;
+use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+use tauri::{AppHandle, Manager};
+
+const AUDIO_EXT: &[&str] = &["mp3", "wav", "m4a", "aac", "flac", "ogg", "wma", "opus"];
+const VIDEO_EXT: &[&str] = &["mp4", "mov", "mkv", "webm", "m4v", "avi"];
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LibraryItem {
+    pub id: String,
+    /// video / audio
+    pub kind: String,
+    pub name: String,
+    pub file: String,
+    #[serde(default)]
+    pub source_path: String,
+    #[serde(default)]
+    pub size: u64,
+    #[serde(default)]
+    pub duration: f64,
+    #[serde(default)]
+    pub width: u32,
+    #[serde(default)]
+    pub height: u32,
+    #[serde(default)]
+    pub fps: f64,
+    #[serde(default)]
+    pub has_audio: bool,
+    #[serde(default)]
+    pub added_at: i64,
+    #[serde(default)]
+    pub modified_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScanCandidate {
+    pub path: String,
+    pub name: String,
+    pub kind: String,
+    pub size: u64,
+    pub modified_at: i64,
+    pub in_library: bool,
+}
+
+fn now_ms() -> i64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0)
+}
+
+fn mtime_ms(meta: &std::fs::Metadata) -> i64 {
+    meta.modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+pub fn library_root(app: &AppHandle) -> Result<PathBuf, String> {
+    let base = app.path().app_data_dir().map_err(|e| format!("无法定位数据目录: {e}"))?;
+    let dir = base.join("library");
+    std::fs::create_dir_all(&dir).map_err(|e| format!("无法创建素材库目录: {e}"))?;
+    Ok(dir)
+}
+
+fn index_path(app: &AppHandle) -> Result<PathBuf, String> {
+    Ok(library_root(app)?.join("library.json"))
+}
+
+pub fn load_items(app: &AppHandle) -> Result<Vec<LibraryItem>, String> {
+    let path = index_path(app)?;
+    if !path.is_file() {
+        return Ok(Vec::new());
+    }
+    let text = std::fs::read_to_string(&path).map_err(|e| format!("读取素材库失败: {e}"))?;
+    serde_json::from_str::<Vec<LibraryItem>>(&text).map_err(|e| format!("素材库索引损坏: {e}"))
+}
+
+fn save_items(app: &AppHandle, items: &[LibraryItem]) -> Result<(), String> {
+    let path = index_path(app)?;
+    let json = serde_json::to_string_pretty(items).map_err(|e| e.to_string())?;
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, json).map_err(|e| format!("保存素材库失败: {e}"))?;
+    std::fs::rename(&tmp, &path).map_err(|e| format!("保存素材库失败: {e}"))
+}
+
+fn valid_id(id: &str) -> bool {
+    !id.is_empty() && id.len() <= 64 && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+}
+
+fn new_id() -> String {
+    format!("lib_{}", &uuid::Uuid::new_v4().simple().to_string()[..10])
+}
+
+fn allowed_ext(kind: &str, ext: &str) -> bool {
+    let ext = ext.to_lowercase();
+    match kind {
+        "audio" => AUDIO_EXT.contains(&ext.as_str()),
+        "video" => VIDEO_EXT.contains(&ext.as_str()),
+        _ => false,
+    }
+}
+
+fn file_ext(path: &Path) -> String {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_lowercase()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .collect()
+}
+
+fn norm_path(path: &Path) -> String {
+    std::fs::canonicalize(path)
+        .unwrap_or_else(|_| path.to_path_buf())
+        .to_string_lossy()
+        .to_string()
+}
+
+fn collect_candidates(dir: &Path, kind: &str, depth: usize, out: &mut Vec<(PathBuf, String, u64, i64)>, limit: usize) {
+    if depth > 4 || out.len() >= limit {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    for ent in entries.flatten() {
+        if out.len() >= limit {
+            break;
+        }
+        let path = ent.path();
+        let name = ent.file_name().to_string_lossy().to_string();
+        if name.starts_with('.') {
+            continue;
+        }
+        let Ok(meta) = ent.metadata() else { continue };
+        if meta.is_dir() {
+            dirs.push(path);
+        } else if meta.is_file() && meta.len() >= 512 {
+            let ext = file_ext(&path);
+            if allowed_ext(kind, &ext) {
+                out.push((path, ext, meta.len(), mtime_ms(&meta)));
+            }
+        }
+    }
+    for d in dirs {
+        collect_candidates(&d, kind, depth + 1, out, limit);
+    }
+}
+
+fn scan_dirs(app: &AppHandle, kind: &str) -> Vec<PathBuf> {
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    let resolver = app.path();
+    let mut push = |p: Result<PathBuf, tauri::Error>| {
+        if let Ok(p) = p {
+            if p.is_dir() && !dirs.iter().any(|d| norm_path(d) == norm_path(&p)) {
+                dirs.push(p);
+            }
+        }
+    };
+    if kind == "audio" {
+        push(resolver.audio_dir());
+    } else {
+        push(resolver.video_dir());
+    }
+    push(resolver.download_dir());
+    push(resolver.desktop_dir());
+    dirs
+}
+
+#[tauri::command]
+pub fn list_library(app: AppHandle) -> Result<Vec<LibraryItem>, String> {
+    load_items(&app)
+}
+
+/// 一键扫描系统音乐 / 视频目录（音乐、下载、桌面，最多向下 4 层）。
+#[tauri::command]
+pub fn scan_local_media(app: AppHandle, kind: String) -> Result<Vec<ScanCandidate>, String> {
+    if kind != "audio" && kind != "video" {
+        return Err("不支持的素材类型".into());
+    }
+    let existing: HashSet<String> = load_items(&app)?
+        .into_iter()
+        .filter(|i| i.kind == kind)
+        .map(|i| i.source_path)
+        .collect();
+    let mut found: Vec<(PathBuf, String, u64, i64)> = Vec::new();
+    for dir in scan_dirs(&app, &kind) {
+        collect_candidates(&dir, &kind, 0, &mut found, 600);
+    }
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for (path, _ext, size, modified_at) in found {
+        let canonical = norm_path(&path);
+        if !seen.insert(canonical.clone()) {
+            continue;
+        }
+        let name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("未命名")
+            .to_string();
+        out.push(ScanCandidate {
+            in_library: existing.contains(&canonical),
+            path: canonical,
+            name,
+            kind: kind.clone(),
+            size,
+            modified_at,
+        });
+    }
+    out.sort_by(|a, b| b.modified_at.cmp(&a.modified_at));
+    out.truncate(400);
+    Ok(out)
+}
+
+/// 把本地音乐 / 视频复制进素材库（跨工程复用，避免重复导入）。
+#[tauri::command]
+pub async fn add_library_item(app: AppHandle, kind: String, src_path: String) -> Result<LibraryItem, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        if kind != "audio" && kind != "video" {
+            return Err("不支持的素材类型".into());
+        }
+        let src = PathBuf::from(&src_path);
+        if !src.is_file() {
+            return Err("找不到要加入素材库的文件".into());
+        }
+        let ext = file_ext(&src);
+        if !allowed_ext(&kind, &ext) {
+            return Err(if kind == "audio" {
+                "仅支持导入 MP3 / WAV / M4A / AAC / FLAC / OGG 等音频".into()
+            } else {
+                "仅支持导入 MP4 / MOV / MKV / WebM / M4V 等视频".into()
+            });
+        }
+        let canonical = norm_path(&src);
+        let meta = std::fs::metadata(&src).map_err(|e| format!("读取文件信息失败: {e}"))?;
+        let size = meta.len();
+        let modified_at = mtime_ms(&meta);
+        let mut items = load_items(&app)?;
+        // 同一个本地文件已加入过素材库时直接返回，避免重复复制
+        if let Some(found) = items
+            .iter()
+            .find(|i| i.kind == kind && i.source_path == canonical && i.size == size)
+        {
+            return Ok(found.clone());
+        }
+
+        let ffmpeg = ffmpeg_or_err(&app)?;
+        let id = new_id();
+        let file_name = format!("{id}.{ext}");
+        let root = library_root(&app)?;
+        let dst = root.join(&file_name);
+        let (duration, width, height, fps, has_audio) = if kind == "video" {
+            std::fs::copy(&src, &dst).map_err(|e| format!("复制视频到素材库失败: {e}"))?;
+            let m = match probe_video(&ffmpeg, &dst) {
+                Ok(m) => m,
+                Err(e) => {
+                    let _ = std::fs::remove_file(&dst);
+                    return Err(e);
+                }
+            };
+            let d = (m.duration * 1000.0).round() / 1000.0;
+            if m.width == 0 || m.height == 0 || d <= 0.01 {
+                let _ = std::fs::remove_file(&dst);
+                return Err("无法识别该文件的视频画面".into());
+            }
+            (d, m.width, m.height, if m.fps > 0.5 { m.fps } else { 30.0 }, m.has_audio)
+        } else {
+            std::fs::copy(&src, &dst).map_err(|e| format!("复制音乐到素材库失败: {e}"))?;
+            let d = probe_audio_duration(&ffmpeg, &dst).unwrap_or(0.0);
+            ((d * 1000.0).round() / 1000.0, 0, 0, 30.0, true)
+        };
+        let name = src
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| if kind == "audio" { "本地音乐".into() } else { "本地视频".into() });
+        let item = LibraryItem {
+            id,
+            kind,
+            name,
+            file: file_name,
+            source_path: canonical,
+            size,
+            duration,
+            width,
+            height,
+            fps,
+            has_audio,
+            added_at: now_ms(),
+            modified_at,
+        };
+        items.push(item.clone());
+        save_items(&app, &items)?;
+        Ok(item)
+    })
+    .await
+    .map_err(|e| format!("加入素材库失败: {e}"))?
+}
+
+#[tauri::command]
+pub async fn remove_library_item(app: AppHandle, id: String) -> Result<(), String> {
+    if !valid_id(&id) {
+        return Err("素材 ID 不合法".into());
+    }
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut items = load_items(&app)?;
+        let Some(pos) = items.iter().position(|i| i.id == id) else {
+            return Ok(());
+        };
+        let removed = items.remove(pos);
+        let file = library_root(&app)?.join(&removed.file);
+        if file.is_file() {
+            let _ = std::fs::remove_file(file);
+        }
+        save_items(&app, &items)
+    })
+    .await
+    .map_err(|e| format!("删除素材失败: {e}"))?
+}
+
+/// 用素材库中的视频直接新建工程，不重复导入原文件。
+#[tauri::command]
+pub async fn create_project_from_library(app: AppHandle, item_id: String) -> Result<Project, String> {
+    if !valid_id(&item_id) {
+        return Err("素材 ID 不合法".into());
+    }
+    tauri::async_runtime::spawn_blocking(move || {
+        let items = load_items(&app)?;
+        let item = items
+            .iter()
+            .find(|i| i.id == item_id)
+            .ok_or_else(|| "素材库里找不到这个视频".to_string())?;
+        if item.kind != "video" {
+            return Err("只有视频素材可以用来新建工程".into());
+        }
+        let src = library_root(&app)?.join(&item.file);
+        if !src.is_file() {
+            return Err("素材库中的视频文件已丢失，请重新加入素材库".into());
+        }
+        let base = app.path().app_data_dir().map_err(|e| format!("无法定位数据目录: {e}"))?;
+        let id = format!("prj_{}", &uuid::Uuid::new_v4().simple().to_string()[..10]);
+        let dir = base.join("projects").join(&id);
+        std::fs::create_dir_all(&dir).map_err(|e| format!("无法创建工程目录: {e}"))?;
+        let ext = file_ext(&src);
+        let ext = if ext.is_empty() { "mp4".to_string() } else { ext };
+        let file_name = format!("source.{ext}");
+        let dst = dir.join(&file_name);
+        if let Err(e) = std::fs::copy(&src, &dst) {
+            let _ = std::fs::remove_dir_all(&dir);
+            return Err(format!("复制视频失败: {e}"));
+        }
+        let ffmpeg = ffmpeg_or_err(&app)?;
+        let meta = match probe_video(&ffmpeg, &dst) {
+            Ok(m) => m,
+            Err(e) => {
+                let _ = std::fs::remove_dir_all(&dir);
+                return Err(e);
+            }
+        };
+        let duration = (meta.duration * 1000.0).round() / 1000.0;
+        if meta.width == 0 || meta.height == 0 || duration <= 0.01 {
+            let _ = std::fs::remove_dir_all(&dir);
+            return Err("无法识别该视频的画面信息".into());
+        }
+        let now = now_iso();
+        let project = Project {
+            id: id.clone(),
+            name: item.name.clone(),
+            created_at: now.clone(),
+            updated_at: now,
+            asset: Asset {
+                file: file_name,
+                width: meta.width,
+                height: meta.height,
+                duration,
+                fps: if meta.fps > 0.5 { meta.fps } else { 30.0 },
+                has_audio: meta.has_audio,
+            },
+            clicks: vec![],
+            segments: vec![Segment { id: format!("seg_{}", &uuid::Uuid::new_v4().simple().to_string()[..10]), start: 0.0, end: duration }],
+            captions: vec![],
+            markers: vec![],
+            scene: Scene::default(),
+            zoom: ZoomStyle::default(),
+            audio_mute: false,
+            music: None,
+        };
+        let json = serde_json::to_string_pretty(&project).map_err(|e| e.to_string())?;
+        let target = dir.join("project.json");
+        let tmp = dir.join("project.json.tmp");
+        std::fs::write(&tmp, &json).map_err(|e| format!("无法保存工程: {e}"))?;
+        if let Err(e) = std::fs::rename(&tmp, &target) {
+            let _ = std::fs::remove_file(&tmp);
+            let _ = std::fs::remove_dir_all(&dir);
+            return Err(format!("无法保存工程: {e}"));
+        }
+        Ok(project)
+    })
+    .await
+    .map_err(|e| format!("从素材库新建工程失败: {e}"))?
+}
+
+/// 把素材库里的音乐复制到当前工程并返回配乐轨道信息。
+#[tauri::command]
+pub async fn attach_library_music(app: AppHandle, project_id: String, item_id: String) -> Result<MusicTrack, String> {
+    if !valid_id(&project_id) || !valid_id(&item_id) {
+        return Err("工程或素材 ID 不合法".into());
+    }
+    tauri::async_runtime::spawn_blocking(move || {
+        let items = load_items(&app)?;
+        let item = items
+            .iter()
+            .find(|i| i.id == item_id)
+            .ok_or_else(|| "素材库里找不到这首音乐".to_string())?;
+        if item.kind != "audio" {
+            return Err("请选择音频素材作为配乐".into());
+        }
+        let src = library_root(&app)?.join(&item.file);
+        if !src.is_file() {
+            return Err("素材库中的音乐文件已丢失，请重新加入素材库".into());
+        }
+        let base = app.path().app_data_dir().map_err(|e| format!("无法定位数据目录: {e}"))?;
+        let dir = base.join("projects").join(&project_id);
+        if !dir.is_dir() {
+            return Err("工程不存在".into());
+        }
+        if let Ok(entries) = std::fs::read_dir(&dir) {
+            for ent in entries.flatten() {
+                let n = ent.file_name().to_string_lossy().to_string();
+                if n.starts_with("music.") {
+                    let _ = std::fs::remove_file(ent.path());
+                }
+            }
+        }
+        let ext = file_ext(&src);
+        let ext = if ext.is_empty() { "mp3".to_string() } else { ext };
+        let file_name = format!("music.{ext}");
+        std::fs::copy(&src, dir.join(&file_name)).map_err(|e| format!("复制配乐到工程失败: {e}"))?;
+        Ok(MusicTrack {
+            file: file_name,
+            name: item.name.clone(),
+            duration: item.duration,
+            volume: 80.0,
+            library_id: item.id.clone(),
+        })
+    })
+    .await
+    .map_err(|e| format!("添加配乐失败: {e}"))?
+}

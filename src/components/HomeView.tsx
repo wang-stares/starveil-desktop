@@ -9,6 +9,7 @@ import {
   FolderOpen,
   Info,
   Layers,
+  LibraryBig,
   MousePointer2,
   Pencil,
   Play,
@@ -30,6 +31,8 @@ import { ratioInfo, SCENE_PRESETS } from "../lib/scene";
 import { timelineDuration } from "../lib/zoom";
 import { BrandLockup, BrandMark } from "./Logo";
 import { ConfirmDialog, Modal, ModalHeader } from "./ui";
+import { LibraryBrowser } from "./LibraryBrowser";
+import type { LibraryKind } from "../lib/types";
 import { APP_VERSION } from "../lib/version";
 import { formatSpeed, progressPercent } from "../lib/update";
 import { useUpdate } from "../store/update";
@@ -240,7 +243,8 @@ function HeroPreview() {
 
 export function HomeView() {
   const { projects, loading, ffmpeg, openProject, goRecord, goHome, refreshProjects } = useApp();
-  const [modal, setModal] = useState<"guide" | "about" | "templates" | null>(null);
+  const [modal, setModal] = useState<"guide" | "about" | "templates" | "library" | null>(null);
+  const [libraryKind, setLibraryKind] = useState<LibraryKind>("video");
   const updatePhase = useUpdate((s) => s.phase);
   const updateInfo = useUpdate((s) => s.info);
   const updateProgress = useUpdate((s) => s.progress);
@@ -345,6 +349,10 @@ export function HomeView() {
           <button type="button" className="nav-item is-active">
             <Film size={16} />
             <span>创作台</span>
+          </button>
+          <button type="button" className="nav-item" onClick={() => setModal("library")}>
+            <LibraryBig size={16} />
+            <span>素材库</span>
           </button>
           <button type="button" className="nav-item" onClick={() => setModal("templates")}>
             <Layers size={16} />
@@ -520,6 +528,13 @@ export function HomeView() {
           <button type="button" className="btn btn-primary" onClick={() => setModal(null)}>
             知道了
           </button>
+        </div>
+      </Modal>
+
+      <Modal open={modal === "library"} onClose={() => setModal(null)} width={680}>
+        <ModalHeader title="素材库" sub="音乐和视频一次导入，之后每个工程都能直接复用" onClose={() => setModal(null)} />
+        <div className="home-library-body">
+          <LibraryBrowser kind={libraryKind} onKindChange={setLibraryKind} canUseMusic={false} hideHead />
         </div>
       </Modal>
 

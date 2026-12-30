@@ -234,6 +234,25 @@ pub struct Asset {
     pub has_audio: bool,
 }
 
+fn default_music_volume() -> f64 {
+    80.0
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MusicTrack {
+    /// 工程目录内的配乐文件名（如 music.mp3）
+    pub file: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub duration: f64,
+    #[serde(default = "default_music_volume")]
+    pub volume: f64,
+    #[serde(default)]
+    pub library_id: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Project {
@@ -256,6 +275,9 @@ pub struct Project {
     pub zoom: ZoomStyle,
     #[serde(default)]
     pub audio_mute: bool,
+    /// 背景音乐轨；不设置时只使用原声
+    #[serde(default)]
+    pub music: Option<MusicTrack>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

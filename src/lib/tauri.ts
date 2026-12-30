@@ -6,9 +6,13 @@ import type {
   ExportOptions,
   ExportResult,
   FfmpegStatus,
+  LibraryItem,
+  LibraryKind,
+  MusicTrack,
   ProbeResult,
   Project,
   RecordRequest,
+  ScanCandidate,
   SourceList,
   UpdateInfo,
   UpdateProgress,
@@ -56,6 +60,33 @@ function browserSaveProject(project: Project) {
   const list = browserSavedProjects().filter((p) => p.id !== project.id);
   list.unshift(project);
   localStorage.setItem("starveil.browser.projects", JSON.stringify(list.slice(0, 20)));
+}
+
+const BROWSER_LIBRARY_KEY = "starveil.browser.library";
+const BROWSER_SCAN: Record<LibraryKind, ScanCandidate[]> = {
+  audio: [
+    { path: "C:/Users/你/Music/星夜漫步.mp3", name: "星夜漫步.mp3", kind: "audio", size: 5_420_000, modifiedAt: 1767000000000, inLibrary: false },
+    { path: "C:/Users/你/Music/晚风钢琴.wav", name: "晚风钢琴.wav", kind: "audio", size: 18_900_000, modifiedAt: 1765600000000, inLibrary: false },
+    { path: "C:/Users/你/Music/城市胶片.flac", name: "城市胶片.flac", kind: "audio", size: 31_200_000, modifiedAt: 1764200000000, inLibrary: false },
+  ],
+  video: [
+    { path: "C:/Users/你/Videos/旅行片段.mp4", name: "旅行片段.mp4", kind: "video", size: 88_000_000, modifiedAt: 1767400000000, inLibrary: false },
+    { path: "C:/Users/你/Videos/桌面录制.mp4", name: "桌面录制.mp4", kind: "video", size: 42_500_000, modifiedAt: 1766100000000, inLibrary: false },
+  ],
+};
+
+function browserLibrary(): LibraryItem[] {
+  try {
+    const raw = localStorage.getItem(BROWSER_LIBRARY_KEY);
+    const arr = raw ? (JSON.parse(raw) as LibraryItem[]) : [];
+    return Array.isArray(arr) ? arr : [];
+  } catch {
+    return [];
+  }
+}
+
+function browserSaveLibrary(items: LibraryItem[]) {
+  localStorage.setItem(BROWSER_LIBRARY_KEY, JSON.stringify(items));
 }
 
 function cloneDemo(name: string): Project {
@@ -193,6 +224,112 @@ export const api = {
       filters: [{ name: "视频文件", extensions: ["mp4", "mov", "mkv", "webm", "m4v"] }],
     });
     return typeof res === "string" ? res : null;
+  },
+
+  async pickMediaFiles(kind: LibraryKind): Promise<string[]> {
+    if (!IS_TAURI) {
+      return kind === "audio" ? ["C:/Users/你/Music/新导入配乐.mp3"] : ["C:/Users/你/Videos/新导入视频.mp4"];
+    }
+    const { open } = await import("@tauri-apps/plugin-dialog");
+    const extensions = kind === "audio"
+      ? ["mp3", "wav", "m4a", "aac", "flac", "ogg", "opus", "wma"]
+      : ["mp4", "mov", "mkv", "webm", "m4v", "avi"];
+    const res = await open({
+      multiple: true,
+      filters: [{ name: kind === "audio" ? "音频文件" : "视频文件", extensions }],
+    });
+    if (Array.isArray(res)) return res;
+    return typeof res === "string" ? [res] : [];
+  },
+
+  async listLibrary(kind?: LibraryKind): Promise<LibraryItem[]> {
+    if (!IS_TAURI) {
+      const all = browserLibrary();
+      return kind ? all.filter((i) => i.kind === kind) : all;
+    }
+    return invoke<LibraryItem[]>("list_library", { kind: kind ?? null });
+  },
+
+  async scanLocalMedia(kind: LibraryKind): Promise<ScanCandidate[]> {
+    if (!IS_TAURI) {
+      const existing = new Set(browserLibrary().map((i) => i.sourcePath));
+      return BROWSER_SCAN[kind].map((c) => ({ ...c, inLibrary: existing.has(c.path) }));
+    }
+    return invoke<ScanCandidate[]>("scan_local_media", { kind });
+  },
+
+  async addLibraryItem(kind: LibraryKind, srcPath: string): Promise<LibraryItem> {
+    if (!IS_TAURI) {
+      const all = browserLibrary();
+      const exists = all.find((i) => i.kind === kind && i.sourcePath === srcPath);
+      if (exists) return exists;
+      const name = srcPath.split(/[\\/]/).pop() || "未命名素材";
+      const id = newId("lib");
+      const now = Date.now();
+      const item: LibraryItem = {
+        id,
+        kind,
+        name,
+        file: `lib_${id}.${kind === "audio" ? "mp3" : "mp4"}`,
+        sourcePath: srcPath,
+        size: kind === "audio" ? 6_800_000 : 54_000_000,
+        duration: kind === "audio" ? 214 : 36,
+        width: kind === "audio" ? 0 : 1920,
+        height: kind === "audio" ? 0 : 1080,
+        fps: kind === "audio" ? 0 : 30,
+        hasAudio: kind === "audio" ? true : true,
+        addedAt: now,
+        modifiedAt: now - 86_400_000 * 3,
+      };
+      browserSaveLibrary([item, ...all]);
+      return item;
+    }
+    return invoke<LibraryItem>("add_library_item", { kind, srcPath });
+  },
+
+  async removeLibraryItem(id: string): Promise<void> {
+    if (!IS_TAURI) {
+      browserSaveLibrary(browserLibrary().filter((i) => i.id !== id));
+      return;
+    }
+    await invoke("remove_library_item", { id });
+  },
+
+  async createProjectFromLibrary(itemId: string): Promise<Project> {
+    if (!IS_TAURI) {
+      const item = browserLibrary().find((i) => i.id === itemId);
+      return cloneDemo(`素材库 · ${item?.name ?? "视频"}`);
+    }
+    const p = await invoke<Project>("create_project_from_library", { itemId });
+    return normalizeProject(p);
+  },
+
+  async attachLibraryMusic(projectId: string, itemId: string): Promise<MusicTrack> {
+    if (!IS_TAURI) {
+      const item = browserLibrary().find((i) => i.id === itemId);
+      return {
+        file: item?.file ?? "demo-music.mp3",
+        name: item?.name ?? "演示配乐",
+        duration: item?.duration ?? 180,
+        volume: 80,
+        libraryId: itemId,
+      };
+    }
+    return invoke<MusicTrack>("attach_library_music", { projectId, itemId });
+  },
+
+  async projectMusicUrl(project: Project): Promise<string | null> {
+    if (!project.music?.file || !IS_TAURI) return null;
+    const dir = await dataDir();
+    const path = `${dir}/projects/${project.id}/${project.music.file}`.replace(/\\/g, "/");
+    return convertFileSrc(path);
+  },
+
+  async libraryFileUrl(item: LibraryItem): Promise<string | null> {
+    if (!IS_TAURI) return null;
+    const dir = await dataDir();
+    const path = `${dir}/library/${item.file}`.replace(/\\/g, "/");
+    return convertFileSrc(path);
   },
 
   async pickImageFile(): Promise<string | null> {

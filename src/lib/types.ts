@@ -100,6 +100,44 @@ export interface Project {
   scene: Scene;
   zoom: ZoomStyle;
   audioMute: boolean;
+  music: MusicTrack | null;
+}
+
+export interface MusicTrack {
+  /** 工程目录内的配乐文件名（如 music.mp3） */
+  file: string;
+  name: string;
+  duration: number;
+  /** 0–100 */
+  volume: number;
+  libraryId: string;
+}
+
+export type LibraryKind = "audio" | "video";
+
+export interface LibraryItem {
+  id: string;
+  kind: LibraryKind;
+  name: string;
+  file: string;
+  sourcePath: string;
+  size: number;
+  duration: number;
+  width: number;
+  height: number;
+  fps: number;
+  hasAudio: boolean;
+  addedAt: number;
+  modifiedAt: number;
+}
+
+export interface ScanCandidate {
+  path: string;
+  name: string;
+  kind: LibraryKind;
+  size: number;
+  modifiedAt: number;
+  inLibrary: boolean;
 }
 
 export interface ScenePreset {
