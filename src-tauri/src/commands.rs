@@ -88,7 +88,14 @@ pub async fn save_project(app: AppHandle, mut project: Project) -> Result<(), St
         let dir = projects_root(&app)?.join(&project.id);
         std::fs::create_dir_all(&dir).map_err(|e| format!("无法保存工程: {e}"))?;
         let json = serde_json::to_string_pretty(&project).map_err(|e| e.to_string())?;
-        std::fs::write(dir.join("project.json"), json).map_err(|e| format!("无法写入工程: {e}"))?;
+        // 先写临时文件再改名，避免保存过程中断电 / 崩溃把工程写坏
+        let target = dir.join("project.json");
+        let tmp = dir.join("project.json.tmp");
+        std::fs::write(&tmp, json).map_err(|e| format!("无法写入工程: {e}"))?;
+        if let Err(e) = std::fs::rename(&tmp, &target) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(format!("无法写入工程: {e}"));
+        }
         Ok(())
     })
     .await
@@ -171,7 +178,13 @@ pub async fn import_video(app: AppHandle, src_path: String) -> Result<Project, S
             zoom: ZoomStyle::default(),
         };
         let json = serde_json::to_string_pretty(&project).map_err(|e| e.to_string())?;
-        std::fs::write(dir.join("project.json"), &json).map_err(|e| format!("无法保存工程: {e}"))?;
+        let target = dir.join("project.json");
+        let tmp = dir.join("project.json.tmp");
+        std::fs::write(&tmp, &json).map_err(|e| format!("无法保存工程: {e}"))?;
+        if let Err(e) = std::fs::rename(&tmp, &target) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(format!("无法保存工程: {e}"));
+        }
         Ok(project)
     })
     .await

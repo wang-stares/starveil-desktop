@@ -3,6 +3,7 @@ import { api } from "../lib/tauri";
 import { useApp } from "../store/app";
 import { BrandMark } from "./Logo";
 import { Kbd, Modal, ModalHeader } from "./ui";
+import { APP_VERSION } from "../lib/version";
 
 export const SHORTCUTS: [string, string][] = [
   ["Space", "播放 / 暂停"],
@@ -11,6 +12,7 @@ export const SHORTCUTS: [string, string][] = [
   ["D / Delete", "删除选中的字幕、运镜、标记或片段"],
   ["Q / W", "把选中片段片头 / 片尾修剪到播放头"],
   ["M", "在播放头添加标记"],
+  ["拖字幕条", "拖动条身改出现时间，拖两端手柄改起止点"],
   ["Ctrl + Z / Ctrl + Y", "撤销 / 重做"],
   ["Ctrl + E", "打开导出"],
   ["Ctrl + S", "立即保存工程"],
@@ -38,7 +40,7 @@ export function ShortcutsDialog({ open, onClose }: { open: boolean; onClose: () 
         ))}
       </div>
       <div className="modal-foot">
-        <span className="modal-hint">鼠标移到时间线上可随时拖动播放头，双击滑杆恢复默认值。</span>
+        <span className="modal-hint">时间线里的字幕条与画面片段手柄都能直接拖；双击滑杆恢复默认值。</span>
         <button type="button" className="btn btn-primary" onClick={onClose}>
           好的
         </button>
@@ -99,7 +101,7 @@ export function SettingsDialog({ open, onClose }: { open: boolean; onClose: () =
               <div className="about-name">
                 StarVeil <span className="about-cn">星幕</span>
               </div>
-              <div className="about-ver mono">Desktop v0.2.0 · 启明星 · MIT License</div>
+              <div className="about-ver mono">Desktop v{APP_VERSION} · 启明星 · MIT License</div>
             </div>
           </div>
           <p className="about-p">

@@ -85,7 +85,7 @@ export const useApp = create<AppState>((set, get) => ({
     try {
       await api.deleteProject(id);
       set({ projects: get().projects.filter((p) => p.id !== id) });
-      get().toast("项目已移入回收站", "info");
+      get().toast("项目已删除", "info");
     } catch (err) {
       get().toast(`删除失败：${String(err)}`, "warn");
     }

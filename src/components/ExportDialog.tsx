@@ -1,15 +1,41 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { AudioLines, CheckCircle2, Film, FolderOpen, Sparkles, X } from "lucide-react";
 import { useEditor } from "../store/editor";
 import { useApp } from "../store/app";
 import { api } from "../lib/tauri";
-import { estimateSize, fmtBytes, fmtClock, fmtTimecode } from "../lib/format";
+import { estimateSize, fmtBytes, fmtClock, fmtTimecode, safeFileName } from "../lib/format";
 import { timelineDuration } from "../lib/zoom";
 import { ratioInfo } from "../lib/scene";
 import type { ExportOptions } from "../lib/types";
 import { Modal, ModalHeader, Segmented } from "./ui";
 
 type Stage = "setup" | "exporting" | "done" | "error";
+const PREFS_KEY = "starveil.exportPrefs";
+
+interface ExportPrefs {
+  format?: "mp4" | "m4a";
+  height?: number;
+  fps?: number;
+  quality?: number;
+}
+
+function loadPrefs(): ExportPrefs {
+  try {
+    const raw = localStorage.getItem(PREFS_KEY);
+    const obj = raw ? (JSON.parse(raw) as ExportPrefs) : {};
+    return obj && typeof obj === "object" ? obj : {};
+  } catch {
+    return {};
+  }
+}
+
+function fmtWait(sec: number) {
+  if (!Number.isFinite(sec) || sec < 1) return "马上就好";
+  if (sec < 60) return `约 ${Math.ceil(sec)} 秒`;
+  const m = Math.floor(sec / 60);
+  const r = Math.ceil(sec % 60);
+  return `约 ${m} 分 ${r} 秒`;
+}
 
 export function ExportDialog({ open, onClose }: { open: boolean; onClose: () => void }) {
   const project = useEditor((s) => s.project)!;
@@ -22,6 +48,9 @@ export function ExportDialog({ open, onClose }: { open: boolean; onClose: () => 
   const [progress, setProgress] = useState({ percent: 0, stage: "" });
   const [outPath, setOutPath] = useState("");
   const [error, setError] = useState("");
+  const [cancelling, setCancelling] = useState(false);
+  const [eta, setEta] = useState("");
+  const startedAt = useRef(0);
 
   useEffect(() => {
     if (open) {
@@ -29,9 +58,23 @@ export function ExportDialog({ open, onClose }: { open: boolean; onClose: () => 
       setProgress({ percent: 0, stage: "" });
       setError("");
       setOutPath("");
-      setFps(project.asset.fps >= 60 ? 60 : 30);
+      setCancelling(false);
+      setEta("");
+      const prefs = loadPrefs();
+      setFormat(prefs.format === "m4a" ? "m4a" : "mp4");
+      setHeight(prefs.height === 720 || prefs.height === 1080 || prefs.height === 2160 ? prefs.height : 1080);
+      setFps(prefs.fps === 60 || prefs.fps === 30 ? prefs.fps : project.asset.fps >= 60 ? 60 : 30);
+      setQuality([14, 18, 22, 26].includes(prefs.quality ?? -1) ? (prefs.quality as number) : 18);
     }
   }, [open]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(PREFS_KEY, JSON.stringify({ format, height, fps, quality }));
+    } catch {
+      /* 偏好保存失败不影响导出 */
+    }
+  }, [format, height, fps, quality]);
 
   const dur = timelineDuration(project);
   const info = ratioInfo(project.scene.ratio);
@@ -40,16 +83,19 @@ export function ExportDialog({ open, onClose }: { open: boolean; onClose: () => 
     [project, fps, height, quality, format]
   );
 
-  const defaultName = `${project.name.replace(/[\\/:*?"<>|]/g, "_")}.${format === "mp4" ? "mp4" : "m4a"}`;
+  const baseName = safeFileName(project.name);
 
   const start = async () => {
     try {
       const ext = format === "mp4" ? "mp4" : "m4a";
-      const path = await api.pickSavePath(defaultName.replace(/\.(mp4|m4a)$/, ""), ext);
+      const path = await api.pickSavePath(baseName, ext);
       if (!path) return;
       setOutPath(path);
       setStage("exporting");
+      setCancelling(false);
+      setEta("");
       setProgress({ percent: 0, stage: "准备导出" });
+      startedAt.current = Date.now();
       const options: ExportOptions = {
         format,
         fps: format === "mp4" ? fps : 0,
@@ -57,9 +103,16 @@ export function ExportDialog({ open, onClose }: { open: boolean; onClose: () => 
         quality,
         outPath: path,
       };
-      const res = await api.exportProject(project, options, (p) =>
-        setProgress({ percent: Math.max(0, Math.min(100, p.percent)), stage: p.stage })
-      );
+      const res = await api.exportProject(project, options, (p) => {
+        const percent = Math.max(0, Math.min(100, p.percent));
+        setProgress({ percent, stage: p.stage });
+        const elapsed = (Date.now() - startedAt.current) / 1000;
+        if (percent >= 2 && percent < 100 && elapsed > 1.2) {
+          setEta(fmtWait((elapsed * (100 - percent)) / Math.max(percent, 1)));
+        } else if (percent >= 100) {
+          setEta("");
+        }
+      });
       if (res.ok) {
         setStage("done");
         setOutPath(res.path);
@@ -70,8 +123,10 @@ export function ExportDialog({ open, onClose }: { open: boolean; onClose: () => 
       }
     } catch (err) {
       const msg = String(err);
+      setCancelling(false);
       if (msg.includes("取消") || msg.toLowerCase().includes("cancel")) {
         setStage("setup");
+        setProgress({ percent: 0, stage: "" });
         toast("已取消导出", "info");
       } else {
         setError(msg);
@@ -81,10 +136,11 @@ export function ExportDialog({ open, onClose }: { open: boolean; onClose: () => 
   };
 
   const cancelExport = async () => {
+    setCancelling(true);
     try {
       await api.cancelExport();
     } catch {
-      /* noop */
+      setCancelling(false);
     }
   };
 
@@ -228,7 +284,7 @@ export function ExportDialog({ open, onClose }: { open: boolean; onClose: () => 
             )}
 
             <div className="export-foot">
-              <span className="export-hint">导出期间可以继续查看工程，但请先别关闭星幕。</span>
+              <span className="export-hint">导出在本机逐帧合成，期间请保持星幕运行、别让电脑休眠。</span>
               <button type="button" className="btn btn-primary btn-lg" onClick={() => void start()}>
                 开始导出
               </button>
@@ -247,12 +303,15 @@ export function ExportDialog({ open, onClose }: { open: boolean; onClose: () => 
             <div className="progress-num mono">{Math.round(progress.percent)}%</div>
           </div>
           <div className="progress-stage">{progress.stage || "准备导出"}</div>
-          <div className="progress-name">{project.name} · {format === "mp4" ? `${previewW}×${previewH} · ${fps} fps` : "M4A · AAC 192k"}</div>
+          <div className="progress-name">
+            {project.name} · {format === "mp4" ? `${previewW}×${previewH} · ${fps} fps` : "M4A · AAC 192k"}
+            {eta && progress.percent < 100 ? ` · ${eta}` : ""}
+          </div>
           <div className="progress-bar">
             <span style={{ width: `${progress.percent}%` }} />
           </div>
-          <button type="button" className="btn btn-ghost" onClick={() => void cancelExport()}>
-            取消导出
+          <button type="button" className="btn btn-ghost" disabled={cancelling} onClick={() => void cancelExport()}>
+            {cancelling ? "正在取消…" : "取消导出"}
           </button>
         </div>
       )}

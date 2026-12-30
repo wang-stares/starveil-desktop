@@ -1,9 +1,10 @@
-import { useMemo } from "react";
+import { useMemo, useState } from "react";
 import {
   Captions as CaptionsIcon,
   Layers,
   MousePointer2,
   Palette,
+  Pipette,
   Play,
   RotateCcw,
   SlidersHorizontal,
@@ -15,6 +16,7 @@ import { BACKGROUNDS, DEFAULT_SCENE, RATIOS } from "../lib/scene";
 import { buildZoomSessions, sourceToTimeline, timelineDuration } from "../lib/zoom";
 import { fmtTimecode } from "../lib/format";
 import { Segmented, Slider, Toggle } from "./ui";
+import { ColorPickerDialog } from "./ColorPickerDialog";
 import type { Ratio } from "../lib/types";
 
 function Section({
@@ -45,6 +47,7 @@ function Section({
 function CanvasSection() {
   const project = useEditor((s) => s.project)!;
   const scene = project.scene;
+  const [picker, setPicker] = useState<null | "from" | "to">(null);
   const mutateScene = (fn: (d: typeof project.scene) => void, coalesce?: string) =>
     useEditor.getState().mutate((d) => fn(d.scene), { coalesce });
 
@@ -90,22 +93,16 @@ function CanvasSection() {
           })}
         </div>
         <div className="color-row">
-          <label className="color-field">
-            <input
-              type="color"
-              value={scene.bgFrom}
-              onChange={(e) => mutateScene((d) => ((d.bgFrom = e.target.value), (d.bgName = "自定义渐变")), "bg-from")}
-            />
+          <button type="button" className="color-field color-field-btn" onClick={() => setPicker("from")} title="打开取色器调整渐变起始色">
+            <span className="color-swatch" style={{ background: scene.bgFrom }} />
             <span className="mono">{scene.bgFrom.toUpperCase()}</span>
-          </label>
-          <label className="color-field">
-            <input
-              type="color"
-              value={scene.bgTo}
-              onChange={(e) => mutateScene((d) => ((d.bgTo = e.target.value), (d.bgName = "自定义渐变")), "bg-to")}
-            />
+            <Pipette size={12} />
+          </button>
+          <button type="button" className="color-field color-field-btn" onClick={() => setPicker("to")} title="打开取色器调整渐变结束色">
+            <span className="color-swatch" style={{ background: scene.bgTo }} />
             <span className="mono">{scene.bgTo.toUpperCase()}</span>
-          </label>
+            <Pipette size={12} />
+          </button>
         </div>
         <Slider label="渐变角度" value={scene.bgAngle} min={0} max={360} step={1} unit="°" defaultValue={160}
           onChange={(v) => mutateScene((d) => (d.bgAngle = v), "bg-angle")} />
@@ -126,6 +123,22 @@ function CanvasSection() {
           <Toggle checked={scene.showClicks} onChange={(v) => mutateScene((d) => (d.showClicks = v))} label="点击涟漪" />
         </div>
       </Section>
+
+      {picker && (
+        <ColorPickerDialog
+          title={picker === "from" ? "渐变起始色" : "渐变结束色"}
+          initial={picker === "from" ? scene.bgFrom : scene.bgTo}
+          onClose={() => setPicker(null)}
+          onApply={(hex) => {
+            mutateScene((d) => {
+              if (picker === "from") d.bgFrom = hex;
+              else d.bgTo = hex;
+              d.bgName = "自定义渐变";
+            });
+            setPicker(null);
+          }}
+        />
+      )}
     </>
   );
 }
@@ -239,6 +252,8 @@ function MotionSection() {
 function CaptionSection() {
   const project = useEditor((s) => s.project)!;
   const selectedCaptionId = useEditor((s) => s.selectedCaptionId);
+  const playT = useEditor((s) => s.t);
+  const [pickerOpen, setPickerOpen] = useState(false);
   const scene = project.scene;
   const cap = project.captions.find((c) => c.id === selectedCaptionId) ?? null;
   const total = timelineDuration(project);
@@ -319,6 +334,39 @@ function CaptionSection() {
               />
             </label>
           </div>
+          <div className="cap-quick-row">
+            <button
+              type="button"
+              className="mini-btn"
+              onClick={() =>
+                useEditor.getState().mutate(
+                  (d) => {
+                    const item = d.captions.find((c) => c.id === cap.id);
+                    if (item) item.start = Math.max(0, Math.min(playT, item.end - 0.2));
+                  },
+                  { coalesce: `cap-start-${cap.id}` }
+                )
+              }
+            >
+              起点 = 播放头
+            </button>
+            <button
+              type="button"
+              className="mini-btn"
+              onClick={() =>
+                useEditor.getState().mutate(
+                  (d) => {
+                    const item = d.captions.find((c) => c.id === cap.id);
+                    if (item) item.end = Math.max(item.start + 0.2, Math.min(playT, total));
+                  },
+                  { coalesce: `cap-end-${cap.id}` }
+                )
+              }
+            >
+              终点 = 播放头
+            </button>
+            <span className="cap-dur mono">{(cap.end - cap.start).toFixed(1)} 秒</span>
+          </div>
           <div className="btn-row">
             <button
               type="button"
@@ -346,14 +394,12 @@ function CaptionSection() {
 
       <Section icon={<SlidersHorizontal size={14} />} title="全部字幕样式" hint="作用于全片">
         <div className="color-row">
-          <label className="color-field color-field-grow">
-            <input
-              type="color"
-              value={scene.captionColor}
-              onChange={(e) => mutateScene((d) => (d.captionColor = e.target.value), "cap-color")}
-            />
-            <span className="mono">{scene.captionColor.toUpperCase()} · 文字颜色</span>
-          </label>
+          <button type="button" className="color-field color-field-btn color-field-grow" onClick={() => setPickerOpen(true)} title="打开取色器调整字幕颜色">
+            <span className="color-swatch" style={{ background: scene.captionColor }} />
+            <span className="mono">{scene.captionColor.toUpperCase()}</span>
+            <span className="color-field-label">文字颜色</span>
+            <Pipette size={12} />
+          </button>
         </div>
         <Slider label="字号" value={scene.captionSize} min={3.2} max={6} step={0.1} unit="%"
           format={(v) => `${v.toFixed(1)}%`} defaultValue={DEFAULT_SCENE.captionSize}
@@ -366,6 +412,18 @@ function CaptionSection() {
           onChange={(v) => mutateScene((d) => (d.captionBottom = v), "cap-bottom")} />
         <p className="insp-desc">字幕在画布上实时预览；导出时会用同一组参数烧录进 MP4。</p>
       </Section>
+
+      {pickerOpen && (
+        <ColorPickerDialog
+          title="字幕文字颜色"
+          initial={scene.captionColor}
+          onClose={() => setPickerOpen(false)}
+          onApply={(hex) => {
+            mutateScene((d) => (d.captionColor = hex));
+            setPickerOpen(false);
+          }}
+        />
+      )}
     </>
   );
 }

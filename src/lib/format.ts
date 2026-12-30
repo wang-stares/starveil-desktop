@@ -6,10 +6,12 @@ export function fmtClock(sec: number) {
 }
 
 export function fmtTimecode(sec: number, fps = 30) {
-  const t = Math.max(0, sec);
-  const m = Math.floor(t / 60);
-  const s = Math.floor(t % 60);
-  const cs = Math.floor((t % 1) * 100);
+  // 用整数厘秒取整，避免 65.24 % 1 = 0.2399999 被截成 .23 这类浮点误差
+  const totalCs = Math.round(Math.max(0, sec) * 100);
+  const cs = totalCs % 100;
+  const totalS = Math.floor(totalCs / 100);
+  const m = Math.floor(totalS / 60);
+  const s = totalS % 60;
   return `${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}.${String(cs).padStart(2, "0")}`;
 }
 
@@ -34,6 +36,21 @@ export function fmtDuration(sec: number) {
   const s = Math.max(0, Math.round(sec));
   if (s < 60) return `${s} 秒`;
   return `${Math.floor(s / 60)} 分 ${s % 60} 秒`;
+}
+
+const WIN_RESERVED = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])$/i;
+
+/**
+ * 把工程名规范成 Windows 上合法的文件名（不含扩展名）。
+ * 去掉非法字符、控制字符、末尾的点和空格，避开 CON / NUL 等保留名；空名回退到 fallback。
+ */
+export function safeFileName(name: string, fallback = "星幕成片", maxLen = 60) {
+  let s = (name ?? "").replace(/[\\/:*?"<>|\u0000-\u001f]/g, "_").trim();
+  s = s.replace(/[. ]+$/g, "").trim();
+  if (s.length > maxLen) s = s.slice(0, maxLen).replace(/[. ]+$/g, "");
+  if (!s) s = fallback;
+  if (WIN_RESERVED.test(s)) s = `_${s}`;
+  return s;
 }
 
 export function estimateSize(project: { asset: { duration: number }; segments: { start: number; end: number }[] }, opts: { fps: number; height: number; quality: number; format: "mp4" | "m4a" }) {

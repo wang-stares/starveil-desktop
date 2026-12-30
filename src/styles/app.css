@@ -4293,3 +4293,395 @@ body {
 .play-btn:hover { background: #1f56e0; }
 .cover-open:hover { background: #1f56e0; }
 .kbd-on-accent { background: rgba(255, 255, 255, 0.22); color: #ffffff; border-color: transparent; }
+
+/* ============================================================
+   v0.3.0 · 字幕拖拽 / HSV 取色器 / 拾取焦点 / 重命名与确认
+   ============================================================ */
+
+.et-name { cursor: pointer; }
+.et-name-pencil {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 26px;
+  border-radius: 8px;
+  border: none;
+  background: transparent;
+  color: #8a8d99;
+  cursor: pointer;
+  transition: background 0.15s ease, color 0.15s ease;
+}
+.et-name-pencil:hover {
+  background: rgba(24, 24, 22, 0.06);
+  color: #2e6bff;
+}
+
+/* ---------- 时间线：字幕条拖拽与手柄 ---------- */
+.tl-caption {
+  cursor: grab;
+  user-select: none;
+  touch-action: none;
+}
+.tl-caption:active { cursor: grabbing; }
+.tl-caption .tl-caption-text {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  pointer-events: none;
+  width: 100%;
+}
+.tl-caption.is-selected {
+  overflow: visible;
+  background: #2e6bff;
+  border-color: #1f56e0;
+  color: #ffffff;
+  box-shadow: 0 4px 14px rgba(46, 107, 255, 0.32);
+}
+.tl-caption.is-selected .tl-caption-text {
+  padding: 0 8px;
+  overflow: hidden;
+}
+.tl-caption span.tl-cap-handle {
+  position: absolute;
+  top: 50%;
+  width: 8px;
+  height: 22px;
+  margin-top: -11px;
+  border-radius: 4px;
+  background: #ffffff;
+  border: 1.5px solid #1f56e0;
+  box-shadow: 0 1px 4px rgba(15, 23, 42, 0.28);
+  pointer-events: auto;
+  cursor: ew-resize;
+  z-index: 2;
+}
+.tl-caption span.tl-cap-handle-left { left: -4px; }
+.tl-caption span.tl-cap-handle-right { right: -4px; }
+.tl-caption span.tl-cap-handle:hover { background: #eef3ff; }
+
+.tl-drag-hint {
+  position: absolute;
+  top: 44px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 30;
+  padding: 5px 12px;
+  border-radius: 999px;
+  background: rgba(17, 24, 39, 0.88);
+  color: #ffffff;
+  font-size: 11px;
+  letter-spacing: 0.02em;
+  box-shadow: 0 8px 24px rgba(15, 23, 42, 0.24);
+  pointer-events: none;
+  white-space: nowrap;
+}
+
+/* ---------- 取色按钮 ---------- */
+.color-field-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 6px 10px;
+  border-radius: 10px;
+  border: 1px solid rgba(24, 24, 22, 0.08);
+  background: #ffffff;
+  cursor: pointer;
+  color: #161614;
+  font: inherit;
+  transition: border-color 0.15s ease, box-shadow 0.15s ease;
+}
+.color-field-btn:hover {
+  border-color: rgba(46, 107, 255, 0.45);
+  box-shadow: 0 2px 10px rgba(46, 107, 255, 0.1);
+}
+.color-field-btn em {
+  font-style: normal;
+  font-size: 11px;
+  color: #8a8d99;
+}
+.color-field-btn svg { color: #8a8d99; flex-shrink: 0; }
+.color-field-btn:hover svg { color: #2e6bff; }
+.color-field-btn .mono { font-size: 11.5px; }
+.color-swatch {
+  width: 18px;
+  height: 18px;
+  border-radius: 6px;
+  border: 1px solid rgba(24, 24, 22, 0.14);
+  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.35);
+  flex-shrink: 0;
+}
+
+/* ---------- HSV 取色器弹窗 ---------- */
+.cp-body {
+  padding: 4px 22px 20px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.cp-sv {
+  position: relative;
+  height: 196px;
+  border-radius: 14px;
+  cursor: crosshair;
+  touch-action: none;
+  box-shadow: inset 0 0 0 1px rgba(24, 24, 22, 0.08);
+  overflow: hidden;
+}
+.cp-sv-dot {
+  position: absolute;
+  width: 18px;
+  height: 18px;
+  margin: -9px 0 0 -9px;
+  border-radius: 50%;
+  border: 2.5px solid #ffffff;
+  box-shadow: 0 0 0 1.5px rgba(15, 23, 42, 0.35), 0 2px 8px rgba(15, 23, 42, 0.3);
+  pointer-events: none;
+}
+.cp-hue {
+  position: relative;
+  height: 16px;
+  border-radius: 999px;
+  background: linear-gradient(to right, #ff0000 0%, #ffff00 17%, #00ff00 33%, #00ffff 50%, #0000ff 67%, #ff00ff 83%, #ff0000 100%);
+  cursor: pointer;
+  touch-action: none;
+  box-shadow: inset 0 0 0 1px rgba(24, 24, 22, 0.08);
+}
+.cp-hue-dot {
+  position: absolute;
+  top: 50%;
+  width: 22px;
+  height: 22px;
+  margin: -11px 0 0 -11px;
+  border-radius: 50%;
+  background: #ffffff;
+  border: 2px solid rgba(15, 23, 42, 0.22);
+  box-shadow: 0 2px 6px rgba(15, 23, 42, 0.22);
+  pointer-events: none;
+}
+.cp-compare {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 10px;
+}
+.cp-chip {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  height: 52px;
+  padding: 0 14px;
+  border-radius: 12px;
+  box-shadow: inset 0 0 0 1px rgba(24, 24, 22, 0.1);
+  font-size: 11.5px;
+}
+.cp-chip span { opacity: 0.78; font-weight: 600; }
+.cp-chip em { font-style: normal; font-size: 11px; opacity: 0.9; }
+.cp-hex-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.cp-hex-field {
+  display: flex;
+  align-items: center;
+  flex: 1;
+  height: 36px;
+  padding: 0 10px;
+  gap: 4px;
+  border-radius: 10px;
+  border: 1px solid rgba(24, 24, 22, 0.1);
+  background: #ffffff;
+  transition: border-color 0.15s ease, box-shadow 0.15s ease;
+}
+.cp-hex-field:focus-within {
+  border-color: #2e6bff;
+  box-shadow: 0 0 0 3px rgba(46, 107, 255, 0.12);
+}
+.cp-hex-field.is-bad {
+  border-color: #dc2626;
+  box-shadow: 0 0 0 3px rgba(220, 38, 38, 0.1);
+}
+.cp-hex-field .hash { color: #8a8d99; font-size: 13px; }
+.cp-hex-field input {
+  flex: 1;
+  min-width: 0;
+  border: none;
+  outline: none;
+  background: transparent;
+  font-size: 13px;
+  letter-spacing: 0.06em;
+  color: #161614;
+  text-transform: uppercase;
+  user-select: text;
+}
+.cp-hsv-read {
+  font-size: 10.5px;
+  color: #8a8d99;
+  white-space: nowrap;
+}
+.cp-swatches {
+  display: grid;
+  grid-template-columns: repeat(10, 1fr);
+  gap: 8px;
+}
+.cp-swatch {
+  position: relative;
+  aspect-ratio: 1;
+  border-radius: 9px;
+  border: 1px solid rgba(24, 24, 22, 0.12);
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+  transition: transform 0.12s ease;
+}
+.cp-swatch:hover { transform: translateY(-1px); }
+.cp-swatch.is-active {
+  box-shadow: 0 0 0 2px #ffffff, 0 0 0 4px #2e6bff;
+}
+.cp-foot {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding-top: 4px;
+}
+.cp-tip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11px;
+  color: #8a8d99;
+}
+.cp-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
+/* ---------- 预览：拾取焦点 ---------- */
+.stage-canvas.is-picking {
+  cursor: crosshair;
+  outline: 2px dashed rgba(46, 107, 255, 0.75);
+  outline-offset: -2px;
+  border-radius: 4px;
+}
+.stage-pick-hint {
+  position: absolute;
+  top: 12px;
+  left: 50%;
+  transform: translateX(-50%);
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 12px;
+  border-radius: 999px;
+  background: rgba(46, 107, 255, 0.94);
+  color: #ffffff;
+  font-size: 11.5px;
+  font-weight: 600;
+  box-shadow: 0 8px 22px rgba(46, 107, 255, 0.34);
+  z-index: 4;
+  pointer-events: none;
+  white-space: nowrap;
+}
+.pick-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 28px;
+  padding: 0 10px;
+  border-radius: 999px;
+  border: 1px solid rgba(24, 24, 22, 0.09);
+  background: #ffffff;
+  color: #4b4e5a;
+  font-size: 11.5px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: all 0.15s ease;
+}
+.pick-btn:hover { border-color: rgba(46, 107, 255, 0.45); color: #2e6bff; }
+.pick-btn.is-active {
+  background: #2e6bff;
+  border-color: #2e6bff;
+  color: #ffffff;
+  box-shadow: 0 4px 12px rgba(46, 107, 255, 0.28);
+}
+.motion-pick-btn { margin-bottom: 10px; }
+
+/* ---------- 字幕面板快捷按钮 ---------- */
+.cap-quick-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: 2px 0 8px;
+}
+.cap-dur {
+  margin-left: auto;
+  font-size: 10.5px;
+  color: #8a8d99;
+}
+
+/* ---------- 首页：重命名 / 删除确认 ---------- */
+.cover-rename { margin-right: 0; }
+.rename-body { padding: 4px 22px 20px; }
+.rename-input { width: 100%; height: 38px; }
+.rename-actions, .confirm-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 16px;
+}
+.confirm-body { padding: 22px 22px 20px; }
+.confirm-title { font-size: 16px; font-weight: 700; color: #161614; }
+.confirm-sub { margin-top: 8px; font-size: 12.5px; line-height: 1.65; color: #6b6e7a; }
+.btn-danger {
+  background: #dc2626;
+  color: #ffffff;
+  border: 1px solid #dc2626;
+}
+.btn-danger:hover { background: #b91c1c; border-color: #b91c1c; }
+
+/* v0.3.0 布局修正：窄面板里色值按钮不换行、预览运镜按钮不挤成竖排 */
+.color-field-btn {
+  flex: 1 1 0;
+  min-width: 0;
+  justify-content: flex-start;
+  white-space: nowrap;
+}
+.color-field-btn .mono {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  text-align: left;
+}
+.color-field-btn .color-field-label {
+  font-size: 11px;
+  color: #8a8d99;
+  flex-shrink: 0;
+}
+.pick-btn { white-space: nowrap; flex-shrink: 0; }
+.transport-right { flex-wrap: nowrap; }
+.transport-right .vol-slider, .transport-right input[type="range"] { min-width: 0; }
+
+/* 选中的字幕条始终压在其他字幕上面，拖到相邻字幕上时两端手柄依然抓得住 */
+.tl-caption.is-selected { z-index: 8; }
+
+/* v0.3.0：提示条移到顶部居中，不再盖住时间线上的拖拽与修剪操作 */
+.toasts {
+  top: 62px;
+  bottom: auto;
+  left: 50%;
+  transform: translateX(-50%);
+  align-items: center;
+  z-index: 2000;
+}
+@keyframes toastIn {
+  from { opacity: 0; transform: translateY(-8px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+
+/* 标尺：标记胶囊在上、刻度文字在下，互相不压住 */
+.tl-marker { top: 2px; }
+.tl-tick-label { bottom: 3px; }

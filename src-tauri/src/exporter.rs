@@ -96,7 +96,17 @@ fn zoom_at(t: f64, clicks: &[ClickEvent], style: &ZoomStyle) -> ZoomSample {
             fx = fx + (clamp(c.x, 0.0, 1.0) - fx) * a;
             fy = fy + (clamp(c.y, 0.0, 1.0) - fy) * a;
         }
-        let effective = if style.mode == "flow" { (style.scale + 0.08).min(z) } else { z };
+        // flow 模式：在连续点击之间平移时额外推进 0.08×，镜头更贴近内容；classic 保持克制
+        let mut pan_boost = 0.0f64;
+        if style.mode == "flow" {
+            for c in g.iter().skip(1) {
+                let a = smootherstep(c.t - pan_d * 0.35, c.t + pan_d * 0.65, t);
+                if a > pan_boost {
+                    pan_boost = a;
+                }
+            }
+        }
+        let effective = (z + 0.08 * pan_boost).min(3.2);
         return ZoomSample { z: effective, fx, fy };
     }
     ZoomSample { z: 1.0, fx: 0.5, fy: 0.5 }
@@ -110,17 +120,35 @@ fn visible_rect(s: ZoomSample) -> (f64, f64, f64, f64) {
     (x, y, w, h)
 }
 
+/// 画布宽高：以 1080p 基准尺寸按所选高度档位等比缩放（与前端 src/lib/scene.ts、Android Geometry.kt 一致）。
+/// 竖屏 9:16 选 1080p 得到 1080×1920，而不是 608×1080。
 fn canvas_size(ratio: &str, height: u32) -> (u32, u32) {
     let (bw, bh) = match ratio {
-        "9:16" => (1080u32, 1920u32),
-        "1:1" => (1080, 1080),
-        "4:3" => (1440, 1080),
-        "21:9" => (2520, 1080),
-        _ => (1920, 1080),
+        "9:16" => (1080.0f64, 1920.0f64),
+        "1:1" => (1080.0, 1080.0),
+        "4:3" => (1440.0, 1080.0),
+        "21:9" => (2520.0, 1080.0),
+        _ => (1920.0, 1080.0),
     };
-    let h = height.max(240);
-    let w = (((h as f64) * (bw as f64 / bh as f64)) / 2.0).round() as u32 * 2;
-    (w.max(16), h)
+    let k = height.max(240) as f64 / 1080.0;
+    let even = |v: f64| -> u32 { (((v * k) / 2.0).round() as u32 * 2).max(16) };
+    (even(bw), even(bh))
+}
+
+/// 某一段画面在成片里占多少帧（四舍五入到整帧）。
+fn seg_out_frames(len: f64, fps: f64) -> u64 {
+    (len.max(0.0) * fps).round() as u64
+}
+
+/// 每一段画面在成片时间轴上的起始时间（秒）。字幕、动画与画面都以这张表为准。
+fn timeline_offsets(segments: &[Segment], fps: f64) -> Vec<f64> {
+    let mut acc = 0.0f64;
+    let mut out = Vec::with_capacity(segments.len());
+    for s in segments {
+        out.push(acc);
+        acc += seg_out_frames(s.end - s.start, fps) as f64 / fps;
+    }
+    out
 }
 
 struct Layout {
@@ -406,7 +434,7 @@ fn layer_blend(layer: &mut [f32], lw: usize, x: i32, y: i32, r: f32, g: f32, b: 
 fn draw_text_to_layer(
     layer: &mut [f32],
     lw: usize,
-    lh: usize,
+    _lh: usize,
     text: &str,
     font: &Font,
     px: f32,
@@ -442,10 +470,10 @@ fn draw_text_to_layer(
             }
         }
         pen_x += m.advance_width;
-        let _ = lh;
     }
 }
 
+#[allow(non_snake_case)]
 fn build_caption_layer(W: f64, H: f64, text: &str, text2: Option<&str>, scene: &Scene, fonts: &FontSet) -> CaptionLayer {
     let fs = ((H * (scene.caption_size / 100.0)).round() as f32).max(10.0);
     let fs2 = (fs * 0.68).round().max(7.0);
@@ -469,7 +497,7 @@ fn build_caption_layer(W: f64, H: f64, text: &str, text2: Option<&str>, scene: &
     let radius = fs * 0.26;
     let lw_stroke = ((H * 0.0014) as f32).max(1.0);
     // 底框
-    if bg_alpha > 0.005 || true {
+    {
         let bx = CAP_PAD as f32;
         let by = CAP_PAD as f32;
         for py in 0..lh {
@@ -515,7 +543,8 @@ fn build_caption_layer(W: f64, H: f64, text: &str, text2: Option<&str>, scene: &
 struct Composer {
     w: u32,
     h: u32,
-    bg: Vec<u8>,
+    /// 背景 + 阴影已经预先合成好，每帧直接克隆，省掉逐帧重画阴影
+    base: Vec<u8>,
     layout: Layout,
     scene: Scene,
     zoom: ZoomStyle,
@@ -531,9 +560,8 @@ impl Composer {
     #[allow(clippy::too_many_arguments)]
     fn render(&mut self, src_t: f64, timeline_t: f64, src: Option<&[u8]>) -> Vec<u8> {
         let (w, h) = (self.w, self.h);
-        let mut canvas = self.bg.clone();
+        let mut canvas = self.base.clone();
         let l = &self.layout;
-        draw_shadow(&mut canvas, w, h, l);
 
         // ---------- 画面 ----------
         let (sw, sh) = if src.is_some() && self.src_w > 0 && self.src_h > 0 {
@@ -624,7 +652,6 @@ impl Composer {
         // ---------- 点击涟漪 ----------
         if self.scene.show_clicks {
             let unit = if l.w / src_aspect > l.h { l.h } else { l.w / src_aspect };
-            let mut ripples: Vec<(f32, f32, f32, f32)> = Vec::new();
             for c in &self.clicks {
                 if !c.enabled {
                     continue;
@@ -671,9 +698,7 @@ impl Composer {
                     let cov = (0.5 + dot_r - dist).clamp(0.0, 1.0);
                     (255.0, 255.0, 255.0, 0.95 * alpha * cov)
                 });
-                ripples.push((cxp, cyp, ring_r, alpha));
             }
-            let _ = ripples;
         }
 
         // ---------- 字幕 ----------
@@ -744,9 +769,10 @@ fn build_audio_filter(project: &Project, input_index: usize) -> Option<(String, 
         }
         let start = seg.start.max(0.0);
         let end = seg.end.max(start + 0.01);
+        // apad 把比画面短的音轨补静音到与片段等长，避免逐段拼接后音画漂移
         parts.push(format!(
-            "[{}:a]atrim=start={:.4}:end={:.4},asetpts=PTS-STARTPTS[s{}]",
-            input_index, start, end, idx
+            "[{}:a]atrim=start={:.4}:end={:.4},asetpts=PTS-STARTPTS,apad=whole_dur={:.4}[s{}]",
+            input_index, start, end, len, idx
         ));
         labels.push(format!("[s{}]", idx));
         idx += 1;
@@ -831,8 +857,33 @@ pub fn export_project(
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
-        let status = cmd.status().map_err(|e| format!("导出音频失败: {e}"))?;
-        if !status.success() {
+        let mut child = cmd.spawn().map_err(|e| format!("导出音频失败: {e}"))?;
+        let mut last_percent = 30u32;
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(st)) => break st,
+                Ok(None) => {
+                    if cancel.load(Ordering::Relaxed) {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        let _ = std::fs::remove_file(&out_path);
+                        return Err("已取消导出".into());
+                    }
+                    // 仅音频导出没有逐帧进度，按时间推进一条平滑进度条（最高 95%）
+                    if last_percent < 95 {
+                        last_percent = (last_percent + 1).min(95);
+                        emit_progress(app, last_percent, "处理音轨", None);
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(350));
+                }
+                Err(e) => {
+                    let _ = std::fs::remove_file(&out_path);
+                    return Err(format!("等待音频编码器失败: {e}"));
+                }
+            }
+        };
+        if !status.success() || !out_path.is_file() {
+            let _ = std::fs::remove_file(&out_path);
             return Err("FFmpeg 导出音频失败，请检查素材音轨是否完整。".into());
         }
         emit_progress(app, 100, "封装完成", None);
@@ -840,6 +891,7 @@ pub fn export_project(
     }
 
     // ---------- 视频导出 ----------
+    #[allow(non_snake_case)]
     let (W, H) = canvas_size(&project.scene.ratio, options.height);
     let out_fps = options.fps.clamp(1, 120);
     let src_fps = if project.asset.fps > 0.5 { project.asset.fps } else { 30.0 };
@@ -848,21 +900,23 @@ pub fn export_project(
     } else {
         (1920, 1080)
     };
+    let out_offsets = timeline_offsets(&project.segments, out_fps as f64);
     let total_frames: u64 = project
         .segments
         .iter()
-        .map(|s| ((s.end - s.start).max(0.0) * out_fps as f64).round() as u64)
+        .map(|s| seg_out_frames(s.end - s.start, out_fps as f64))
         .sum();
     if total_frames == 0 {
         return Err("时间线为空，请先在时间线上保留至少一段画面。".into());
     }
     let src_aspect = sw as f64 / sh.max(1) as f64;
     let layout = compute_layout(W, H, &project.scene, src_aspect);
-    let bg = build_background(W, H, &project.scene);
+    let mut base = build_background(W, H, &project.scene);
+    draw_shadow(&mut base, W, H, &layout);
     let mut composer = Composer {
         w: W,
         h: H,
-        bg,
+        base,
         layout,
         scene: project.scene.clone(),
         zoom: project.zoom.clone(),
@@ -909,12 +963,14 @@ pub fn export_project(
     let mut last_percent: i64 = -1;
     emit_progress(app, 1, "合成画面", Some("逐帧合成画面、运镜与字幕".into()));
 
-    for seg in &project.segments {
+    // 成片时间轴的累计偏移：剪掉片头 / 删掉一段后，字幕与动画仍按成片时间出现
+    for (seg_idx, seg) in project.segments.iter().enumerate() {
         let seg_len = (seg.end - seg.start).max(0.0);
-        let seg_frames = (seg_len * out_fps as f64).round() as u64;
+        let seg_frames = seg_out_frames(seg_len, out_fps as f64);
         if seg_frames == 0 {
             continue;
         }
+        let tl_offset = out_offsets[seg_idx];
         let seek = (seg.start - 0.4).max(0.0);
         let first_idx = (seek * src_fps).round() as i64;
         let mut decoder = match Decoder::spawn(&ffmpeg, &video_path, seek) {
@@ -926,10 +982,9 @@ pub fn export_project(
             }
         };
         let mut cur_idx = first_idx;
-        if !decoder.read_frame(&mut src_buf) {
-            decoder.kill();
-            continue;
-        }
+        // 某段素材完全解不出帧时不跳过该段，而是按时间线回退成纯背景，避免成片时长和音轨错位
+        let have_frame = decoder.read_frame(&mut src_buf);
+        let mut eof = !have_frame;
         for j in 0..seg_frames {
             if cancel.load(Ordering::Relaxed) {
                 decoder.kill();
@@ -939,18 +994,20 @@ pub fn export_project(
             }
             let local_t = j as f64 / out_fps as f64;
             let src_t = (seg.start + local_t).min(seg.end);
-            let timeline_t = seg.start + local_t;
-            let target = ((src_t * src_fps).floor() as i64).max(first_idx);
-            let mut eof = false;
-            while cur_idx < target {
-                if decoder.read_frame(&mut src_buf) {
-                    cur_idx += 1;
-                } else {
-                    eof = true;
-                    break;
+            let timeline_t = tl_offset + local_t;
+            if have_frame && !eof {
+                let target = ((src_t * src_fps).floor() as i64).max(first_idx);
+                while cur_idx < target {
+                    if decoder.read_frame(&mut src_buf) {
+                        cur_idx += 1;
+                    } else {
+                        // 素材帧耗尽：后续输出帧重复最后一帧
+                        eof = true;
+                        break;
+                    }
                 }
             }
-            let frame = composer.render(src_t, timeline_t, Some(&src_buf));
+            let frame = composer.render(src_t, timeline_t, if have_frame { Some(&src_buf) } else { None });
             if enc_stdin.write_all(&frame).is_err() {
                 decoder.kill();
                 let _ = encoder.wait();
@@ -962,10 +1019,6 @@ pub fn export_project(
             if percent != last_percent && (percent % 2 == 0 || done == total_frames) {
                 last_percent = percent;
                 emit_progress(app, percent.min(99) as u32, "合成画面", None);
-            }
-            if eof {
-                let _ = j;
-                // 素材帧耗尽：后续输出帧重复最后一帧
             }
         }
         decoder.kill();
@@ -979,4 +1032,164 @@ pub fn export_project(
     }
     emit_progress(app, 100, "封装完成", None);
     Ok(out_path.to_string_lossy().to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn click(id: &str, t: f64, x: f64, y: f64) -> ClickEvent {
+        ClickEvent { id: id.into(), t, x, y, button: "left".into(), enabled: true }
+    }
+
+    fn style(mode: &str) -> ZoomStyle {
+        ZoomStyle { enabled: true, mode: mode.into(), scale: 1.9, dwell: 2.4, easing: "silky".into() }
+    }
+
+    fn seg(id: &str, start: f64, end: f64) -> Segment {
+        Segment { id: id.into(), start, end }
+    }
+
+    fn project_with_segments(segments: Vec<Segment>) -> Project {
+        Project {
+            id: "p".into(),
+            name: "测试".into(),
+            created_at: String::new(),
+            updated_at: String::new(),
+            asset: Asset { file: "v.mp4".into(), width: 1920, height: 1080, duration: 12.0, fps: 30.0, has_audio: true },
+            clicks: vec![],
+            segments,
+            captions: vec![],
+            markers: vec![],
+            scene: Scene::default(),
+            zoom: ZoomStyle::default(),
+        }
+    }
+
+    #[test]
+    fn zoom_disabled_is_identity() {
+        let mut st = style("classic");
+        st.enabled = false;
+        let s = zoom_at(1.0, &[click("a", 0.5, 0.2, 0.3)], &st);
+        assert!((s.z - 1.0).abs() < 1e-9);
+        assert!((s.fx - 0.5).abs() < 1e-9);
+    }
+
+    #[test]
+    fn single_click_zooms_in_and_back_out() {
+        let st = style("classic");
+        let clicks = [click("a", 1.0, 0.25, 0.75)];
+        let before = zoom_at(0.5, &clicks, &st);
+        assert!((before.z - 1.0).abs() < 1e-6);
+        let held = zoom_at(2.2, &clicks, &st);
+        assert!((held.z - 1.9).abs() < 1e-6);
+        assert!((held.fx - 0.25).abs() < 1e-6);
+        assert!((held.fy - 0.75).abs() < 1e-6);
+        let after = zoom_at(5.5, &clicks, &st);
+        assert!((after.z - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn flow_mode_adds_extra_push_while_panning() {
+        let clicks = [click("a", 0.5, 0.2, 0.5), click("b", 1.6, 0.8, 0.5)];
+        let classic = zoom_at(1.8, &clicks, &style("classic"));
+        let flow = zoom_at(1.8, &clicks, &style("flow"));
+        assert!(flow.z > classic.z + 0.01, "flow {} should exceed classic {}", flow.z, classic.z);
+        assert!(flow.z <= 3.2 + 1e-9);
+        // 单次点击时没有平移，flow 与 classic 完全一致
+        let single = [click("a", 0.5, 0.2, 0.5)];
+        let c1 = zoom_at(1.2, &single, &style("classic"));
+        let f1 = zoom_at(1.2, &single, &style("flow"));
+        assert!((c1.z - f1.z).abs() < 1e-9);
+    }
+
+    #[test]
+    fn visible_rect_clamps_focus_to_bounds() {
+        let s = ZoomSample { z: 2.0, fx: 0.0, fy: 1.0 };
+        let (x, y, w, h) = visible_rect(s);
+        assert!((x - 0.0).abs() < 1e-9);
+        assert!((y - 0.5).abs() < 1e-9);
+        assert!((w - 0.5).abs() < 1e-9);
+        assert!((h - 0.5).abs() < 1e-9);
+    }
+
+    #[test]
+    fn canvas_sizes_match_frontend() {
+        assert_eq!(canvas_size("16:9", 1080), (1920, 1080));
+        assert_eq!(canvas_size("9:16", 1080), (1080, 1920));
+        assert_eq!(canvas_size("9:16", 720), (720, 1280));
+        assert_eq!(canvas_size("1:1", 1080), (1080, 1080));
+        assert_eq!(canvas_size("1:1", 720), (720, 720));
+        assert_eq!(canvas_size("4:3", 720), (960, 720));
+        assert_eq!(canvas_size("21:9", 1080), (2520, 1080));
+        assert_eq!(canvas_size("16:9", 2160), (3840, 2160));
+        assert_eq!(canvas_size("9:16", 2160), (2160, 3840));
+        assert_eq!(canvas_size("未知比例", 1080), (1920, 1080));
+    }
+
+    #[test]
+    fn layout_respects_padding_and_aspect() {
+        let mut scene = Scene::default();
+        scene.padding = 5.0;
+        scene.radius = 2.0;
+        // 四边各留 5%×1080 = 54px，内容区 1812×972；16:9 源按高度撑满，左右各多出 42px
+        let l = compute_layout(1920, 1080, &scene, 16.0 / 9.0);
+        assert!((l.x - 96.0).abs() < 1e-6, "x = {}", l.x);
+        assert!((l.y - 54.0).abs() < 1e-6);
+        assert!((l.w - 1728.0).abs() < 1e-6, "w = {}", l.w);
+        assert!((l.h - 972.0).abs() < 1e-6);
+        assert!(l.radius > 0.0);
+        // 竖屏源放进横屏画布：高度撑满、左右居中
+        let l2 = compute_layout(1920, 1080, &scene, 9.0 / 16.0);
+        assert!((l2.h - 972.0).abs() < 1e-6);
+        assert!((l2.w - 972.0 * 9.0 / 16.0).abs() < 1e-6);
+        assert!((l2.x - (54.0 + (1812.0 - l2.w) / 2.0)).abs() < 1e-6);
+    }
+
+    #[test]
+    fn hex_parsing_is_forgiving() {
+        assert_eq!(hex_rgb("#2E6BFF"), [46, 107, 255]);
+        assert_eq!(hex_rgb("2e6bff"), [46, 107, 255]);
+        assert_eq!(hex_rgb("#abc"), [170, 187, 204]);
+        assert_eq!(hex_rgb("not-a-color"), [255, 255, 255]);
+    }
+
+    #[test]
+    fn audio_filter_pads_each_segment_to_exact_length() {
+        let project = project_with_segments(vec![
+            seg("a", 1.0, 3.5),
+            seg("b", 5.0, 6.0),
+            seg("zero", 8.0, 8.0),
+        ]);
+        let (filter, label) = build_audio_filter(&project, 1).expect("filter");
+        assert_eq!(label, "[aout]");
+        assert!(filter.contains("atrim=start=1.0000:end=3.5000"));
+        assert!(filter.contains("apad=whole_dur=2.5000"));
+        assert!(filter.contains("atrim=start=5.0000:end=6.0000"));
+        assert!(filter.contains("apad=whole_dur=1.0000"));
+        assert!(filter.contains("concat=n=2:v=0:a=1[aout]"));
+        assert!(!filter.contains("8.0000"));
+    }
+
+    #[test]
+    fn timeline_offsets_follow_output_frames_not_source_time() {
+        // 剪掉片头 2 秒、再拼接后面两段：字幕要按成片时间对齐，而不是源时间
+        let segs = vec![seg("a", 2.0, 4.0), seg("b", 10.0, 11.5)];
+        let off = timeline_offsets(&segs, 30.0);
+        assert_eq!(off.len(), 2);
+        assert!((off[0] - 0.0).abs() < 1e-9);
+        assert!((off[1] - 2.0).abs() < 1e-9, "second segment starts at 2s in the output, got {}", off[1]);
+        let frames: u64 = segs.iter().map(|s| seg_out_frames(s.end - s.start, 30.0)).sum();
+        assert_eq!(frames, 105);
+    }
+
+    #[test]
+    fn small_segment_rounding_stays_consistent() {
+        let segs = vec![seg("a", 0.0, 0.51), seg("b", 1.0, 1.51), seg("c", 2.0, 2.51)];
+        let fps = 30.0;
+        let off = timeline_offsets(&segs, fps);
+        for (i, o) in off.iter().enumerate() {
+            assert!((*o - i as f64 * (seg_out_frames(0.51, fps) as f64 / fps)).abs() < 1e-9);
+        }
+    }
 }

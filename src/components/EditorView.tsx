@@ -18,7 +18,7 @@ import { useEditor, type LeftTab } from "../store/editor";
 import { api } from "../lib/tauri";
 import { allPresets } from "../lib/presets";
 import { clamp, timelineDuration } from "../lib/zoom";
-import { trimSegmentAt } from "../lib/edit";
+import { APP_VERSION } from "../lib/version";
 import { ratioInfo } from "../lib/scene";
 import { BrandMark } from "./Logo";
 import { Monitor } from "./Monitor";
@@ -145,10 +145,7 @@ export function EditorView() {
           const seg = p.segments[segIdx];
           const local = clamp(st.t - acc, 0.35, seg.end - seg.start - 0.05);
           const edge = e.key.toLowerCase() === "q" ? "left" : "right";
-          st.mutate((d) => {
-            const next = trimSegmentAt(d, seg.id, edge, acc + local);
-            d.segments = next.segments;
-          });
+          st.trimSegment(seg.id, edge, acc + local);
           break;
         }
         case "m":
@@ -169,6 +166,7 @@ export function EditorView() {
           setExportOpen(false);
           setSettingsOpen(false);
           setShortcutsOpen(false);
+          st.setPickingFocus(false);
           break;
       }
     };
@@ -225,18 +223,31 @@ export function EditorView() {
               }}
             />
           ) : (
-            <button
-              type="button"
-              className="et-name"
-              onDoubleClick={() => {
-                setDraftName(project.name);
-                setRenaming(true);
-              }}
-              title="双击重命名工程"
-            >
-              <span>{project.name}</span>
-              <Pencil size={11} />
-            </button>
+            <>
+              <button
+                type="button"
+                className="et-name"
+                onDoubleClick={() => {
+                  setDraftName(project.name);
+                  setRenaming(true);
+                }}
+                title="双击重命名工程"
+              >
+                <span>{project.name}</span>
+              </button>
+              <button
+                type="button"
+                className="et-name-pencil"
+                aria-label="重命名工程"
+                title="重命名工程"
+                onClick={() => {
+                  setDraftName(project.name);
+                  setRenaming(true);
+                }}
+              >
+                <Pencil size={12} />
+              </button>
+            </>
           )}
           <span className={`save-state ${saved ? "" : "is-saving"}`}>
             {saved ? (
@@ -325,7 +336,7 @@ export function EditorView() {
             <span className="rail-star">
               <Sparkles size={12} />
             </span>
-            <span className="rail-ver mono">0.1</span>
+            <span className="rail-ver mono">{APP_VERSION}</span>
           </div>
         </nav>
 

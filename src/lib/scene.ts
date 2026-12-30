@@ -12,13 +12,17 @@ export function ratioInfo(ratio: Ratio) {
   return RATIOS.find((r) => r.id === ratio) ?? RATIOS[0];
 }
 
+/**
+ * 画布宽高：以 1080p 基准尺寸（16:9 = 1920×1080，9:16 = 1080×1920 …）按所选档位等比缩放，
+ * 与 Rust 导出器 canvas_size、Android 端 core/Geometry.kt 的 canvasSize 完全一致。
+ * 这样竖屏选 1080p 得到 1080×1920，而不是 608×1080。
+ */
 export function canvasSize(ratio: Ratio, height?: number) {
   const info = ratioInfo(ratio);
-  if (!height || height === 1080) return { w: info.w, h: info.h };
-  if (height === 2160) return { w: info.w * 2, h: info.h * 2 };
-  const h = height;
-  const w = Math.round((h * info.value) / 2) * 2;
-  return { w, h };
+  const h = height && height > 0 ? height : 1080;
+  const k = h / 1080;
+  const even = (v: number) => Math.max(16, Math.round((v * k) / 2) * 2);
+  return { w: even(info.w), h: even(info.h) };
 }
 
 export const BACKGROUNDS: { name: string; from: string; to: string; angle: number }[] = [

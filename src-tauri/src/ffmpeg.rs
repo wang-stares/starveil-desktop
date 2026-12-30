@@ -97,14 +97,26 @@ fn parse_hms(s: &str) -> Option<f64> {
     Some(h * 3600.0 + m * 60.0 + sec)
 }
 
-/// 通过 `ffmpeg -i` 的 stderr 元数据解析视频信息，避免额外依赖 ffprobe。
-pub fn probe_video(ffmpeg: &Path, path: &Path) -> Result<VideoMeta, String> {
-    let out = command(ffmpeg)
-        .args(["-hide_banner", "-i"])
-        .arg(path)
-        .output()
-        .map_err(|e| format!("无法运行 FFmpeg: {e}"))?;
-    let text = String::from_utf8_lossy(&out.stderr);
+fn parse_fps_token(tok: &str) -> Option<f64> {
+    let v = if let Some((a, b)) = tok.split_once('/') {
+        let a: f64 = a.trim().parse().ok()?;
+        let b: f64 = b.trim().parse().ok()?;
+        if b <= 0.0 {
+            return None;
+        }
+        a / b
+    } else {
+        tok.trim().parse::<f64>().ok()?
+    };
+    if v > 1.0 && v < 241.0 {
+        Some(v)
+    } else {
+        None
+    }
+}
+
+/// 解析 `ffmpeg -i` 的 stderr 元数据（单独拆出来便于单元测试）。
+fn parse_probe_text(text: &str) -> Result<VideoMeta, String> {
     let mut meta = VideoMeta { fps: 30.0, ..Default::default() };
     for line in text.lines() {
         let l = line.trim();
@@ -130,18 +142,11 @@ pub fn probe_video(ffmpeg: &Path, path: &Path) -> Result<VideoMeta, String> {
                     }
                 }
             }
+            // 帧率：支持 "30 fps"、"29.97 fps"、以及 "30000/1001 fps" 这种分数写法
             if let Some(fps_pos) = l.find(" fps") {
                 let before = &l[..fps_pos];
-                let num: String = before
-                    .chars()
-                    .rev()
-                    .take_while(|c| c.is_ascii_digit() || *c == '.')
-                    .collect::<String>()
-                    .chars()
-                    .rev()
-                    .collect();
-                if let Ok(v) = num.parse::<f64>() {
-                    if v > 1.0 && v < 241.0 {
+                if let Some(tok) = before.split_whitespace().last() {
+                    if let Some(v) = parse_fps_token(tok) {
                         meta.fps = v;
                     }
                 }
@@ -158,4 +163,62 @@ pub fn probe_video(ffmpeg: &Path, path: &Path) -> Result<VideoMeta, String> {
         return Err("视频时长无效。".into());
     }
     Ok(meta)
+}
+
+/// 通过 `ffmpeg -i` 的 stderr 元数据解析视频信息，避免额外依赖 ffprobe。
+pub fn probe_video(ffmpeg: &Path, path: &Path) -> Result<VideoMeta, String> {
+    let out = command(ffmpeg)
+        .args(["-hide_banner", "-i"])
+        .arg(path)
+        .output()
+        .map_err(|e| format!("无法运行 FFmpeg: {e}"))?;
+    let text = String::from_utf8_lossy(&out.stderr);
+    parse_probe_text(&text)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SAMPLE: &str = "Input #0, mov,mp4,m4a,3gp,3g2,mj2, from 'demo.mp4':\n  Duration: 00:00:12.34, start: 0.000000, bitrate: 5321 kb/s\n  Stream #0:0[0x1](und): Video: h264 (High) (avc1 / 0x31637661), yuv420p(tv, bt709, progressive), 1920x1080 [SAR 1:1 DAR 16:9], 30 fps, 30 tbr, 15360 tbn (default)\n  Stream #0:1[0x2](und): Audio: aac (LC) (mp4a / 0x6134706D), 48000 Hz, stereo, fltp, 192 kb/s (default)";
+
+    #[test]
+    fn parses_regular_probe_output() {
+        let m = parse_probe_text(SAMPLE).unwrap();
+        assert_eq!(m.width, 1920);
+        assert_eq!(m.height, 1080);
+        assert!((m.duration - 12.34).abs() < 1e-6);
+        assert!((m.fps - 30.0).abs() < 1e-6);
+        assert!(m.has_audio);
+    }
+
+    #[test]
+    fn parses_fractional_ntsc_frame_rate() {
+        let text = SAMPLE.replace("30 fps, 30 tbr", "30000/1001 fps, 29.97 tbr");
+        let m = parse_probe_text(&text).unwrap();
+        assert!((m.fps - 29.97002997).abs() < 1e-4, "fps = {}", m.fps);
+    }
+
+    #[test]
+    fn video_without_audio_is_detected() {
+        let text = SAMPLE.replace("Audio: aac", "Subtitle: foo");
+        let m = parse_probe_text(&text).unwrap();
+        assert!(!m.has_audio);
+    }
+
+    #[test]
+    fn rejects_unreadable_input_and_bad_duration() {
+        assert!(parse_probe_text("Invalid data found when processing input").is_err());
+        let no_dur = SAMPLE.replace("Duration: 00:00:12.34", "Duration: N/A");
+        assert!(parse_probe_text(&no_dur).is_err());
+    }
+
+    #[test]
+    fn fps_token_guards_range() {
+        assert_eq!(parse_fps_token("30"), Some(30.0));
+        assert_eq!(parse_fps_token("29.97"), Some(29.97));
+        assert_eq!(parse_fps_token("0/0"), None);
+        assert_eq!(parse_fps_token("999"), None);
+        assert_eq!(parse_fps_token("abc"), None);
+    }
 }

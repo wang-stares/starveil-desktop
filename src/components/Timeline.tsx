@@ -19,7 +19,8 @@ import { useEditor } from "../store/editor";
 import { useMedia } from "../store/media";
 import { buildZoomSessions, clamp, sourceToTimeline, timelineDuration } from "../lib/zoom";
 import { fmtClock, fmtTimecode } from "../lib/format";
-import { moveMarker, trimSegmentAt } from "../lib/edit";
+import { moveMarker } from "../lib/edit";
+import type { Caption } from "../lib/types";
 
 const GUTTER = 92;
 const RULER_H = 36;
@@ -32,12 +33,14 @@ const CAP_Y = TOP;
 const VIDEO_Y = CAP_Y + CAP_H + ROW_GAP;
 const MOTION_Y = VIDEO_Y + VIDEO_H + ROW_GAP;
 const TRACKS_H = MOTION_Y + MOTION_H + 10;
+const MIN_CAP = 0.2;
 
 const NICE_STEPS = [0.25, 0.5, 1, 2, 5, 10, 15, 30, 60, 120];
 
 export function Timeline() {
   const project = useEditor((s) => s.project)!;
   const t = useEditor((s) => s.t);
+  const playing = useEditor((s) => s.playing);
   const selectedCaptionId = useEditor((s) => s.selectedCaptionId);
   const selectedSegmentId = useEditor((s) => s.selectedSegmentId);
   const selectedZoomId = useEditor((s) => s.selectedZoomId);
@@ -48,9 +51,10 @@ export function Timeline() {
 
   const [zoom, setZoom] = useState(1);
   const [viewW, setViewW] = useState(760);
+  const [hint, setHint] = useState<string | null>(null);
   const wrapRef = useRef<HTMLDivElement>(null);
+  const scrollRef = useRef<HTMLDivElement>(null);
   const innerRef = useRef<HTMLDivElement>(null);
-  const bodyRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
     const el = wrapRef.current;
@@ -66,6 +70,20 @@ export function Timeline() {
   const basePps = usable / total;
   const pps = basePps * zoom;
   const innerW = Math.max(usable, total * pps) + 12;
+
+  // 时间线放大后，播放头走出可视区域时自动滚动跟随
+  useEffect(() => {
+    const el = scrollRef.current;
+    if (!el) return;
+    const maxScroll = el.scrollWidth - el.clientWidth;
+    if (maxScroll <= 2) return;
+    const x = t * pps;
+    const margin = 56;
+    if (x < el.scrollLeft + margin || x > el.scrollLeft + el.clientWidth - margin) {
+      const target = clamp(x - el.clientWidth * 0.38, 0, maxScroll);
+      el.scrollTo({ left: target, behavior: playing ? "auto" : "smooth" });
+    }
+  }, [t, pps, innerW, playing]);
 
   const sessions = useMemo(() => buildZoomSessions(project.clicks, project.zoom), [project.clicks, project.zoom]);
 
@@ -95,58 +113,151 @@ export function Timeline() {
     seekFromEvent(e.clientX, e.currentTarget);
   };
 
+  /** 画面片段左右手柄：实时修剪，并吸附到播放头；字幕与标记随修剪一起平移。 */
   const startTrim = (e: React.PointerEvent, segId: string, edge: "left" | "right") => {
     e.stopPropagation();
     e.preventDefault();
     const target = e.currentTarget as HTMLElement;
     target.setPointerCapture(e.pointerId);
+    useEditor.getState().setPlaying(false);
     useEditor.getState().selectSegment(segId);
     const inner = innerRef.current;
     if (!inner) return;
+    let moved = false;
+    const snapTol = 8 / pps;
+    const gesture = `trim-${segId}-${edge}`;
     const onMove = (ev: PointerEvent) => {
       const rect = inner.getBoundingClientRect();
-      const tlT = clamp((ev.clientX - rect.left) / pps, 0, total);
-      useEditor.getState().mutate(
+      // 不把时间夹死在 [0, total]：手柄拖出片段边界时可以把修剪掉的画面接回来
+      let tlT = (ev.clientX - rect.left) / pps;
+      tlT = clamp(tlT, -10, total + 10);
+      const playT = useEditor.getState().t;
+      if (Math.abs(tlT - playT) <= snapTol) tlT = playT;
+      moved = true;
+      useEditor.getState().trimSegment(segId, edge, tlT, gesture);
+      setHint(`${edge === "left" ? "片段起点" : "片段终点"} ${fmtTimecode(tlT)}`);
+    };
+    const onUp = () => {
+      target.removeEventListener("pointermove", onMove);
+      target.removeEventListener("pointerup", onUp);
+      target.removeEventListener("pointercancel", onUp);
+      if (moved) useEditor.getState().endGesture();
+      setHint(null);
+    };
+    target.addEventListener("pointermove", onMove);
+    target.addEventListener("pointerup", onUp);
+    target.addEventListener("pointercancel", onUp);
+  };
+
+  /** 字幕条：按住平移改出现时间；选中后拖两端手柄改起点 / 终点，靠近播放头自动吸附。 */
+  const startCaptionDrag = (e: React.PointerEvent, cap: Caption, mode: "move" | "left" | "right") => {
+    e.stopPropagation();
+    e.preventDefault();
+    const target = e.currentTarget as HTMLElement;
+    target.setPointerCapture(e.pointerId);
+    const st = useEditor.getState();
+    st.setPlaying(false);
+    st.selectCaption(cap.id, false, false);
+    const baseStart = cap.start;
+    const baseEnd = cap.end;
+    const startX = e.clientX;
+    const snapTol = 8 / pps;
+    const gesture = `cap-${cap.id}`;
+    let moved = false;
+
+    const onMove = (ev: PointerEvent) => {
+      const dx = ev.clientX - startX;
+      if (!moved && Math.abs(dx) < 4) return;
+      moved = true;
+      const cur = useEditor.getState();
+      const proj = cur.project;
+      if (!proj) return;
+      const dur = timelineDuration(proj);
+      const playT = cur.t;
+      const delta = dx / pps;
+      let ns = baseStart;
+      let ne = baseEnd;
+
+      if (mode === "move") {
+        const len = baseEnd - baseStart;
+        const maxStart = Math.max(0, dur - len);
+        ns = clamp(baseStart + delta, 0, maxStart);
+        if (Math.abs(ns - playT) <= snapTol) ns = clamp(playT, 0, maxStart);
+        else if (Math.abs(ns + len - playT) <= snapTol) ns = clamp(playT - len, 0, maxStart);
+        ne = ns + len;
+        setHint(`字幕 ${fmtTimecode(ns)} → ${fmtTimecode(ne)}`);
+      } else if (mode === "left") {
+        ns = clamp(baseStart + delta, 0, baseEnd - MIN_CAP);
+        if (Math.abs(ns - playT) <= snapTol) ns = clamp(playT, 0, baseEnd - MIN_CAP);
+        ne = baseEnd;
+        setHint(`字幕起点 ${fmtTimecode(ns)}`);
+      } else {
+        const maxEnd = Math.max(baseStart + MIN_CAP, dur);
+        ne = clamp(baseEnd + delta, baseStart + MIN_CAP, maxEnd);
+        if (Math.abs(ne - playT) <= snapTol) ne = clamp(playT, baseStart + MIN_CAP, maxEnd);
+        ns = baseStart;
+        setHint(`字幕终点 ${fmtTimecode(ne)}`);
+      }
+      cur.mutate(
         (draft) => {
-          const next = trimSegmentAt(draft, segId, edge, tlT);
-          draft.segments = next.segments;
+          draft.captions = draft.captions.map((c) => (c.id === cap.id ? { ...c, start: ns, end: ne } : c));
         },
-        { coalesce: `trim-${segId}-${edge}` }
+        { gesture }
       );
     };
     const onUp = () => {
       target.removeEventListener("pointermove", onMove);
       target.removeEventListener("pointerup", onUp);
+      target.removeEventListener("pointercancel", onUp);
+      setHint(null);
+      if (moved) {
+        useEditor.getState().endGesture();
+      } else {
+        // 没有拖动就当作轻点：跳到字幕开头并在右侧打开编辑
+        useEditor.getState().selectCaption(cap.id);
+      }
     };
     target.addEventListener("pointermove", onMove);
     target.addEventListener("pointerup", onUp);
+    target.addEventListener("pointercancel", onUp);
   };
 
   const startMarkerDrag = (e: React.PointerEvent, id: string) => {
     e.stopPropagation();
     e.preventDefault();
     useEditor.getState().selectMarker(id);
+    useEditor.getState().setPlaying(false);
     const target = e.currentTarget as HTMLElement;
     target.setPointerCapture(e.pointerId);
     const inner = innerRef.current;
     if (!inner) return;
+    const gesture = `marker-${id}`;
+    let moved = false;
     const onMove = (ev: PointerEvent) => {
       const rect = inner.getBoundingClientRect();
-      const tlT = clamp((ev.clientX - rect.left) / pps, 0, total);
+      let tlT = clamp((ev.clientX - rect.left) / pps, 0, total);
+      const playT = useEditor.getState().t;
+      if (Math.abs(tlT - playT) <= 8 / pps) tlT = playT;
+      moved = true;
       useEditor.getState().mutate(
         (draft) => {
           const next = moveMarker(draft, id, tlT);
           draft.markers = next.markers;
         },
-        { coalesce: `marker-${id}` }
+        { gesture }
       );
+      setHint(`标记 ${fmtTimecode(tlT)}`);
     };
     const onUp = () => {
       target.removeEventListener("pointermove", onMove);
       target.removeEventListener("pointerup", onUp);
+      target.removeEventListener("pointercancel", onUp);
+      if (moved) useEditor.getState().endGesture();
+      setHint(null);
     };
     target.addEventListener("pointermove", onMove);
     target.addEventListener("pointerup", onUp);
+    target.addEventListener("pointercancel", onUp);
   };
 
   // 每个画面段在成片时间上的起点
@@ -205,7 +316,7 @@ export function Timeline() {
           <button type="button" className="icon-btn" onClick={() => setZoom((z) => Math.min(6, +(z * 1.35).toFixed(2)))} title="放大时间线">
             <Plus size={14} />
           </button>
-          <button type="button" className="icon-btn" onClick={() => setZoom(1)} title="全览（F）">
+          <button type="button" className="icon-btn" onClick={() => setZoom(1)} title="全览（关掉放大）">
             <Maximize2 size={14} />
           </button>
         </div>
@@ -230,7 +341,7 @@ export function Timeline() {
           </div>
         </div>
 
-        <div className="tl-scroll">
+        <div className="tl-scroll" ref={scrollRef}>
           <div className="tl-inner" ref={innerRef} style={{ width: innerW, height: TRACKS_H }}>
             {/* 标尺 */}
             <div
@@ -244,7 +355,6 @@ export function Timeline() {
                   {tk.major && <span className="tl-tick-label mono">{fmtClock(tk.t)}</span>}
                 </div>
               ))}
-              <div className="tl-ruler-hint">拖动这里定位播放头</div>
             </div>
 
             {/* 轨道底板 */}
@@ -264,21 +374,42 @@ export function Timeline() {
             </div>
 
             {/* 字幕轨 */}
-            {project.captions.map((c) => (
-              <button
-                type="button"
-                key={c.id}
-                className={`tl-caption ${selectedCaptionId === c.id ? "is-selected" : ""}`}
-                style={{ top: CAP_Y, height: CAP_H, left: c.start * pps, width: Math.max(20, (c.end - c.start) * pps) }}
-                onClick={(e) => {
-                  e.stopPropagation();
-                  useEditor.getState().selectCaption(c.id);
-                }}
-                title={`${fmtTimecode(c.start)} → ${fmtTimecode(c.end)} · ${c.text}`}
-              >
-                <span>{c.text}</span>
-              </button>
-            ))}
+            {project.captions.map((c) => {
+              const selected = selectedCaptionId === c.id;
+              return (
+                <div
+                  key={c.id}
+                  role="button"
+                  tabIndex={0}
+                  className={`tl-caption ${selected ? "is-selected" : ""}`}
+                  style={{ top: CAP_Y, height: CAP_H, left: c.start * pps, width: Math.max(20, (c.end - c.start) * pps) }}
+                  onPointerDown={(e) => startCaptionDrag(e, c, "move")}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter" || e.key === " ") {
+                      e.preventDefault();
+                      useEditor.getState().selectCaption(c.id);
+                    }
+                  }}
+                  title={`${fmtTimecode(c.start)} → ${fmtTimecode(c.end)} · 拖动移动，拖两端改起止 · ${c.text}`}
+                >
+                  <span className="tl-caption-text">{c.text || "（空字幕）"}</span>
+                  {selected && (
+                    <>
+                      <span
+                        className="tl-cap-handle tl-cap-handle-left"
+                        onPointerDown={(e) => startCaptionDrag(e, c, "left")}
+                        title="拖动修改字幕起点"
+                      />
+                      <span
+                        className="tl-cap-handle tl-cap-handle-right"
+                        onPointerDown={(e) => startCaptionDrag(e, c, "right")}
+                        title="拖动修改字幕终点"
+                      />
+                    </>
+                  )}
+                </div>
+              );
+            })}
             {project.captions.length === 0 && (
               <button
                 type="button"
@@ -310,6 +441,7 @@ export function Timeline() {
                   className={`tl-clip ${selected ? "is-selected" : ""}`}
                   style={{ top: VIDEO_Y, height: VIDEO_H, left, width: w }}
                   onPointerDown={(e) => {
+                    if ((e.target as HTMLElement).closest(".tl-handle")) return;
                     e.stopPropagation();
                     useEditor.getState().setPlaying(false);
                     useEditor.getState().selectSegment(seg.id);
@@ -399,6 +531,7 @@ export function Timeline() {
             </div>
           </div>
         </div>
+        {hint && <div className="tl-drag-hint mono">{hint}</div>}
       </div>
 
       {/* 总览条 */}

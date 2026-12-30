@@ -92,8 +92,15 @@ export function zoomAt(t: number, clicks: ClickEvent[], style: ZoomStyle): ZoomS
       fx = lerp(fx, clamp(c.x, 0, 1), a);
       fy = lerp(fy, clamp(c.y, 0, 1), a);
     }
-    // flow 模式额外留一点推进余量，classic 更克制
-    const effective = style.mode === "flow" ? Math.min(style.scale + 0.08, z) : z;
+    // flow 模式：在连续点击之间平移时额外推进 0.08×，镜头更贴近内容；classic 保持克制
+    let panBoost = 0;
+    if (style.mode === "flow") {
+      for (let i = 1; i < s.clicks.length; i++) {
+        const c = s.clicks[i];
+        panBoost = Math.max(panBoost, smootherstep(c.t - e.pan * 0.35, c.t + e.pan * 0.65, t));
+      }
+    }
+    const effective = Math.min(3.2, z + 0.08 * panBoost);
     return { z: effective, fx, fy };
   }
   return { z: 1, fx: 0.5, fy: 0.5 };

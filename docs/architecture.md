@@ -8,7 +8,8 @@
 │  项目列表       来源/参数/倒计时     LeftPanel · Monitor(Canvas) · Timeline     │
 │                                   Inspector · ExportDialog                     │
 │         Zustand store: app / editor(撤销重做) / media                          │
-│         lib: scene compose zoom srt edit srt demo presets thumbs               │
+│         lib: scene compose zoom srt edit presets color thumbs version …        │
+│         lib/__tests__: vitest 单测（55 项）                                      │
 └───────────────────────────────┬─────────────────────────────────────────────────┘
                    invoke / event │ tauri.ts（同时提供浏览器演示模式）
 ┌───────────────────────────────┴─────────────────────────────────────────────────┐
@@ -78,6 +79,8 @@ WGC (windows-capture 2.0.1, 自由线程)
 ```
 
 - **时间线模型**：`segments` 是一组连续拼接的源区间；时间线时间 `T → 源时间 S` 由 `timelineToSource` 计算。预览播放器按播放头所在片段去 seek 源视频。
+  - `edit.ts` 的非破坏编辑会同步平移 / 截断 / 移除受影响的字幕与标记：向内修剪裁掉越界部分，向外扩回先插回空白再顺延，删除区间 / 分割片段同理；每次操作都可整体撤销。
+  - 字幕条可按住平移（最短 0.2 s），选中后拖两端手柄改入出点，距播放头 8 px 内自动吸附并显示毫秒提示；整段手势只记一步撤销。
 - **运镜**基于**源时间**触发（点击的 `t` 是源时间），所以切掉口误不会让运镜错位。
 - **字幕**基于**时间线时间**（字幕属于成片节奏）。
 - Rust 侧 `model.rs` 用 `#[serde(rename_all="camelCase")]` 完整镜像；字段均有 `#[serde(default)]` 以便向前兼容。
@@ -112,7 +115,7 @@ WGC (windows-capture 2.0.1, 自由线程)
 
 常量单位：画布 `(W,H)`，源尺寸 `(sw,sh)`，`srcAspect = sw/sh`，`minSide = min(W,H)`。
 
-1. **画布尺寸** `canvasSize(ratio, height)`：按基准比例乘以请求高度取偶数：`w = round(h·ratio/2)·2`。
+1. **画布尺寸** `canvasSize(ratio, height)`：以 **1080p 基准表**为准等比缩放，宽高一律偶数：16:9→1920×1080、9:16→1080×1920、1:1→1080×1080、4:3→1440×1080、21:9→2520×1080；720p 取 2/3（9:16→720×1280、21:9→1680×720），2160p 翻倍。前端预览、Rust 导出与 Android 端共用这张表（v0.3.0 修复：旧版前端把 9:16 1080p 显示成 1080×1920，导出却只有 608×1080）。
 2. **内容框** `computeLayout`：
    - `pad = padding/100 · minSide`，盒 = `[pad, W-pad] × [pad, H-pad]`；
    - 画面在盒内 contain 居中得 `(x, y, w, h)`；
@@ -124,14 +127,15 @@ WGC (windows-capture 2.0.1, 自由线程)
    - 会话 `start=first.t`，`holdEnd=last.t+dwell`，`end=holdEnd+zoomOut`；
    - `k = smootherstep(start, start+zoomIn, t) × (1 − smootherstep(holdEnd, end, t))`，`z = 1 + (scale−1)·k`；
    - 焦点先取第一次点击，然后对会话内后续点击按 `smootherstep(c.t−pan·0.35, c.t+pan·0.65, t)` 逐次 lerp；
-   - 不在任何会话内时 `z=1, fx=fy=0.5`；连续模式下取 `min(scale+0.08, z)`。
+   - 不在任何会话内时 `z=1, fx=fy=0.5`；
+   - **连续（flow）模式**：在 `z` 基础上叠加少量随平移增强的推近——`panBoost = max(smootherstep(c.t−pan·0.35, c.t+pan·0.65, t))`（多个连续点击取最大），`z_eff = min(3.2, z + 0.08 · panBoost)`。单次点击没有平移时与经典模式一致（v0.3.0 修复：旧版 `min(scale+0.08, z)` 实际恒等于 `z`，连续模式没有效果）。
    - `visibleRect`：`w=h=1/z`，`x=clamp(fx−w/2, 0, 1−w)`，`y` 同理。预览直接把源帧按 `vis` 归一化矩形绘制到内容框；导出先整数裁剪再 CatmullRom 缩放。
 5. **圆角与阴影**：导出用圆角矩形有向距离场（SDF）做抗锯齿裁剪；阴影 = 偏移后的同形状 SDF，`smoothstep` 衰减范围 `1.75·blur`。预览对应 CSS `box-shadow` / canvas 阴影。
 6. **玻璃描边**：沿内容边界 1px 内描 `rgba(255,255,255,0.10)`，线宽 `max(1, 0.0012·W)`。
 7. **点击涟漪**（`srcT` 基准，显示在内容框内并随圆角裁剪）：`dt = srcT − c.t ∈ [0, 0.72]`，`p = dt/0.72`，`ringR = (0.014 + 0.05·(1−(1−p)³))·unit`（`unit = w/srcAspect > h ? h : w/srcAspect`）；外环 `rgba(232,220,255, 0.85·(1−p)^1.4)`，线宽 `max(1.5, unit·0.0075)`；内圈柔光半径 `0.55·ringR`，`rgba(190,168,255, 0.14·alpha)`；中心星点半径 `0.011·unit`，`rgba(255,250,240, 0.95·alpha)`。点击坐标须落在当前可见矩形内。
 8. **字幕**（时间线时间基准）：进入 `smoothstep(start, start+0.18, T)`，退出 `1 − smoothstep(end−0.16, end, T)`，`offsetY = (1−enter)·0.012·H`；`fs = round(H·captionSize/100)`，副行 `0.68·fs`；`padX=0.55fs, padY=0.30fs, lineH1=1.22fs, lineH2=1.35fs`；底框宽 `min(0.92W, max(w1,w2)+2padX)`、高 `2padY+lineH1(+0.92·lineH2)`，圆角 `0.26fs`，底色 `rgba(9,7,18, captionBg/100)`，描边 `rgba(255,255,255,0.08)`；副行透明度 ×0.82；超宽时按比例缩小字号。
 
-**音轨**：导出仅支持单段顺序拼接的音频——每个 segment 用 `atrim=start:end,asetpts=PTS-STARTPTS` 后 `concat=n=N:v=0:a=1` 得到 `[aout]`，与视频共用 `-shortest`。
+**音轨**：每个 segment 用 `atrim=start:end,asetpts=PTS-STARTPTS,apad=whole_dur=<该段成片时长>` 后 `concat=n=N:v=0:a=1` 得到 `[aout]`，与视频共用 `-shortest`。`apad` 补齐解码尾帧可能少出的几毫秒，避免多段拼接时音画逐渐漂移；M4A 导出走同一组滤镜，因此也可取消。
 
 ## 6. 导出管线（Rust）
 
@@ -139,13 +143,17 @@ WGC (windows-capture 2.0.1, 自由线程)
 export_project(options)
  ├─ 仅音频（format="m4a"）→ ffmpeg -filter_complex atrim/concat -c:a aac → .m4a
  └─ 视频
-     ├─ 一次预计算：画布尺寸 / layout / 背景 RGB24 整幅 / 字体句柄
+     ├─ 一次预计算：画布尺寸 / layout / 背景+阴影合成底图 base（逐帧 clone，不再重画模糊）/ 字体句柄
+     ├─ timeline_offsets(segments, fps)：每段按「输出帧数 / fps」累计成片起点 out_offsets[i]
      ├─ 启动编码器 ffmpeg：rawvideo rgb24 stdin → libx264 → out.mp4（带音频滤镜输入 video.mp4）
-     ├─ 对每个 segment：
+     ├─ 对每个 segment i：
+     │    ├─ 段长 out_len = seg_out_frames(len, fps) = round(len · fps)
      │    ├─ Decoder：ffmpeg -ss (seg.start-0.4) -i video.mp4 -f rawvideo rgb24 pipe stdout
-     │    └─ 对每个输出帧 j：
-     │         srcT = min(seg.start + j/out_fps, seg.end)
+     │    └─ 对每个输出帧 j（0 ≤ j < out_len）：
+     │         localT = j / out_fps，srcT = min(seg.start + localT, seg.end)
+     │         timelineT = out_offsets[i] + localT        ← 成片时间，供字幕/涟漪定位
      │         targetIdx = floor(srcT · src_fps)；顺序丢帧直到对齐（高帧率输出复用当前帧）
+     │         源解码到 EOF 时回退到最后一帧（不再跳过该段），保证输出时长与音轨一致
      │         Composer::render(srcT, timelineT, frame) → RGB24 字节
      │         write_all 到编码器 stdin
      │         每 ~2% emit export:progress
@@ -155,12 +163,16 @@ export_project(options)
 
 - **字幕图层缓存**：每张字幕按其 `id` 渲成预乘 alpha 的 RGBA f32 图层（含底框与描边），逐帧按 `enter/exit/offsetY` 整层合成，避免每帧重复排版。
 - **字体**：`C:\Windows\Fonts\msyhbd.ttc`（主行）/ `msyh.ttc`（副行，回退 `simhei.ttf` / `simsun.ttc`），加载失败时跳过字幕但不中断导出。
-- **性能**：2 核环境下以 1080p 输出约 8–15 fps 合成速度（取决于源分辨率与字幕数）；预计算背景与布局，帧循环内仅做裁剪/缩放/局部混合。
+- **成片时间对齐**：v0.3.0 修复——旧版 `timelineT` 直接用源时间 `seg.start + j/fps`，剪掉片头或删除片段后字幕动画整体错位；现在统一用 `timeline_offsets` 的段起点 + 段内局部时间，与 `edit.ts` 的 `sourceToTimeline` 一致。
+- **性能**：2 核环境下以 1080p 输出约 8–15 fps 合成速度（取决于源分辨率与字幕数）；预计算背景+阴影底图 `base` 与布局，帧循环内只做裁剪 / 缩放 / 局部混合。
+- **原子写盘**：`save_project` 与 `import_video` 写 `project.json` 先写 `.tmp` 再 `rename`，写一半断电或崩溃不会破坏原工程。
 
 ## 7. 前端状态与撤销重做
 
 - `store/app.ts`：视图路由（home / record / editor）、弹窗、全局 Toast、FFmpeg 状态。
-- `store/editor.ts`：`project`、`t`、播放状态、选中对象；`mutate(draft => …)` 作为唯一修改入口，自动压入历史栈（上限 80 步），`undo()/redo()` 按快照恢复；`updateProject` 去抖后自动保存。
+- `store/editor.ts`：`project`、`t`、播放状态、选中对象与 `pickingFocus`（在预览画面拾取焦点模式）；`mutate(draft => …)` 作为唯一修改入口，自动压入历史栈（上限 80 步）；拖拽等连续手势用 `gesture` 标记合并为一步撤销，`endGesture()` 收尾；`undo()/redo()` 按快照恢复并用 `sanitizedSelection` 修正已失效的选中项；`updateProject` 去抖后自动保存。
+- **预览拾取焦点**：Monitor 的「拾取焦点」把画布点击按当前 `zoomAt(t)/visibleRect` 反算成源画面归一化坐标，直接写入点击记录，所见即所得。
+- **取色器**：`ColorPickerDialog` + `lib/color.ts`（HSV ↔ HEX、亮度计算，与 Android `ColorMath` 同算法），用于渐变起止色与字幕颜色；替代原生 `<input type="color">`。
 - `store/media.ts`：预览用的 `<video>` 元数据与当前帧抓取（`requestVideoFrameCallback` 优先）。
 - 浏览器直接打开时 `tauri.ts` 自动进入 **演示模式**：使用内置 `DEMO_PROJECT` 与 `public/demo/demo.webm`，无需后端也能体验完整编辑与模拟导出；在 Tauri WebView 里则调用真实命令。
 
@@ -181,3 +193,12 @@ export_project(options)
 1. **点击是最好的镜头语言**：把光标轨迹当剪辑素材，而不是事后手动打关键帧。——我们把它做成两种运镜风格 + 三档节奏预设，并在剪辑台可视化每一次运镜。
 2. **画布是一块「舞台」**：录屏内容放在带圆角、阴影与渐变背景的画布上，立刻有了发布质感。——我们用 Rust 离线 SDF 合成，支持 4K 与逐帧涟漪。
 3. **原始素材不动**：所有效果是参数化的、可撤销的。——StarVeil 的 `project.json` 完全独立于画面，录制原片与导入素材统一进同一模型。
+## 10. 自动化测试与 CI
+
+| 位置 | 内容 | 数量 |
+| --- | --- | --- |
+| `src/lib/__tests__/*.test.ts`（Vitest） | `color`（HEX/HSV 往返、亮度）、`edit`（修剪/扩回/删区间/移动字幕的涟漪语义）、`zoom`（会话、连续模式 panBoost）、`srt`（解析/序列化往返）、`format`（毫秒取整、`safeFileName`）、`presets`（校验、重名序号、容量上限）、`scene`（画布基准表、布局） | 55 项 |
+| `src-tauri/src/exporter.rs` `#[cfg(test)]` | `zoom_at`（恒等/单次/连续 boost）、`visible_rect`、`canvas_size` 基准表、`compute_layout`、`hex_rgb`、`build_audio_filter`（含 `apad`）、`timeline_offsets`（剪片头/多段）、段帧数取整 | 随 `cargo test --lib` |
+| `src-tauri/src/ffmpeg.rs` `#[cfg(test)]` | 探测输出解析（普通 / NTSC 分数帧率 / 无音频 / 错误与 NaN 时长 / 帧率范围校验） | 随 `cargo test --lib` |
+
+GitHub Actions `.github/workflows/build.yml` 在 `windows-latest` 上依次执行：`npm ci` → `npm test`（Vitest）→ `npm run build` → `cargo test --lib` → `npm run tauri build` → 上传 `starveil-desktop-windows-x64`（NSIS 安装包）。推 `v*` 标签时自动创建 Release 并附加安装包。

@@ -106,6 +106,13 @@ export const api = {
     return convertFileSrc(path);
   },
 
+  /** 工程文件夹里 project.json 的绝对路径；浏览器演示模式返回 null。 */
+  async projectFilePath(project: Project): Promise<string | null> {
+    if (!IS_TAURI) return null;
+    const dir = await dataDir();
+    return `${dir}/projects/${project.id}/project.json`.replace(/\\/g, "/");
+  },
+
   async startRecording(req: RecordRequest): Promise<{ projectId: string }> {
     if (!IS_TAURI) {
       await new Promise((r) => setTimeout(r, 350));

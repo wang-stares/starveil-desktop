@@ -68,8 +68,14 @@ jobs:
       - name: Install npm dependencies
         run: npm ci
 
+      - name: Frontend unit tests (Vitest)
+        run: npm test
+
       - name: Frontend type-check & build
         run: npm run build
+
+      - name: Rust unit tests
+        run: cargo test --manifest-path src-tauri/Cargo.toml --lib -- --nocapture
 
       - name: Build Tauri app & NSIS installer
         run: npm run tauri build

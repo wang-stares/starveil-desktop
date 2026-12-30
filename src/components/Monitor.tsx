@@ -1,13 +1,14 @@
 import { useEffect, useRef, useState } from "react";
-import { Maximize2, Pause, Play, Repeat, SkipBack, SkipForward, Volume2, VolumeX } from "lucide-react";
+import { Crosshair, Maximize2, Pause, Play, Repeat, SkipBack, SkipForward, Volume2, VolumeX } from "lucide-react";
 import { useEditor } from "../store/editor";
 import { useMedia } from "../store/media";
 import { api } from "../lib/tauri";
 import { renderStage } from "../lib/compose";
-import { ratioInfo } from "../lib/scene";
-import { clamp, timelineDuration, timelineToSource } from "../lib/zoom";
+import { computeLayout, newId, ratioInfo } from "../lib/scene";
+import { clamp, sourceToTimeline, timelineDuration, timelineToSource, visibleRect, zoomAt } from "../lib/zoom";
 import { generateThumbs, getCachedThumbs } from "../lib/thumbs";
 import { fmtTimecode } from "../lib/format";
+import { useApp } from "../store/app";
 
 const SPEEDS = [0.5, 1, 1.5, 2];
 
@@ -17,6 +18,8 @@ export function Monitor() {
   const t = useEditor((s) => s.t);
   const playing = useEditor((s) => s.playing);
   const speed = useEditor((s) => s.speed);
+  const picking = useEditor((s) => s.pickingFocus);
+  const toast = useApp((s) => s.toast);
 
   const videoRef = useRef<HTMLVideoElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
@@ -231,6 +234,45 @@ export function Monitor() {
     return () => cancelAnimationFrame(raf);
   }, [size.w, size.h, loop]);
 
+  /** 拾取焦点模式：在画面上点一下，按当前取景换算回源坐标，在当前时刻落一个聚焦点。 */
+  const pickFocus = (e: React.MouseEvent<HTMLCanvasElement>) => {
+    const st = useEditor.getState();
+    const p = st.project;
+    if (!p) return;
+    const rect = e.currentTarget.getBoundingClientRect();
+    const u = clamp((e.clientX - rect.left) / Math.max(1, rect.width), 0, 1);
+    const v = clamp((e.clientY - rect.top) / Math.max(1, rect.height), 0, 1);
+    const hit = timelineToSource(p.segments, st.t);
+    if (!hit) {
+      toast("当前播放头不在任何画面片段上", "warn");
+      return;
+    }
+    const srcAspect = p.asset.width / Math.max(1, p.asset.height);
+    const layout = computeLayout(rect.width, rect.height, p.scene, srcAspect);
+    const content = layout.content;
+    const nx = (u * rect.width - content.x) / Math.max(1, content.w);
+    const ny = (v * rect.height - content.y) / Math.max(1, content.h);
+    if (nx < 0 || nx > 1 || ny < 0 || ny > 1) {
+      toast("请点在画面内容区域内，圆角外的留白不算", "info");
+      return;
+    }
+    const sample = zoomAt(hit.sourceT, p.clicks, p.zoom);
+    const vis = visibleRect(sample);
+    const sx = clamp(vis.x + nx * vis.w, 0, 1);
+    const sy = clamp(vis.y + ny * vis.h, 0, 1);
+    st.setPlaying(false);
+    st.mutate((d) => {
+      d.clicks.push({ id: newId("clk"), t: hit.sourceT, x: sx, y: sy, button: "left", enabled: true });
+      d.clicks.sort((a, b) => a.t - b.t);
+    });
+    toast(
+      p.zoom.enabled
+        ? `已在 ${fmtTimecode(hit.sourceT)} 附近添加聚焦点（${Math.round(sx * 100)}% · ${Math.round(sy * 100)}%）`
+        : "已添加聚焦点；自动运镜关闭中，打开后就会推近",
+      "ok"
+    );
+  };
+
   const togglePlay = () => {
     const st = useEditor.getState();
     if (!st.playing && st.t >= total - 0.03) st.setT(0);
@@ -262,8 +304,18 @@ export function Monitor() {
           className="stage-shadow"
           style={{ width: size.w, height: size.h, background: `linear-gradient(${project.scene.bgAngle}deg, ${project.scene.bgFrom}, ${project.scene.bgTo})` }}
         >
-          <canvas ref={canvasRef} className="stage-canvas" style={{ width: size.w, height: size.h }} />
+          <canvas
+            ref={canvasRef}
+            className={`stage-canvas ${picking ? "is-picking" : ""}`}
+            style={{ width: size.w, height: size.h }}
+            onClick={picking ? pickFocus : undefined}
+          />
         </div>
+        {picking && (
+          <div className="stage-pick-hint">
+            <Crosshair size={13} /> 拾取焦点：在画面上点一下 · Esc 退出
+          </div>
+        )}
         <div className="stage-badges">
           <span className="stage-badge mono">{project.scene.ratio}</span>
           <span className="stage-badge">{fmtTimecode(t, project.asset.fps)}</span>
@@ -295,6 +347,19 @@ export function Monitor() {
           </button>
         </div>
         <div className="transport-right">
+          <button
+            type="button"
+            className={`pick-btn ${picking ? "is-active" : ""}`}
+            onClick={() => {
+              const next = !useEditor.getState().pickingFocus;
+              useEditor.getState().setPickingFocus(next);
+              toast(next ? "在预览画面上点一下，就在当前时刻落一个聚焦点" : "已退出拾取焦点", "info");
+            }}
+            title="在预览画面上点选聚焦点"
+          >
+            <Crosshair size={14} />
+            <span>{picking ? "正在拾取" : "拾取焦点"}</span>
+          </button>
           <button type="button" className={`speed-btn mono ${speed !== 1 ? "is-active" : ""}`} onClick={cycleSpeed} title="预览倍速">
             {speed}×
           </button>
@@ -325,19 +390,7 @@ export function Monitor() {
         {project.clicks
           .filter((c) => c.enabled)
           .map((c) => {
-            const hit = timelineToSource(project.segments, c.t);
-            const pos = hit ? ((timelineToSource(project.segments, c.t)?.sourceT ?? 0) / 1) : 0;
-            // 把点击的源时间映射到成片时间
-            let acc = 0;
-            let tl: number | null = null;
-            for (const seg of project.segments) {
-              const len = seg.end - seg.start;
-              if (c.t >= seg.start && c.t <= seg.end) {
-                tl = acc + (c.t - seg.start);
-                break;
-              }
-              acc += len;
-            }
+            const tl = sourceToTimeline(project, c.t);
             if (tl === null) return null;
             return <span key={c.id} className="scrub-tick" style={{ left: `${(tl / Math.max(total, 0.01)) * 100}%` }} />;
           })}

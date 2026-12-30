@@ -9,6 +9,7 @@ import {
   Info,
   Layers,
   MousePointer2,
+  Pencil,
   Play,
   Plus,
   Scissors,
@@ -27,7 +28,8 @@ import { fmtClock, fmtDate } from "../lib/format";
 import { ratioInfo, SCENE_PRESETS } from "../lib/scene";
 import { timelineDuration } from "../lib/zoom";
 import { BrandLockup, BrandMark } from "./Logo";
-import { Modal, ModalHeader } from "./ui";
+import { ConfirmDialog, Modal, ModalHeader } from "./ui";
+import { APP_VERSION } from "../lib/version";
 
 export function usePoster(project: Project) {
   const [poster, setPoster] = useState<string | null>(null);
@@ -49,10 +51,21 @@ export function usePoster(project: Project) {
   return poster;
 }
 
-function ProjectCard({ project, onOpen, onDelete }: { project: Project; onOpen: () => void; onDelete: () => void }) {
+function ProjectCard({
+  project,
+  onOpen,
+  onRename,
+  onDelete,
+}: {
+  project: Project;
+  onOpen: () => void;
+  onRename: () => void;
+  onDelete: () => void;
+}) {
   const poster = usePoster(project);
   const dur = timelineDuration(project);
   const stops = Math.max(0, project.segments.length - 1);
+  const isDemo = project.id === DEMO_PROJECT.id;
   return (
     <article className="project-card" onClick={onOpen}>
       <div className="project-cover">
@@ -72,10 +85,25 @@ function ProjectCard({ project, onOpen, onDelete }: { project: Project; onOpen: 
         <div className="project-cover-bottom">
           <span className="project-cover-dur mono">{fmtClock(dur)}</span>
           <div className="project-cover-actions">
+            {!isDemo && (
+              <button
+                type="button"
+                className="cover-del cover-rename"
+                aria-label="重命名项目"
+                title="重命名项目"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onRename();
+                }}
+              >
+                <Pencil size={14} />
+              </button>
+            )}
             <button
               type="button"
               className="cover-del"
               aria-label="删除项目"
+              title="删除项目"
               onClick={(e) => {
                 e.stopPropagation();
                 onDelete();
@@ -190,9 +218,12 @@ function HeroPreview() {
 }
 
 export function HomeView() {
-  const { projects, loading, ffmpeg, openProject, goRecord, goHome } = useApp();
+  const { projects, loading, ffmpeg, openProject, goRecord, goHome, refreshProjects } = useApp();
   const [modal, setModal] = useState<"guide" | "about" | "templates" | null>(null);
   const [importing, setImporting] = useState(false);
+  const [renaming, setRenaming] = useState<Project | null>(null);
+  const [renameDraft, setRenameDraft] = useState("");
+  const [deleting, setDeleting] = useState<Project | null>(null);
   const removeProject = useApp((s) => s.removeProject);
   const toast = useApp((s) => s.toast);
 
@@ -210,12 +241,39 @@ export function HomeView() {
     }
   };
 
-  const onDelete = async (p: Project) => {
+  const onDelete = (p: Project) => {
     if (p.id === DEMO_PROJECT.id) {
       toast("演示项目会一直留在这里陪你", "info");
       return;
     }
-    await removeProject(p.id);
+    setDeleting(p);
+  };
+
+  const confirmDelete = async () => {
+    if (!deleting) return;
+    const target = deleting;
+    setDeleting(null);
+    await removeProject(target.id);
+  };
+
+  const openRename = (p: Project) => {
+    setRenaming(p);
+    setRenameDraft(p.name);
+  };
+
+  const commitRename = async () => {
+    if (!renaming) return;
+    const name = renameDraft.trim().slice(0, 48);
+    const target = renaming;
+    setRenaming(null);
+    if (!name || name === target.name) return;
+    try {
+      await api.saveProject({ ...target, name });
+      await refreshProjects();
+      toast(`已改名为「${name}」`, "ok");
+    } catch (err) {
+      toast(`重命名失败：${String(err)}`, "warn");
+    }
   };
 
   const recent = projects.slice(0, 6);
@@ -255,7 +313,7 @@ export function HomeView() {
           </div>
           <div className="home-version">
             <span>StarVeil Desktop</span>
-            <span className="mono">v0.2.0</span>
+            <span className="mono">v{APP_VERSION}</span>
           </div>
         </div>
       </aside>
@@ -346,7 +404,13 @@ export function HomeView() {
           ) : (
             <div className="project-grid">
               {recent.map((p) => (
-                <ProjectCard key={p.id} project={p} onOpen={() => openProject(p)} onDelete={() => void onDelete(p)} />
+                <ProjectCard
+                  key={p.id}
+                  project={p}
+                  onOpen={() => openProject(p)}
+                  onRename={() => openRename(p)}
+                  onDelete={() => onDelete(p)}
+                />
               ))}
               <button type="button" className="project-new" onClick={goRecord}>
                 <span className="project-new-icon">
@@ -469,7 +533,7 @@ export function HomeView() {
             <BrandMark size={58} />
             <div>
               <div className="about-name">StarVeil <span className="about-cn">星幕</span></div>
-              <div className="about-ver mono">Desktop v0.2.0 · 启明星</div>
+              <div className="about-ver mono">Desktop v{APP_VERSION} · 启明星</div>
             </div>
           </div>
           <p className="about-p">
@@ -488,6 +552,42 @@ export function HomeView() {
           </div>
         </div>
       </Modal>
+
+      <Modal open={!!renaming} onClose={() => setRenaming(null)} width={430}>
+        <ModalHeader title="重命名项目" sub="只改显示名称，不影响画面、字幕与素材文件" onClose={() => setRenaming(null)} />
+        <div className="rename-body">
+          <input
+            className="field rename-input"
+            autoFocus
+            value={renameDraft}
+            maxLength={48}
+            placeholder="给这个项目起个名字"
+            onChange={(e) => setRenameDraft(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === "Enter") void commitRename();
+              if (e.key === "Escape") setRenaming(null);
+            }}
+          />
+          <div className="rename-actions">
+            <button type="button" className="btn btn-ghost" onClick={() => setRenaming(null)}>
+              取消
+            </button>
+            <button type="button" className="btn btn-primary" disabled={!renameDraft.trim()} onClick={() => void commitRename()}>
+              保存名称
+            </button>
+          </div>
+        </div>
+      </Modal>
+
+      <ConfirmDialog
+        open={!!deleting}
+        title={`删除项目「${deleting?.name ?? ""}」？`}
+        sub="这个项目的工程数据、字幕与录制的原片会一起从本机移除，删除后无法恢复。"
+        confirmLabel="删除项目"
+        danger
+        onCancel={() => setDeleting(null)}
+        onConfirm={() => void confirmDelete()}
+      />
     </div>
   );
 }

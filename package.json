@@ -1,7 +1,7 @@
 {
   "name": "starveil-desktop",
   "private": true,
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "星幕 StarVeil — 为 Windows 打造的自动运镜录屏与剪辑工作室",
   "type": "module",
   "scripts": {
@@ -9,7 +9,8 @@
     "build": "tsc --noEmit && vite build",
     "preview": "vite preview",
     "tauri": "tauri",
-    "check:rust": "cargo check --manifest-path src-tauri/Cargo.toml --target x86_64-pc-windows-msvc"
+    "check:rust": "cargo check --manifest-path src-tauri/Cargo.toml --target x86_64-pc-windows-msvc",
+    "test": "vitest run"
   },
   "dependencies": {
     "@tauri-apps/api": "^2.13.0",
@@ -26,6 +27,7 @@
     "@types/react-dom": "^18.3.5",
     "@vitejs/plugin-react": "^4.5.0",
     "typescript": "~5.8.3",
-    "vite": "^6.3.5"
+    "vite": "^6.3.5",
+    "vitest": "^2.1.9"
   }
 }

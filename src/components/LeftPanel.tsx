@@ -4,10 +4,12 @@ import {
   Captions as CaptionsIcon,
   Check,
   Clock3,
+  Crosshair,
   Download,
   FileUp,
   Film,
   Flag,
+  FolderOpen,
   Layers,
   MousePointer2,
   Plus,
@@ -23,9 +25,9 @@ import { useMedia } from "../store/media";
 import { useApp } from "../store/app";
 import { api } from "../lib/tauri";
 import { buildZoomSessions, clamp, sourceToTimeline, timelineDuration } from "../lib/zoom";
-import { fmtClock, fmtDuration, fmtTimecode } from "../lib/format";
+import { fmtClock, fmtDuration, fmtTimecode, safeFileName } from "../lib/format";
 import { ratioInfo, BACKGROUNDS, newId } from "../lib/scene";
-import { allPresets, loadUserPresets, saveUserPresets } from "../lib/presets";
+import { allPresets, isBuiltinPreset, loadUserPresets, makeUserPreset, MAX_USER_PRESETS, saveUserPresets } from "../lib/presets";
 import { parseSrt, toSrt } from "../lib/srt";
 import { Toggle } from "./ui";
 import type { ScenePreset } from "../lib/types";
@@ -205,8 +207,25 @@ function MediaPanel() {
           在时间线上按 <kbd className="kbd">S</kbd> 切开、<kbd className="kbd">D</kbd> 删除选中片段，字幕与标记会自动对齐。
         </span>
       </div>
-      <button type="button" className="btn btn-ghost btn-block" onClick={() => toast("素材重命名在顶部标题栏双击即可修改", "info")}>
-        <Film size={14} /> 导入更多素材将在后续版本开放
+      <button
+        type="button"
+        className="btn btn-ghost btn-block"
+        onClick={() => {
+          void (async () => {
+            const file = await api.projectFilePath(project);
+            if (!file) {
+              toast("浏览器演示模式没有本地工程文件夹，桌面端可以直接打开", "info");
+              return;
+            }
+            try {
+              await api.revealInFolder(file);
+            } catch (err) {
+              toast(`无法打开工程文件夹：${String(err)}`, "warn");
+            }
+          })();
+        }}
+      >
+        <FolderOpen size={14} /> 在文件夹中显示工程
       </button>
     </div>
   );
@@ -246,7 +265,7 @@ function CaptionsPanel() {
       return;
     }
     try {
-      const path = await api.pickSavePath(project.name.replace(/[\\/:*?"<>|]/g, "_") + " 字幕", "srt");
+      const path = await api.pickSavePath(`${safeFileName(project.name)} 字幕`, "srt");
       if (!path) return;
       await api.writeTextFile(path, toSrt(project.captions));
       toast("SRT 已导出", "ok");
@@ -330,9 +349,6 @@ function MotionPanel() {
   const addManual = () => {
     const p = useEditor.getState().project;
     if (!p) return;
-    const hit = p.segments.length
-      ? null
-      : null;
     let sourceT = p.segments[0]?.start ?? 0;
     const st = useEditor.getState();
     const total = timelineDuration(p);
@@ -357,7 +373,12 @@ function MotionPanel() {
       });
       d.clicks.sort((a, b) => a.t - b.t);
     });
-    toast("已在播放头添加一次居中缩放，可在「素材」里调整开关", "ok");
+    toast("已在播放头添加一次居中聚焦点，可在「素材」里调整开关", "ok");
+  };
+
+  const pickOnPreview = () => {
+    useEditor.getState().setPickingFocus(true);
+    toast("现在在预览画面上点一下，就会落在准确的位置", "info");
   };
 
   return (
@@ -425,9 +446,12 @@ function MotionPanel() {
           <em className="mono">{sessions.length}</em>
         </div>
         <button type="button" className="mini-btn" onClick={addManual}>
-          <Plus size={12} /> 手动缩放
+          <Plus size={12} /> 居中聚焦点
         </button>
       </div>
+      <button type="button" className="btn btn-ghost btn-block motion-pick-btn" onClick={pickOnPreview}>
+        <Crosshair size={14} /> 在预览画面上拾取焦点
+      </button>
 
       {sessions.length === 0 ? (
         <div className="panel-empty">
@@ -469,7 +493,7 @@ function MotionPanel() {
 
       <div className="panel-tip">
         <MousePointer2 size={13} />
-        <span>选中一次运镜后，右侧可调整倍率、停留、缓动，或删除这一次运镜。</span>
+        <span>选中一次运镜后，右侧可调整倍率、停留、缓动，或删除这一次运镜；拖时间线里的字幕条与画面片段手柄，也能直接改时长。</span>
       </div>
     </div>
   );
@@ -489,23 +513,23 @@ function ScenesPanel() {
   };
 
   const saveCurrent = () => {
-    const n = name.trim();
-    if (!n) {
-      toast("先给这个场景起个名字", "info");
+    const existing = loadUserPresets();
+    if (existing.length >= MAX_USER_PRESETS) {
+      toast(`最多保存 ${MAX_USER_PRESETS} 套自己的预设，先删掉一套再存`, "warn");
       return;
     }
-    const list = loadUserPresets();
-    list.push({ id: newId("pre"), name: n, scene: { ...project.scene } });
-    saveUserPresets(list);
+    const preset = makeUserPreset(name || "我的预设", project.scene, [...presets, ...existing]);
+    saveUserPresets([...existing, preset]);
     setPresets(allPresets());
     setName("");
-    toast(`已保存场景「${n}」`, "ok");
+    toast(`已存为预设「${preset.name}」`, "ok");
   };
 
-  const removePreset = (id: string) => {
-    const list = loadUserPresets().filter((p) => p.id !== id);
+  const removePreset = (preset: ScenePreset) => {
+    const list = loadUserPresets().filter((p) => p.id !== preset.id);
     saveUserPresets(list);
     setPresets(allPresets());
+    toast(`已删除预设「${preset.name}」`, "info");
   };
 
   const isActive = (preset: ScenePreset) => {
@@ -515,11 +539,13 @@ function ScenesPanel() {
       a.ratio === b.ratio &&
       a.bgFrom === b.bgFrom &&
       a.bgTo === b.bgTo &&
+      Math.abs(a.bgAngle - b.bgAngle) < 0.5 &&
       Math.abs(a.padding - b.padding) < 0.01 &&
       Math.abs(a.radius - b.radius) < 0.01 &&
       Math.abs(a.shadow - b.shadow) < 0.01
     );
   };
+  const userCount = presets.filter((p) => !isBuiltinPreset(p.id)).length;
 
   return (
     <div className="panel-scroll">
@@ -532,11 +558,13 @@ function ScenesPanel() {
         <div className="panel-section-title">
           <Layers size={14} />
           场景预设
+          <em className="mono">{presets.length}</em>
         </div>
+        <span className="panel-section-sub">我的预设 {userCount} / {MAX_USER_PRESETS}</span>
       </div>
       <div className="preset-grid">
         {presets.map((p) => {
-          const user = !["default", "midnight", "moon", "vertical", "square", "clean"].includes(p.id);
+          const user = !isBuiltinPreset(p.id);
           return (
             <div key={p.id} className={`preset-card ${isActive(p) ? "is-active" : ""}`}>
               <button type="button" className="preset-swatch" onClick={() => applyPreset(p)} title={`套用「${p.name}」`}>
@@ -563,7 +591,7 @@ function ScenesPanel() {
               <div className="preset-meta">
                 <span className="preset-name">{p.name}</span>
                 {user && (
-                  <button type="button" className="preset-del" onClick={() => removePreset(p.id)} aria-label="删除预设">
+                  <button type="button" className="preset-del" onClick={() => removePreset(p)} aria-label="删除预设" title={`删除预设「${p.name}」`}>
                     <Trash2 size={11} />
                   </button>
                 )}
@@ -579,9 +607,9 @@ function ScenesPanel() {
       <div className="save-preset">
         <input
           className="field"
-          placeholder="把当前外观存为预设…"
+          placeholder="把当前外观存为预设，例如「我的深蓝教程」…"
           value={name}
-          maxLength={16}
+          maxLength={14}
           onChange={(e) => setName(e.target.value)}
           onKeyDown={(e) => e.key === "Enter" && saveCurrent()}
         />
@@ -758,7 +786,7 @@ function AssistantPanel() {
           <strong>本地语音识别</strong>
           <span>Whisper 本机转写与双语翻译，离线也能自动打轴。</span>
         </div>
-        <div className="assistant-roadmap-note">路线图详见仓库 <code>docs/roadmap.md</code></div>
+        <div className="assistant-roadmap-note">完整计划见仓库 README 的 Roadmap，先把这件小事做到不半途而废。</div>
       </div>
 
       <div className="panel-tip">

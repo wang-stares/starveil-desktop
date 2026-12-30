@@ -1,7 +1,7 @@
 import { create } from "zustand";
 import type { Project } from "../lib/types";
 import { api } from "../lib/tauri";
-import { deleteSegment, splitProjectAt } from "../lib/edit";
+import { deleteSegment, splitProjectAt, trimSegmentAt } from "../lib/edit";
 import { buildZoomSessions, clamp, sourceToTimeline, timelineDuration, timelineToSource } from "../lib/zoom";
 import { newId } from "../lib/scene";
 import { useApp } from "./app";
@@ -23,11 +23,13 @@ interface EditorState {
   selectedZoomId: string | null;
   leftTab: LeftTab;
   inspectorFocus: InspectorFocus;
+  pickingFocus: boolean;
   revision: number;
   lastCoalesce: { key: string; time: number } | null;
 
   init: (p: Project) => void;
-  mutate: (fn: (draft: Project) => void, opts?: { history?: boolean; coalesce?: string }) => void;
+  mutate: (fn: (draft: Project) => void, opts?: { history?: boolean; coalesce?: string; gesture?: string }) => void;
+  endGesture: () => void;
   undo: () => void;
   redo: () => void;
   setT: (t: number, clampToDuration?: boolean) => void;
@@ -36,11 +38,13 @@ interface EditorState {
   setSpeed: (s: number) => void;
   setLeftTab: (tab: LeftTab) => void;
   setInspectorFocus: (focus: InspectorFocus) => void;
-  selectCaption: (id: string | null, focus?: boolean) => void;
+  setPickingFocus: (b: boolean) => void;
+  selectCaption: (id: string | null, focus?: boolean, seek?: boolean) => void;
   selectSegment: (id: string | null) => void;
   selectMarker: (id: string | null) => void;
   selectZoom: (id: string | null, focus?: boolean) => void;
   splitAtPlayhead: () => void;
+  trimSegment: (segmentId: string, edge: "left" | "right", timelineT: number, gesture?: string) => void;
   deleteSelection: () => void;
   addCaption: () => void;
   addMarker: () => void;
@@ -49,6 +53,24 @@ interface EditorState {
 }
 
 let saveTimer: number | undefined;
+/** 正在进行的拖拽手势（字幕拖动、片段修剪…）：同一手势内共享一步撤销。 */
+let gestureKey: string | null = null;
+
+/** 工程变化后修正失效的选中项，避免右侧面板对着已经不存在的字幕 / 片段编辑。 */
+function sanitizedSelection(project: Project, state: EditorState) {
+  const captions = new Set(project.captions.map((c) => c.id));
+  const segments = new Set(project.segments.map((s) => s.id));
+  const markers = new Set(project.markers.map((m) => m.id));
+  const sessions = buildZoomSessions(project.clicks, project.zoom);
+  const zooms = new Set(sessions.map((s) => s.id));
+  return {
+    selectedCaptionId: state.selectedCaptionId && captions.has(state.selectedCaptionId) ? state.selectedCaptionId : null,
+    selectedSegmentId:
+      state.selectedSegmentId && segments.has(state.selectedSegmentId) ? state.selectedSegmentId : project.segments[0]?.id ?? null,
+    selectedMarkerId: state.selectedMarkerId && markers.has(state.selectedMarkerId) ? state.selectedMarkerId : null,
+    selectedZoomId: state.selectedZoomId && zooms.has(state.selectedZoomId) ? state.selectedZoomId : null,
+  };
+}
 
 export const useEditor = create<EditorState>((set, get) => {
   const scheduleSave = (p: Project) => {
@@ -87,11 +109,13 @@ export const useEditor = create<EditorState>((set, get) => {
     selectedZoomId: null,
     leftTab: "media",
     inspectorFocus: "canvas",
+    pickingFocus: false,
     revision: 0,
     lastCoalesce: null,
 
     init(p) {
       window.clearTimeout(saveTimer);
+      gestureKey = null;
       set({
         project: p,
         past: [],
@@ -106,6 +130,7 @@ export const useEditor = create<EditorState>((set, get) => {
         selectedZoomId: null,
         leftTab: "media",
         inspectorFocus: "canvas",
+        pickingFocus: false,
         revision: get().revision + 1,
         lastCoalesce: null,
       });
@@ -125,16 +150,28 @@ export const useEditor = create<EditorState>((set, get) => {
       let lastCoalesce = state.lastCoalesce;
       const history = opts.history !== false;
       if (history) {
-        const now = performance.now();
-        const coalesced =
-          !!opts.coalesce && lastCoalesce?.key === opts.coalesce && now - lastCoalesce.time < 850;
-        if (!coalesced) {
-          past = [...state.past, structuredClone(cur) as Project].slice(-80);
+        if (opts.gesture) {
+          // 一次连续拖拽只记一步撤销，不受拖动时长影响
+          if (gestureKey !== opts.gesture) {
+            past = [...state.past, structuredClone(cur) as Project].slice(-80);
+            future = [];
+            gestureKey = opts.gesture;
+          }
+          lastCoalesce = null;
+        } else {
+          gestureKey = null;
+          const now = performance.now();
+          const coalesced =
+            !!opts.coalesce && lastCoalesce?.key === opts.coalesce && now - lastCoalesce.time < 850;
+          if (!coalesced) {
+            past = [...state.past, structuredClone(cur) as Project].slice(-80);
+          }
+          lastCoalesce = opts.coalesce ? { key: opts.coalesce, time: now } : null;
+          future = [];
         }
-        lastCoalesce = opts.coalesce ? { key: opts.coalesce, time: now } : null;
-        future = [];
       }
       const t = clamp(state.t, 0, dur);
+      const sel = sanitizedSelection(draft, state);
       set({
         project: draft,
         past,
@@ -143,13 +180,19 @@ export const useEditor = create<EditorState>((set, get) => {
         saved: false,
         t,
         revision: state.revision + 1,
+        ...sel,
       });
       scheduleSave(draft);
+    },
+
+    endGesture() {
+      gestureKey = null;
     },
 
     undo() {
       const s = get();
       if (!s.project || !s.past.length) return;
+      gestureKey = null;
       const prev = s.past[s.past.length - 1];
       const dur = timelineDuration(prev);
       set({
@@ -160,6 +203,7 @@ export const useEditor = create<EditorState>((set, get) => {
         saved: false,
         revision: s.revision + 1,
         lastCoalesce: null,
+        ...sanitizedSelection(prev, s),
       });
       scheduleSave(prev);
     },
@@ -167,6 +211,7 @@ export const useEditor = create<EditorState>((set, get) => {
     redo() {
       const s = get();
       if (!s.project || !s.future.length) return;
+      gestureKey = null;
       const next = s.future[0];
       const dur = timelineDuration(next);
       set({
@@ -177,6 +222,7 @@ export const useEditor = create<EditorState>((set, get) => {
         saved: false,
         revision: s.revision + 1,
         lastCoalesce: null,
+        ...sanitizedSelection(next, s),
       });
       scheduleSave(next);
     },
@@ -212,14 +258,21 @@ export const useEditor = create<EditorState>((set, get) => {
       set({ inspectorFocus: focus });
     },
 
-    selectCaption(id, focus = true) {
+    setPickingFocus(b) {
+      set({ pickingFocus: b, playing: false });
+    },
+
+    selectCaption(id, focus = true, seek = true) {
       selectExclusive({ selectedCaptionId: id });
-      if (id) {
+      if (id && seek) {
         const p = get().project;
         const cap = p?.captions.find((c) => c.id === id);
-        if (cap) get().setT(cap.start + 0.01);
+        if (cap) {
+          set({ playing: false });
+          get().setT(cap.start + 0.01);
+        }
       }
-      if (focus) set({ inspectorFocus: "captions" });
+      if (id && focus) set({ inspectorFocus: "captions" });
     },
 
     selectSegment(id) {
@@ -249,6 +302,29 @@ export const useEditor = create<EditorState>((set, get) => {
         d.segments = split.segments;
       });
       if (right) get().selectSegment(right.id);
+      useApp.getState().toast("已在播放头切开画面", "ok");
+    },
+
+    trimSegment(segmentId, edge, timelineT, gesture) {
+      const s = get();
+      const p = s.project;
+      if (!p) return;
+      // 旧片段起点 / 终点是改之前的值，trimSegmentAt 内部会同步平移字幕与标记
+      const seg = p.segments.find((x) => x.id === segmentId);
+      if (!seg) return;
+      s.mutate(
+        (d) => {
+          const target = d.segments.find((x) => x.id === segmentId);
+          if (!target) return;
+          target.start = seg.start;
+          target.end = seg.end;
+          const next = trimSegmentAt(d, segmentId, edge, timelineT);
+          d.segments = next.segments;
+          d.captions = next.captions;
+          d.markers = next.markers;
+        },
+        gesture ? { gesture } : undefined
+      );
     },
 
     deleteSelection() {

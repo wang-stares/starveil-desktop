@@ -207,3 +207,39 @@ export function Kbd({ children }: { children: React.ReactNode }) {
 export function ColorDot({ color, size = 18 }: { color: string; size?: number }) {
   return <span className="color-dot" style={{ width: size, height: size, background: color }} />;
 }
+export function ConfirmDialog({
+  open,
+  title,
+  sub,
+  confirmLabel = "确认",
+  cancelLabel = "取消",
+  danger = false,
+  onCancel,
+  onConfirm,
+}: {
+  open: boolean;
+  title: string;
+  sub?: string;
+  confirmLabel?: string;
+  cancelLabel?: string;
+  danger?: boolean;
+  onCancel: () => void;
+  onConfirm: () => void;
+}) {
+  return (
+    <Modal open={open} onClose={onCancel} width={430}>
+      <div className="confirm-body">
+        <div className="confirm-title">{title}</div>
+        {sub && <div className="confirm-sub">{sub}</div>}
+        <div className="confirm-actions">
+          <button type="button" className="btn btn-ghost" onClick={onCancel}>
+            {cancelLabel}
+          </button>
+          <button type="button" className={`btn ${danger ? "btn-danger" : "btn-primary"}`} onClick={onConfirm}>
+            {confirmLabel}
+          </button>
+        </div>
+      </div>
+    </Modal>
+  );
+}
