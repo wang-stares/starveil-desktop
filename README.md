@@ -164,7 +164,7 @@ Remove-Item ffmpeg.zip, ffmpeg-dist -Recurse -Force
 
 # 2. 构建 NSIS 安装包
 npm run tauri build
-# 产物：src-tauri/target/release/bundle/nsis/StarVeil_0.7.0_x64-setup.exe
+# 产物：src-tauri/target/release/bundle/nsis/StarVeil_0.7.1_x64-setup.exe
 ```
 
 也可以直接借助 CI：推送到 `main` 或手动触发 **Actions → Build Windows Installer**，构建完成后在 Artifacts 下载；打 `v*` 标签时会自动创建 GitHub Release 并附加安装包。
@@ -218,6 +218,11 @@ starveil-desktop/
 ---
 
 ## 更新记录
+
+- **v0.7.1 · 首页预览修复**：
+  - 修复首页右侧演示预览在 Windows 上可能一直黑屏的问题：自动播放被拦截时改为低频逐帧 seek，避免每帧重置 `currentTime` 导致画面无法解码
+  - 预览加静态海报兜底（`public/demo/demo-poster.jpg`）：视频还没就绪或加载失败时先显示演示画面，不再出现突兀的大块黑屏；视频可播放后再淡入实时合成画面
+  - 前端 70 项单测、构建与 CI 通过
 
 - **v0.7.0 · 首页精简**：
   - 移除首页底部的「星幕的拿手好戏」营销区块，创作台首页只保留主视觉与「继续创作」项目区

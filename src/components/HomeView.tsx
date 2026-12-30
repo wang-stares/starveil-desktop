@@ -137,6 +137,7 @@ function ProjectCard({
 function HeroPreview() {
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const videoRef = useRef<HTMLVideoElement>(null);
+  const [ready, setReady] = useState(false);
 
   useEffect(() => {
     const canvas = canvasRef.current;
@@ -147,6 +148,7 @@ function HeroPreview() {
     let raf = 0;
     let start = performance.now();
     let lastElapsed = -1;
+    let lastSeek = 0;
     const W = 1280;
     const H = 720;
     canvas.width = W;
@@ -157,11 +159,23 @@ function HeroPreview() {
       const t = 3.9 + elapsed; // 3.9s → 8.5s，覆盖两次点击
       if (video.readyState >= 2) {
         try {
-          if (elapsed < lastElapsed || video.paused) {
-            // 循环回绕或自动播放被拦截时，手动回到片段起点
+          const drift = Math.abs(video.currentTime - t);
+          const wrapped = elapsed < lastElapsed;
+          if (wrapped) {
+            // 循环回绕时回到片段起点
             video.currentTime = t;
-          } else if (Math.abs(video.currentTime - t) > 0.35) {
-            video.currentTime = t;
+            lastSeek = performance.now();
+          } else if (drift > 0.45) {
+            if (video.paused) {
+              // 自动播放被拦截时改为低频逐帧 seek，避免每帧重置 currentTime 导致画面一直黑屏
+              if (performance.now() - lastSeek > 180) {
+                video.currentTime = t;
+                lastSeek = performance.now();
+              }
+            } else if (drift > 1.0) {
+              video.currentTime = t;
+              lastSeek = performance.now();
+            }
           }
         } catch {
           /* noop */
@@ -171,6 +185,7 @@ function HeroPreview() {
       renderStage(ctx, W, H, video.readyState >= 2 ? video : null, DEMO_PROJECT, t, { emptyLabel: "" });
     };
     const onReady = () => {
+      setReady(true);
       start = performance.now();
       lastElapsed = -1;
       try {
@@ -204,7 +219,10 @@ function HeroPreview() {
             自动运镜
           </div>
         </div>
-        <canvas ref={canvasRef} className="hero-preview-canvas" />
+        <div className="hero-preview-stage">
+          <img className="hero-preview-poster" src="/demo/demo-poster.jpg" alt="" draggable={false} />
+          <canvas ref={canvasRef} className={`hero-preview-canvas${ready ? " is-ready" : ""}`} />
+        </div>
       </div>
       <video ref={videoRef} src="/demo/demo.webm" muted playsInline preload="auto" className="hidden-media" />
       <div className="hero-float-card">
