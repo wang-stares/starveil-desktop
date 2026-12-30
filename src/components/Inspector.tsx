@@ -1,6 +1,7 @@
 import { useMemo, useState } from "react";
 import {
   Captions as CaptionsIcon,
+  Image as ImageIcon,
   Layers,
   MousePointer2,
   Palette,
@@ -15,6 +16,8 @@ import { useEditor } from "../store/editor";
 import { BACKGROUNDS, DEFAULT_SCENE, FRAME_STYLES, RATIOS } from "../lib/scene";
 import { buildZoomSessions, sourceToTimeline, timelineDuration } from "../lib/zoom";
 import { fmtTimecode } from "../lib/format";
+import { api } from "../lib/tauri";
+import { useApp } from "../store/app";
 import { Segmented, Slider, Toggle } from "./ui";
 import { ColorPickerDialog } from "./ColorPickerDialog";
 import type { FrameStyle, Ratio } from "../lib/types";
@@ -48,8 +51,27 @@ function CanvasSection() {
   const project = useEditor((s) => s.project)!;
   const scene = project.scene;
   const [picker, setPicker] = useState<null | "from" | "to">(null);
+  const [bgBusy, setBgBusy] = useState(false);
+  const toast = useApp((s) => s.toast);
   const mutateScene = (fn: (d: typeof project.scene) => void, coalesce?: string) =>
     useEditor.getState().mutate((d) => fn(d.scene), { coalesce });
+
+  const chooseBackgroundImage = async () => {
+    if (bgBusy) return;
+    try {
+      const src = await api.pickImageFile();
+      if (!src) return;
+      setBgBusy(true);
+      const file = await api.importBackgroundImage(project.id, src);
+      if (!file) return;
+      mutateScene((d) => (d.bgImage = file));
+      toast("已更换背景图片，自动铺满画布", "ok");
+    } catch (e) {
+      toast(String(e), "warn");
+    } finally {
+      setBgBusy(false);
+    }
+  };
 
   return (
     <>
@@ -103,6 +125,7 @@ function CanvasSection() {
                     d.bgFrom = bg.from;
                     d.bgTo = bg.to;
                     d.bgAngle = bg.angle;
+                    d.bgImage = "";
                   })
                 }
               />
@@ -123,6 +146,24 @@ function CanvasSection() {
         </div>
         <Slider label="渐变角度" value={scene.bgAngle} min={0} max={360} step={1} unit="°" defaultValue={160}
           onChange={(v) => mutateScene((d) => (d.bgAngle = v), "bg-angle")} />
+        <div className="bg-image-row">
+          <div className="bg-image-copy">
+            <div className="switch-title"><ImageIcon size={13} /> 背景图片</div>
+            <div className="switch-sub">
+              {scene.bgImage ? "已使用自定义图片，自动铺满画布；选择渐变色可切回" : "可选：JPG / PNG，自动铺满画布并居中裁切"}
+            </div>
+          </div>
+          <div className="bg-image-actions">
+            {scene.bgImage && (
+              <button type="button" className="btn btn-ghost btn-sm" onClick={() => mutateScene((d) => (d.bgImage = ""))}>
+                清除
+              </button>
+            )}
+            <button type="button" className="btn btn-ghost btn-sm" disabled={bgBusy} onClick={() => void chooseBackgroundImage()}>
+              {bgBusy ? "导入中…" : scene.bgImage ? "更换图片" : "选择图片"}
+            </button>
+          </div>
+        </div>
       </Section>
 
       <Section icon={<SlidersHorizontal size={14} />} title="布局与边框" hint="双击滑杆复位">

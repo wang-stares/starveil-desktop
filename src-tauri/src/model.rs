@@ -115,6 +115,9 @@ pub struct Scene {
     pub bg_to: String,
     #[serde(default = "default_bg_angle")]
     pub bg_angle: f64,
+    /// 工程目录内的自定义背景图片文件名；空串时使用渐变背景。
+    #[serde(default)]
+    pub bg_image: String,
     #[serde(default = "default_padding")]
     pub padding: f64,
     #[serde(default = "default_radius")]
@@ -149,6 +152,7 @@ impl Default for Scene {
             bg_from: default_bg_from(),
             bg_to: default_bg_to(),
             bg_angle: default_bg_angle(),
+            bg_image: String::new(),
             padding: default_padding(),
             radius: default_radius(),
             shadow: default_shadow(),

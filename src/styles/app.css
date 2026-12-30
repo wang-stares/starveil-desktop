@@ -5504,3 +5504,21 @@ body {
   cursor: not-allowed;
   filter: grayscale(0.25);
 }
+
+.bg-image-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-top: 10px;
+  padding: 10px 11px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--panel-soft, #f8f9fc);
+}
+
+.bg-image-copy { min-width: 0; }
+.bg-image-copy .switch-title { display: flex; align-items: center; gap: 5px; }
+.bg-image-copy .switch-sub { margin-top: 2px; line-height: 1.45; }
+.bg-image-actions { display: flex; align-items: center; gap: 6px; flex-shrink: 0; }
+.bg-image-actions .btn-sm { height: 28px; padding: 0 10px; font-size: 12px; border-radius: 9px; }

@@ -24,8 +24,9 @@ beforeEach(() => {
 
 describe("user scene presets", () => {
   it("saves, reloads and combines with built-in presets", () => {
-    const p = makeUserPreset("我的深蓝", { ...DEFAULT_SCENE, bgFrom: "#112233" }, []);
+    const p = makeUserPreset("我的深蓝", { ...DEFAULT_SCENE, bgFrom: "#112233", bgImage: "background.jpg" }, []);
     expect(p.id.startsWith("upre_")).toBe(true);
+    expect(p.scene.bgImage).toBe("");
     saveUserPresets([p]);
     const loaded = loadUserPresets();
     expect(loaded).toHaveLength(1);

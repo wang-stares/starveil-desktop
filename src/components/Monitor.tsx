@@ -31,6 +31,7 @@ export function Monitor() {
   const [volume, setVolume] = useState(0.9);
   const [loop, setLoop] = useState(false);
   const [fullscreen, setFullscreen] = useState(false);
+  const [bgImage, setBgImage] = useState<HTMLImageElement | null>(null);
   const ratio = ratioInfo(project.scene.ratio);
   const total = timelineDuration(project);
 
@@ -59,6 +60,33 @@ export function Monitor() {
       alive = false;
     };
   }, [project.id, project.asset.file, project.asset.duration]);
+
+  // 自定义背景图片：从工程目录加载，加载完成后重绘预览
+  useEffect(() => {
+    let alive = true;
+    setBgImage(null);
+    const file = project.scene.bgImage;
+    if (!file) return;
+    void (async () => {
+      try {
+        const u = await api.projectBackgroundUrl(project, file);
+        if (!alive || !u) return;
+        const img = new Image();
+        img.onload = () => {
+          if (alive) setBgImage(img);
+        };
+        img.onerror = () => {
+          if (alive) setBgImage(null);
+        };
+        img.src = u;
+      } catch {
+        if (alive) setBgImage(null);
+      }
+    })();
+    return () => {
+      alive = false;
+    };
+  }, [project.id, project.scene.bgImage]);
 
   // 适配舞台尺寸
   useEffect(() => {
@@ -228,11 +256,12 @@ export function Monitor() {
       lastKey = key;
       renderStage(ctx, cw, ch, v && v.readyState >= 2 ? v : null, p, now.t, {
         selectedCaptionId: now.selectedCaptionId,
+        bgImage,
       });
     };
     loopFn();
     return () => cancelAnimationFrame(raf);
-  }, [size.w, size.h, loop]);
+  }, [size.w, size.h, loop, bgImage]);
 
   /** 拾取焦点模式：在画面上点一下，按当前取景换算回源坐标，在当前时刻落一个聚焦点。 */
   const pickFocus = (e: React.MouseEvent<HTMLCanvasElement>) => {

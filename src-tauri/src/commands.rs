@@ -118,6 +118,50 @@ pub async fn delete_project(app: AppHandle, id: String) -> Result<(), String> {
     .map_err(|e| format!("删除工程失败: {e}"))?
 }
 
+/// 把用户选择的背景图片（JPG / PNG）复制到工程目录，返回 project.json 里保存的相对文件名。
+#[tauri::command]
+pub async fn import_background_image(
+    app: AppHandle,
+    project_id: String,
+    src_path: String,
+) -> Result<String, String> {
+    if !valid_id(&project_id) {
+        return Err("工程 ID 不合法".into());
+    }
+    tauri::async_runtime::spawn_blocking(move || {
+        let src = PathBuf::from(&src_path);
+        if !src.is_file() {
+            return Err("找不到要使用的背景图片".into());
+        }
+        let ext = src
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("")
+            .to_lowercase();
+        let ext = match ext.as_str() {
+            "png" => "png",
+            "jpg" | "jpeg" => "jpg",
+            _ => return Err("背景图片仅支持 JPG / PNG".into()),
+        };
+        let dir = projects_root(&app)?.join(&project_id);
+        if !dir.is_dir() {
+            return Err("工程不存在".into());
+        }
+        // 清掉之前用过的背景图（可能是另一种扩展名）
+        for old in ["background.png", "background.jpg"] {
+            let p = dir.join(old);
+            if p.exists() {
+                let _ = std::fs::remove_file(p);
+            }
+        }
+        let file_name = format!("background.{ext}");
+        std::fs::copy(&src, dir.join(&file_name)).map_err(|e| format!("复制背景图片失败: {e}"))?;
+        Ok(file_name)
+    })
+    .await
+    .map_err(|e| format!("导入背景图片失败: {e}"))?
+}
+
 /// 把外部视频复制进工程目录，生成可直接剪辑的工程。
 #[tauri::command]
 pub async fn import_video(app: AppHandle, src_path: String) -> Result<Project, String> {

@@ -53,6 +53,7 @@ export const DEFAULT_SCENE: Scene = {
   bgFrom: "#22397D",
   bgTo: "#080D1F",
   bgAngle: 160,
+  bgImage: "",
   padding: 3.2,
   radius: 2.2,
   shadow: 45,

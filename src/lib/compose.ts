@@ -22,7 +22,19 @@ function roundRectPath(ctx: CanvasRenderingContext2D, x: number, y: number, w: n
   ctx.closePath();
 }
 
-function drawBackground(ctx: CanvasRenderingContext2D, W: number, H: number, project: Project) {
+function drawBackground(ctx: CanvasRenderingContext2D, W: number, H: number, project: Project, bgImage?: HTMLImageElement | null) {
+  if (bgImage && bgImage.naturalWidth > 0 && bgImage.naturalHeight > 0) {
+    // 自定义背景图：等比铺满画布（cover），居中裁切
+    const iw = bgImage.naturalWidth;
+    const ih = bgImage.naturalHeight;
+    const scale = Math.max(W / iw, H / ih);
+    const dw = iw * scale;
+    const dh = ih * scale;
+    ctx.fillStyle = "#0B0913";
+    ctx.fillRect(0, 0, W, H);
+    ctx.drawImage(bgImage, (W - dw) / 2, (H - dh) / 2, dw, dh);
+    return;
+  }
   const { bgFrom, bgTo, bgAngle } = project.scene;
   const rad = ((bgAngle - 90) * Math.PI) / 180;
   const dx = Math.cos(rad);
@@ -276,6 +288,7 @@ export interface RenderOptions {
   selectedCaptionId?: string | null;
   hideCaptions?: boolean;
   emptyLabel?: string;
+  bgImage?: HTMLImageElement | null;
 }
 
 /**
@@ -293,7 +306,7 @@ export function renderStage(
 ) {
   ctx.save();
   ctx.clearRect(0, 0, W, H);
-  drawBackground(ctx, W, H, project);
+  drawBackground(ctx, W, H, project, opts.bgImage);
 
   const src = sourceSize(source, project);
   const srcAspect = src.w / src.h;

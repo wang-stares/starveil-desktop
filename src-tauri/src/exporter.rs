@@ -276,7 +276,34 @@ fn hex_rgb(s: &str) -> [u8; 3] {
 
 /* ============================ 背景 ============================ */
 
-fn build_background(w: u32, h: u32, scene: &Scene) -> Vec<u8> {
+fn apply_background_image(out: &mut [u8], w: u32, h: u32, dir: &std::path::Path, file_name: &str) {
+    if file_name.trim().is_empty() {
+        return;
+    }
+    let path = dir.join(file_name);
+    let img = match image::open(&path) {
+        Ok(im) => im.to_rgb8(),
+        Err(_) => return,
+    };
+    let (iw, ih) = img.dimensions();
+    if iw == 0 || ih == 0 {
+        return;
+    }
+    // cover：等比铺满画布并居中裁切，与前端 drawBackground 的 cover 规则一致
+    let scale = (w as f64 / iw as f64).max(h as f64 / ih as f64);
+    let crop_w = ((w as f64 / scale).round() as u32).clamp(1, iw);
+    let crop_h = ((h as f64 / scale).round() as u32).clamp(1, ih);
+    let crop_x = (iw - crop_w) / 2;
+    let crop_y = (ih - crop_h) / 2;
+    let cropped = image::imageops::crop_imm(&img, crop_x, crop_y, crop_w, crop_h).to_image();
+    let resized = image::imageops::resize(&cropped, w, h, image::imageops::FilterType::Triangle);
+    let raw = resized.as_raw();
+    if raw.len() == out.len() {
+        out.copy_from_slice(raw);
+    }
+}
+
+fn build_background(w: u32, h: u32, scene: &Scene, dir: Option<&std::path::Path>) -> Vec<u8> {
     let (wf, hf) = (w as f64, h as f64);
     let c0 = hex_rgb(&scene.bg_from);
     let c1 = hex_rgb(&scene.bg_to);
@@ -326,6 +353,9 @@ fn build_background(w: u32, h: u32, scene: &Scene) -> Vec<u8> {
             out[i + 1] = g.round().clamp(0.0, 255.0) as u8;
             out[i + 2] = b.round().clamp(0.0, 255.0) as u8;
         }
+    }
+    if let Some(d) = dir {
+        apply_background_image(&mut out, w, h, d, &scene.bg_image);
     }
     out
 }
@@ -1222,7 +1252,7 @@ pub fn export_project(
     }
     let src_aspect = sw as f64 / sh.max(1) as f64;
     let layout = compute_layout(W, H, &project.scene, src_aspect);
-    let mut base = build_background(W, H, &project.scene);
+    let mut base = build_background(W, H, &project.scene, Some(&dir));
     draw_shadow(&mut base, W, H, &layout);
     draw_frame_back(&mut base, W, H, &layout);
     let mut composer = Composer {

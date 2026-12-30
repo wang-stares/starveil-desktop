@@ -195,6 +195,32 @@ export const api = {
     return typeof res === "string" ? res : null;
   },
 
+  async pickImageFile(): Promise<string | null> {
+    if (!IS_TAURI) return "demo-bg";
+    const { open } = await import("@tauri-apps/plugin-dialog");
+    const res = await open({
+      multiple: false,
+      filters: [{ name: "图片文件", extensions: ["png", "jpg", "jpeg"] }],
+    });
+    return typeof res === "string" ? res : null;
+  },
+
+  async importBackgroundImage(projectId: string, srcPath: string): Promise<string> {
+    if (!IS_TAURI) return "demo-bg";
+    return invoke<string>("import_background_image", { projectId, srcPath });
+  },
+
+  async projectBackgroundUrl(project: Project, file: string): Promise<string | null> {
+    if (!file) return null;
+    if (!IS_TAURI) {
+      const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="1600" height="900" viewBox="0 0 1600 900"><defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#14244d"/><stop offset="0.55" stop-color="#2f3f86"/><stop offset="1" stop-color="#0b1024"/></linearGradient><radialGradient id="s" cx="50%" cy="50%" r="50%"><stop offset="0" stop-color="#dbe7ff" stop-opacity="0.9"/><stop offset="1" stop-color="#dbe7ff" stop-opacity="0"/></radialGradient></defs><rect width="1600" height="900" fill="url(#g)"/><circle cx="1250" cy="180" r="280" fill="url(#s)" opacity="0.5"/><circle cx="230" cy="720" r="220" fill="url(#s)" opacity="0.35"/><g fill="#ffffff" opacity="0.7"><circle cx="180" cy="140" r="2"/><circle cx="420" cy="90" r="1.5"/><circle cx="700" cy="200" r="2.4"/><circle cx="930" cy="120" r="1.4"/><circle cx="1120" cy="300" r="2"/><circle cx="1410" cy="110" r="1.6"/><circle cx="1500" cy="420" r="2.2"/><circle cx="310" cy="420" r="1.6"/><circle cx="620" cy="520" r="1.2"/><circle cx="990" cy="620" r="2"/><circle cx="1330" cy="700" r="1.5"/></g></svg>`;
+      return `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}`;
+    }
+    const dir = await dataDir();
+    const path = `${dir}/projects/${project.id}/${file}`.replace(/\\/g, "/");
+    return convertFileSrc(path);
+  },
+
   async pickTextFile(ext: string[]): Promise<string | null> {
     if (!IS_TAURI) return null;
     const { open } = await import("@tauri-apps/plugin-dialog");

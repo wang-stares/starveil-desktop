@@ -26,6 +26,7 @@ pub fn run() {
             commands::save_project,
             commands::delete_project,
             commands::import_video,
+            commands::import_background_image,
             commands::start_recording,
             commands::pause_recording,
             commands::add_recording_marker,

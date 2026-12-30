@@ -16,7 +16,7 @@ function sanitizePreset(raw: unknown): ScenePreset | null {
   return {
     id: String(item.id),
     name: String(item.name).slice(0, 20),
-    scene: { ...DEFAULT_SCENE, ...(item.scene as Partial<Scene>) },
+    scene: { ...DEFAULT_SCENE, ...(item.scene as Partial<Scene>), bgImage: "" },
   };
 }
 
@@ -59,6 +59,6 @@ export function makeUserPreset(name: string, scene: Scene, existing: ScenePreset
   return {
     id: newId("upre"),
     name: candidate,
-    scene: { ...scene },
+    scene: { ...scene, bgImage: "" },
   };
 }

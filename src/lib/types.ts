@@ -45,6 +45,8 @@ export interface Scene {
   bgFrom: string;
   bgTo: string;
   bgAngle: number;
+  /** 自定义背景图片（工程目录内的相对文件名，如 background.png）；空串表示使用渐变背景。 */
+  bgImage: string;
   padding: number; // % of min canvas dimension
   radius: number; // % of content short side
   shadow: number; // 0..100

@@ -238,6 +238,7 @@ describe("normalizeProject", () => {
     expect(n.zoom.enabled).toBe(true);
     expect(n.zoom.easing).toBe("silky");
     expect(n.scene.frame).toBe("none");
+    expect(n.scene.bgImage).toBe("");
     expect(n.scene.vignette).toBe(0);
     expect(n.audioMute).toBe(false);
     // 反转 / 零长度的字幕会被丢弃
