@@ -97,3 +97,25 @@ describe("timeline <-> source mapping", () => {
     expect(sourceToTimeline({ segments }, 0)).toBeNull();
   });
 });
+
+
+describe("push zoom mode", () => {
+  it("advances from 1.0× to the chosen scale along the timeline without clicks", () => {
+    const st = style({ mode: "push", scale: 1.12 });
+    const clicks = [click("a", 1, 0.2, 0.2)];
+    expect(zoomAt(0, clicks, st, 0, 8).z).toBeCloseTo(1, 9);
+    // 中点 smoothstep(0.5) = 0.5 → 1.06×
+    expect(zoomAt(2, clicks, st, 4, 8).z).toBeCloseTo(1.06, 6);
+    const end = zoomAt(5, clicks, st, 8, 8);
+    expect(end.z).toBeCloseTo(1.12, 9);
+    expect(end.fx).toBe(0.5);
+    expect(end.fy).toBe(0.5);
+    // push 模式不生成点击运镜会话
+    expect(buildZoomSessions(clicks, st)).toHaveLength(0);
+  });
+
+  it("falls back to 1.0× when duration is unknown", () => {
+    const st = style({ mode: "push", scale: 1.12 });
+    expect(zoomAt(4, [], st).z).toBe(1);
+  });
+});

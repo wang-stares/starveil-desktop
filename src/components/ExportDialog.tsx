@@ -15,6 +15,7 @@ const PREFS_KEY = "starveil.exportPrefs";
 
 interface ExportPrefs {
   format?: "mp4" | "m4a";
+  codec?: "h264" | "hevc";
   height?: number;
   fps?: number;
   quality?: number;
@@ -42,6 +43,7 @@ export function ExportDialog({ open, onClose }: { open: boolean; onClose: () => 
   const project = useEditor((s) => s.project)!;
   const toast = useApp((s) => s.toast);
   const [format, setFormat] = useState<"mp4" | "m4a">("mp4");
+  const [codec, setCodec] = useState<"h264" | "hevc">("h264");
   const [height, setHeight] = useState(1080);
   const [fps, setFps] = useState(() => fpsFromAsset(project.asset.fps));
   const [quality, setQuality] = useState(18);
@@ -52,9 +54,12 @@ export function ExportDialog({ open, onClose }: { open: boolean; onClose: () => 
   const [cancelling, setCancelling] = useState(false);
   const [eta, setEta] = useState("");
   const startedAt = useRef(0);
+  /** 打开弹窗时先从 localStorage 读取偏好，避免挂载时用默认值把上次偏好覆盖掉。 */
+  const skipSave = useRef(false);
 
   useEffect(() => {
     if (open) {
+      skipSave.current = true;
       setStage("setup");
       setProgress({ percent: 0, stage: "" });
       setError("");
@@ -62,7 +67,8 @@ export function ExportDialog({ open, onClose }: { open: boolean; onClose: () => 
       setCancelling(false);
       setEta("");
       const prefs = loadPrefs();
-      setFormat(prefs.format === "m4a" ? "m4a" : "mp4");
+      setFormat(prefs.format === "m4a" && !project.audioMute ? "m4a" : "mp4");
+      setCodec(prefs.codec === "hevc" ? "hevc" : "h264");
       setHeight(prefs.height === 720 || prefs.height === 1080 || prefs.height === 2160 ? prefs.height : 1080);
       setFps(typeof prefs.fps === "number" ? clampFps(prefs.fps, fpsFromAsset(project.asset.fps)) : fpsFromAsset(project.asset.fps));
       setQuality([14, 18, 22, 26].includes(prefs.quality ?? -1) ? (prefs.quality as number) : 18);
@@ -70,24 +76,33 @@ export function ExportDialog({ open, onClose }: { open: boolean; onClose: () => 
   }, [open]);
 
   useEffect(() => {
+    if (!open) return;
+    if (skipSave.current) {
+      skipSave.current = false;
+      return;
+    }
     try {
-      localStorage.setItem(PREFS_KEY, JSON.stringify({ format, height, fps, quality }));
+      localStorage.setItem(PREFS_KEY, JSON.stringify({ format, codec, height, fps, quality }));
     } catch {
       /* 偏好保存失败不影响导出 */
     }
-  }, [format, height, fps, quality]);
+  }, [open, format, codec, height, fps, quality]);
 
   const dur = timelineDuration(project);
   const info = ratioInfo(project.scene.ratio);
   const size = useMemo(
-    () => estimateSize(project, { fps, height, quality, format }),
-    [project, fps, height, quality, format]
+    () => estimateSize(project, { fps, height, quality, format, codec }),
+    [project, fps, height, quality, format, codec]
   );
 
   const baseName = safeFileName(project.name);
 
   const start = async () => {
     try {
+      if (format === "m4a" && project.audioMute) {
+        toast("工程已静音原声，请先在画布面板关闭静音再导出 M4A", "warn");
+        return;
+      }
       const ext = format === "mp4" ? "mp4" : "m4a";
       const path = await api.pickSavePath(baseName, ext);
       if (!path) return;
@@ -99,6 +114,7 @@ export function ExportDialog({ open, onClose }: { open: boolean; onClose: () => 
       startedAt.current = Date.now();
       const options: ExportOptions = {
         format,
+        codec,
         fps: format === "mp4" ? fps : 0,
         height: format === "mp4" ? height : 0,
         quality,
@@ -209,18 +225,23 @@ export function ExportDialog({ open, onClose }: { open: boolean; onClose: () => 
                 <Film size={18} />
                 <div>
                   <strong>视频 · MP4</strong>
-                  <span>H.264 · AAC · 可直接发布</span>
+                  <span>{codec === "hevc" ? "HEVC (H.265) · AAC · 体积更小" : "H.264 · AAC · 可直接发布"}</span>
                 </div>
               </button>
               <button
                 type="button"
                 className={`export-format-card ${format === "m4a" ? "is-active" : ""}`}
-                onClick={() => setFormat("m4a")}
+                disabled={project.audioMute}
+                onClick={() => {
+                  if (project.audioMute) return;
+                  setFormat("m4a");
+                }}
+                title={project.audioMute ? "工程已静音原声，无法导出 M4A" : undefined}
               >
                 <AudioLines size={18} />
                 <div>
                   <strong>仅音频 · M4A</strong>
-                  <span>AAC 192 kbps · 保留剪辑</span>
+                  <span>{project.audioMute ? "已静音原声 · 不可导出" : "AAC 192 kbps · 保留剪辑"}</span>
                 </div>
               </button>
             </div>
@@ -248,6 +269,21 @@ export function ExportDialog({ open, onClose }: { open: boolean; onClose: () => 
                 </div>
                 <div className="export-field">
                   <div className="export-label">
+                    <span>视频编码</span>
+                    <em>{codec === "hevc" ? "H.265 · 体积更小" : "H.264 · 兼容性最好"}</em>
+                  </div>
+                  <Segmented
+                    full
+                    value={codec}
+                    onChange={(v) => setCodec(v as "h264" | "hevc")}
+                    options={[
+                      { value: "h264", label: "H.264" },
+                      { value: "hevc", label: "HEVC / H.265" },
+                    ]}
+                  />
+                </div>
+                <div className="export-field">
+                  <div className="export-label">
                     <span>画质</span>
                     <em>预计约 {fmtBytes(size)}</em>
                   </div>
@@ -266,7 +302,14 @@ export function ExportDialog({ open, onClose }: { open: boolean; onClose: () => 
               </>
             )}
 
-            {format === "m4a" && (
+            {format === "m4a" && project.audioMute && (
+              <div className="export-audio-note">
+                <AudioLines size={16} />
+                <span>当前工程已开启「静音原声」，无法导出 M4A。请到画布面板关闭静音后再试。</span>
+              </div>
+            )}
+
+            {format === "m4a" && !project.audioMute && (
               <div className="export-audio-note">
                 <AudioLines size={16} />
                 <span>仅导出成片音轨：自动应用时间线上的剪切，导出 48 kHz AAC 192 kbps 的 M4A 文件。</span>
@@ -294,7 +337,7 @@ export function ExportDialog({ open, onClose }: { open: boolean; onClose: () => 
           </div>
           <div className="progress-stage">{progress.stage || "准备导出"}</div>
           <div className="progress-name">
-            {project.name} · {format === "mp4" ? `${previewW}×${previewH} · ${fps} fps` : "M4A · AAC 192k"}
+            {project.name} · {format === "mp4" ? `${previewW}×${previewH} · ${fps} fps · ${codec === "hevc" ? "H.265" : "H.264"}` : "M4A · AAC 192k"}
             {eta && progress.percent < 100 ? ` · ${eta}` : ""}
           </div>
           <div className="progress-bar">
@@ -314,7 +357,7 @@ export function ExportDialog({ open, onClose }: { open: boolean; onClose: () => 
           <div className="done-title">成片已经准备好</div>
           <div className="done-path mono">{outPath}</div>
           <div className="done-meta mono">
-            {project.name} · {fmtClock(dur)} · {format === "mp4" ? `${previewW}×${previewH}` : "M4A"}
+            {project.name} · {fmtClock(dur)} · {format === "mp4" ? `${previewW}×${previewH} · ${codec === "hevc" ? "H.265" : "H.264"}` : "M4A"}
           </div>
           <div className="done-actions">
             <button type="button" className="btn btn-ghost" onClick={() => void api.revealInFolder(outPath)}>

@@ -31,7 +31,7 @@ export interface ZoomSession {
 
 /** 把相邻的点击合并成一次「运镜会话」：按住停留时间窗口内继续点击，镜头保持推近并平移焦点。 */
 export function buildZoomSessions(clicks: ClickEvent[], style: ZoomStyle): ZoomSession[] {
-  if (!style.enabled) return [];
+  if (!style.enabled || style.mode === "push") return [];
   const enabled = clicks.filter((c) => c.enabled).sort((a, b) => a.t - b.t);
   if (!enabled.length) return [];
   const e = EASING[style.easing] ?? EASING.silky;
@@ -73,9 +73,25 @@ export interface ZoomSample {
   fy: number;
 }
 
-/** 给定源时间，返回镜头倍率 z（1..scale）与焦点（0..1 源画面坐标）。 */
-export function zoomAt(t: number, clicks: ClickEvent[], style: ZoomStyle): ZoomSample {
+/**
+ * 给定源时间，返回镜头倍率 z（1..scale）与焦点（0..1 源画面坐标）。
+ * mode = "push" 时不依赖点击，按成片时间从 1.0× 缓慢推进到 scale，焦点保持画面中心。
+ */
+export function zoomAt(
+  t: number,
+  clicks: ClickEvent[],
+  style: ZoomStyle,
+  timelineT: number = t,
+  duration: number = 0
+): ZoomSample {
   if (!style.enabled) return { z: 1, fx: 0.5, fy: 0.5 };
+  if (style.mode === "push") {
+    if (duration <= 0.001) return { z: 1, fx: 0.5, fy: 0.5 };
+    const p = clamp(timelineT / duration, 0, 1);
+    const k = smootherstep(0, 1, p);
+    const peak = Math.max(1.02, style.scale);
+    return { z: 1 + (peak - 1) * k, fx: 0.5, fy: 0.5 };
+  }
   const e = EASING[style.easing] ?? EASING.silky;
   const sessions = buildZoomSessions(clicks, style);
   for (const s of sessions) {

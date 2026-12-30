@@ -12,12 +12,12 @@ import {
   Trash2,
 } from "lucide-react";
 import { useEditor } from "../store/editor";
-import { BACKGROUNDS, DEFAULT_SCENE, RATIOS } from "../lib/scene";
+import { BACKGROUNDS, DEFAULT_SCENE, FRAME_STYLES, RATIOS } from "../lib/scene";
 import { buildZoomSessions, sourceToTimeline, timelineDuration } from "../lib/zoom";
 import { fmtTimecode } from "../lib/format";
 import { Segmented, Slider, Toggle } from "./ui";
 import { ColorPickerDialog } from "./ColorPickerDialog";
-import type { Ratio } from "../lib/types";
+import type { FrameStyle, Ratio } from "../lib/types";
 
 function Section({
   icon,
@@ -64,6 +64,23 @@ function CanvasSection() {
             >
               <span className={`ratio-shape ${r.value >= 1 ? "is-wide" : "is-tall"}`} style={{ aspectRatio: `${r.value}` }} />
               <span className="mono">{r.id}</span>
+            </button>
+          ))}
+        </div>
+      </Section>
+
+      <Section icon={<Layers size={14} />} title="样机外框" hint={FRAME_STYLES.find((f) => f.id === scene.frame)?.label ?? "无外框"}>
+        <div className="frame-grid">
+          {FRAME_STYLES.map((f) => (
+            <button
+              key={f.id}
+              type="button"
+              title={f.label}
+              className={`frame-chip ${scene.frame === f.id ? "is-active" : ""}`}
+              onClick={() => mutateScene((d) => (d.frame = f.id as FrameStyle))}
+            >
+              <span className={`frame-mini frame-mini-${f.id}`} />
+              <span>{f.label.replace("样机", "").replace("色", "")}</span>
             </button>
           ))}
         </div>
@@ -124,6 +141,30 @@ function CanvasSection() {
         </div>
       </Section>
 
+      <Section icon={<Sparkles size={14} />} title="镜头质感" hint="全片统一">
+        <Slider label="暗角" value={scene.vignette} min={0} max={100} step={1} unit="%" defaultValue={0}
+          onChange={(v) => mutateScene((d) => (d.vignette = v), "vignette")} />
+        <Slider label="胶片颗粒" value={scene.grain} min={0} max={100} step={1} unit="%" defaultValue={0}
+          onChange={(v) => mutateScene((d) => (d.grain = v), "grain")} />
+        <Slider label="点击聚光" value={scene.spotlight} min={0} max={100} step={1} unit="%" defaultValue={0}
+          onChange={(v) => mutateScene((d) => (d.spotlight = v), "spotlight")} />
+        <p className="insp-desc">暗角与颗粒为整片增加镜头质感；点击聚光会在点击后短暂压暗四周，把视线聚到操作位置。</p>
+      </Section>
+
+      <Section icon={<SlidersHorizontal size={14} />} title="声音" hint={project.audioMute ? "已静音" : "保留原声"}>
+        <div className="switch-row">
+          <div>
+            <div className="switch-title">静音原声</div>
+            <div className="switch-sub">预览与导出都不使用原视频音轨</div>
+          </div>
+          <Toggle
+            checked={project.audioMute}
+            onChange={(v) => useEditor.getState().mutate((d) => (d.audioMute = v))}
+            label="静音原声"
+          />
+        </div>
+      </Section>
+
       {picker && (
         <ColorPickerDialog
           title={picker === "from" ? "渐变起始色" : "渐变结束色"}
@@ -168,41 +209,63 @@ function MotionSection() {
         <Segmented
           full
           value={zoom.mode}
-          onChange={(v) => mutateZoom((d) => (d.mode = v))}
+          onChange={(v) =>
+            mutateZoom((d) => {
+              const next = v as typeof d.mode;
+              d.mode = next;
+              if (next === "push") {
+                if (d.scale < 1.02 || d.scale > 1.8) d.scale = 1.12;
+              } else if (d.scale < 1.2) {
+                d.scale = 1.9;
+              }
+            })
+          }
           options={[
             { value: "classic", label: "经典" },
             { value: "flow", label: "连续" },
+            { value: "push", label: "缓慢推进" },
           ]}
         />
         <p className="insp-desc">
           {zoom.mode === "classic"
             ? "忠于点击的克制推近，焦点落在点击位置，适合大多数教程与演示。"
-            : "平移时保留一点额外推进，连续操作时镜头更贴近内容。"}
+            : zoom.mode === "flow"
+              ? "平移时保留一点额外推进，连续操作时镜头更贴近内容。"
+              : "不依赖点击：整片按成片时间从 1.0× 缓慢推进到设定倍率，焦点始终在画面中心。"}
         </p>
       </Section>
 
-      <Section icon={<SlidersHorizontal size={14} />} title="节奏">
-        <Slider label="推近倍率" value={zoom.scale} min={1.2} max={3} step={0.05} unit="×"
-          format={(v) => `${v.toFixed(2)}×`} defaultValue={1.9}
-          onChange={(v) => mutateZoom((d) => (d.scale = v), "zoom-scale")} />
-        <Slider label="停留时长" value={zoom.dwell} min={1} max={5} step={0.1} unit="s"
-          format={(v) => `${v.toFixed(1)} s`} defaultValue={2.4}
-          onChange={(v) => mutateZoom((d) => (d.dwell = v), "zoom-dwell")} />
-        <div className="insp-field">
-          <span className="slider-label">缓动</span>
-          <Segmented
-            full
-            size="sm"
-            value={zoom.easing}
-            onChange={(v) => mutateZoom((d) => (d.easing = v))}
-            options={[
-              { value: "silky", label: "丝滑" },
-              { value: "snappy", label: "迅捷" },
-              { value: "gentle", label: "柔和" },
-            ]}
-          />
-        </div>
-      </Section>
+      {zoom.mode === "push" ? (
+        <Section icon={<SlidersHorizontal size={14} />} title="缓慢推进幅度">
+          <Slider label="推进倍率" value={zoom.scale} min={1.02} max={1.8} step={0.01} unit="×"
+            format={(v) => `${v.toFixed(2)}×`} defaultValue={1.12}
+            onChange={(v) => mutateZoom((d) => (d.scale = v), "zoom-scale")} />
+          <p className="insp-desc">从片头 1.00× 平滑推进到片尾倍率，适合讲解、开箱和氛围感成片。</p>
+        </Section>
+      ) : (
+        <Section icon={<SlidersHorizontal size={14} />} title="节奏">
+          <Slider label="推近倍率" value={zoom.scale} min={1.2} max={3} step={0.05} unit="×"
+            format={(v) => `${v.toFixed(2)}×`} defaultValue={1.9}
+            onChange={(v) => mutateZoom((d) => (d.scale = v), "zoom-scale")} />
+          <Slider label="停留时长" value={zoom.dwell} min={1} max={5} step={0.1} unit="s"
+            format={(v) => `${v.toFixed(1)} s`} defaultValue={2.4}
+            onChange={(v) => mutateZoom((d) => (d.dwell = v), "zoom-dwell")} />
+          <div className="insp-field">
+            <span className="slider-label">缓动</span>
+            <Segmented
+              full
+              size="sm"
+              value={zoom.easing}
+              onChange={(v) => mutateZoom((d) => (d.easing = v))}
+              options={[
+                { value: "silky", label: "丝滑" },
+                { value: "snappy", label: "迅捷" },
+                { value: "gentle", label: "柔和" },
+              ]}
+            />
+          </div>
+        </Section>
+      )}
 
       <Section icon={<MousePointer2 size={14} />} title="选中的运镜">
         {selectedSession ? (
@@ -236,7 +299,11 @@ function MotionSection() {
         ) : (
           <div className="insp-empty">
             <MousePointer2 size={16} />
-            <span>在时间线或左侧「运镜」里选中一次运镜，可以单独查看或移除它。</span>
+            <span>
+              {zoom.mode === "push"
+                ? "缓慢推进模式不使用聚焦点，整片按时间平滑推近，无需逐个点击。"
+                : "在时间线或左侧「运镜」里选中一次运镜，可以单独查看或移除它。"}
+            </span>
           </div>
         )}
       </Section>

@@ -25,6 +25,9 @@ describe("time & size formatting", () => {
     expect(mp4).toBeGreaterThan(0);
     expect(m4a).toBeGreaterThan(0);
     expect(m4a).toBeLessThan(mp4);
+    const hevc = estimateSize(p, { fps: 30, height: 1080, quality: 18, format: "mp4", codec: "hevc" });
+    expect(hevc).toBeLessThan(mp4);
+    expect(hevc).toBeGreaterThan(0);
   });
 });
 

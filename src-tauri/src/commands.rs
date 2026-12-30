@@ -176,6 +176,7 @@ pub async fn import_video(app: AppHandle, src_path: String) -> Result<Project, S
             markers: vec![],
             scene: Scene::default(),
             zoom: ZoomStyle::default(),
+            audio_mute: false,
         };
         let json = serde_json::to_string_pretty(&project).map_err(|e| e.to_string())?;
         let target = dir.join("project.json");

@@ -457,6 +457,7 @@ pub fn stop_recording(app: &AppHandle, mut session: RecordingSession) -> Result<
         markers,
         scene: Scene::default(),
         zoom: ZoomStyle::default(),
+        audio_mute: false,
     };
 
     let json = serde_json::to_string_pretty(&project).map_err(|e| e.to_string())?;

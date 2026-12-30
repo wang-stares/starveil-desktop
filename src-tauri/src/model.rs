@@ -54,6 +54,12 @@ fn default_zoom_dwell() -> f64 {
 fn default_easing() -> String {
     "silky".into()
 }
+fn default_frame() -> String {
+    "none".into()
+}
+fn default_codec() -> String {
+    "h264".into()
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -125,6 +131,14 @@ pub struct Scene {
     pub caption_bottom: f64,
     #[serde(default = "default_caption_color")]
     pub caption_color: String,
+    #[serde(default = "default_frame")]
+    pub frame: String,
+    #[serde(default)]
+    pub vignette: f64,
+    #[serde(default)]
+    pub grain: f64,
+    #[serde(default)]
+    pub spotlight: f64,
 }
 
 impl Default for Scene {
@@ -143,6 +157,10 @@ impl Default for Scene {
             caption_bg: default_caption_bg(),
             caption_bottom: default_caption_bottom(),
             caption_color: default_caption_color(),
+            frame: default_frame(),
+            vignette: 0.0,
+            grain: 0.0,
+            spotlight: 0.0,
         }
     }
 }
@@ -210,12 +228,16 @@ pub struct Project {
     pub scene: Scene,
     #[serde(default)]
     pub zoom: ZoomStyle,
+    #[serde(default)]
+    pub audio_mute: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ExportOptions {
     pub format: String,
+    #[serde(default = "default_codec")]
+    pub codec: String,
     pub fps: u32,
     pub height: u32,
     pub quality: u32,

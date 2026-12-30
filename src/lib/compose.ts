@@ -1,6 +1,7 @@
 import type { Project } from "./types";
+import type { StageLayout } from "./scene";
 import { computeLayout, hexToRgba } from "./scene";
-import { clamp, smoothstep, timelineToSource, visibleRect, zoomAt } from "./zoom";
+import { clamp, smoothstep, timelineDuration, timelineToSource, visibleRect, zoomAt } from "./zoom";
 
 export type FrameSource = HTMLVideoElement | HTMLImageElement | HTMLCanvasElement | null;
 
@@ -50,6 +51,227 @@ function drawBackground(ctx: CanvasRenderingContext2D, W: number, H: number, pro
   ctx.fillRect(0, 0, W, H);
 }
 
+/* ------------------------------ 场景外框与镜头质感 ------------------------------ */
+
+function drawFrameBack(ctx: CanvasRenderingContext2D, layout: StageLayout, scene: Project["scene"]) {
+  const f = layout.frame;
+  if (f === "none") return;
+  const o = layout.outer;
+  const bar = layout.barHeight;
+  const light = f.endsWith("-light");
+  let body = "#111318";
+  if (f === "window-light") body = "#F2F4F9";
+  else if (f === "window-dark") body = "#1D202B";
+  else if (f === "browser-light") body = "#E9EDF5";
+  else if (f === "browser-dark") body = "#202431";
+  roundRectPath(ctx, o.x, o.y, o.w, o.h, layout.outerRadius);
+  ctx.fillStyle = body;
+  ctx.fill();
+  if (f === "phone" || f === "tablet") {
+    ctx.save();
+    roundRectPath(ctx, o.x + 0.5, o.y + 0.5, o.w - 1, o.h - 1, layout.outerRadius);
+    ctx.strokeStyle = "rgba(255,255,255,0.14)";
+    ctx.lineWidth = Math.max(1, layout.minSide * 0.002);
+    ctx.stroke();
+    ctx.restore();
+  }
+  if (bar > 0) {
+    const cy = o.y + bar * 0.5;
+    const dr = Math.max(2, layout.minSide * 0.0062);
+    const gap = Math.max(dr * 2.6, layout.minSide * 0.018);
+    const startX = o.x + bar * 0.62 + dr;
+    const dots = ["#FF5F57", "#FEBC2E", "#28C840"];
+    for (let i = 0; i < dots.length; i++) {
+      ctx.beginPath();
+      ctx.arc(startX + i * gap, cy, dr, 0, Math.PI * 2);
+      ctx.fillStyle = dots[i];
+      ctx.fill();
+      ctx.beginPath();
+      ctx.arc(startX + i * gap, cy, dr, 0, Math.PI * 2);
+      ctx.strokeStyle = "rgba(0,0,0,0.16)";
+      ctx.lineWidth = Math.max(0.6, layout.minSide * 0.0007);
+      ctx.stroke();
+    }
+    if (f.startsWith("browser")) {
+      const ax = o.x + o.w * 0.2;
+      const aw = o.w * 0.6;
+      const ah = bar * 0.56;
+      const ay = o.y + bar * 0.22;
+      roundRectPath(ctx, ax, ay, aw, ah, ah / 2);
+      ctx.fillStyle = light ? "#FFFFFF" : "#141722";
+      ctx.fill();
+      ctx.strokeStyle = light ? "rgba(20,30,50,0.10)" : "rgba(255,255,255,0.08)";
+      ctx.lineWidth = Math.max(1, layout.minSide * 0.001);
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.arc(ax + ah * 0.58, ay + ah / 2, ah * 0.13, 0, Math.PI * 2);
+      ctx.fillStyle = light ? "#A6B2C6" : "#5B667A";
+      ctx.fill();
+    }
+  }
+  if (f === "tablet") {
+    const c = layout.content;
+    const portrait = c.w <= c.h;
+    const cx = portrait ? c.x + c.w / 2 : c.x - layout.bezel / 2;
+    const cy = portrait ? c.y - layout.bezel / 2 : c.y + c.h / 2;
+    const cr = Math.max(1.5, layout.bezel * 0.3);
+    ctx.beginPath();
+    ctx.arc(cx, cy, cr, 0, Math.PI * 2);
+    ctx.fillStyle = "#262B38";
+    ctx.fill();
+    ctx.beginPath();
+    ctx.arc(cx, cy, cr * 0.45, 0, Math.PI * 2);
+    ctx.fillStyle = "#0C1220";
+    ctx.fill();
+  }
+  void scene;
+}
+
+function drawFrameFront(ctx: CanvasRenderingContext2D, layout: StageLayout) {
+  if (layout.frame !== "phone") return;
+  const c = layout.content;
+  const portrait = c.w <= c.h;
+  const margin = Math.min(c.w, c.h) * 0.02;
+  // 灵动岛（横屏时竖置在左侧）
+  let px: number, py: number, pw: number, ph: number;
+  if (portrait) {
+    pw = c.w * 0.25;
+    ph = Math.max(6, Math.min(c.w * 0.07, c.h * 0.045));
+    px = c.x + (c.w - pw) / 2;
+    py = c.y + margin;
+  } else {
+    ph = c.h * 0.25;
+    pw = Math.max(6, Math.min(c.h * 0.07, c.w * 0.045));
+    px = c.x + margin;
+    py = c.y + (c.h - ph) / 2;
+  }
+  roundRectPath(ctx, px, py, pw, ph, Math.min(pw, ph) / 2);
+  ctx.fillStyle = "#050608";
+  ctx.fill();
+  ctx.beginPath();
+  ctx.arc(px + pw - Math.min(pw, ph) * 0.62, py + ph / 2, Math.min(pw, ph) * 0.16, 0, Math.PI * 2);
+  ctx.fillStyle = "rgba(54, 72, 110, 0.5)";
+  ctx.fill();
+  // 底部 Home 指示条
+  const hh = Math.max(2, Math.min(c.w, c.h) * 0.005);
+  const hw = Math.min(c.w * 0.34, c.w - margin * 2);
+  const hx = c.x + (c.w - hw) / 2;
+  const hy = c.y + c.h - margin - hh;
+  roundRectPath(ctx, hx, hy, hw, hh, hh / 2);
+  ctx.fillStyle = "rgba(255,255,255,0.62)";
+  ctx.fill();
+}
+
+let noiseTile: HTMLCanvasElement | null = null;
+let noiseKey = "";
+function getNoiseTile(w: number, h: number): HTMLCanvasElement | null {
+  const tw = Math.max(64, Math.floor(w));
+  const th = Math.max(64, Math.floor(h));
+  const key = `${tw}x${th}`;
+  if (noiseTile && noiseKey === key) return noiseTile;
+  if (typeof document === "undefined") return null;
+  const tile = document.createElement("canvas");
+  tile.width = tw;
+  tile.height = th;
+  const nctx = tile.getContext("2d");
+  if (!nctx) return null;
+  const img = nctx.createImageData(tw, th);
+  for (let i = 0; i < img.data.length; i += 4) {
+    const v = 128 + (Math.random() * 2 - 1) * 48;
+    img.data[i] = v;
+    img.data[i + 1] = v;
+    img.data[i + 2] = v;
+    img.data[i + 3] = 255;
+  }
+  nctx.putImageData(img, 0, 0);
+  noiseTile = tile;
+  noiseKey = key;
+  return tile;
+}
+
+interface SpotInfo {
+  x: number;
+  y: number;
+  fade: number;
+}
+
+function activeSpotlight(srcT: number, clicks: Project["clicks"], vis: { x: number; y: number; w: number; h: number }): SpotInfo | null {
+  let best: { c: Project["clicks"][number]; dt: number } | null = null;
+  for (const c of clicks) {
+    if (!c.enabled) continue;
+    const dt = srcT - c.t;
+    if (dt < 0 || dt > 1.2) continue;
+    if (!best || c.t > best.c.t) best = { c, dt };
+  }
+  if (!best) return null;
+  const fade = smoothstep(0, 0.12, best.dt) * (1 - smoothstep(0.75, 1.2, best.dt));
+  if (fade <= 0.002) return null;
+  const nx = (best.c.x - vis.x) / Math.max(0.0001, vis.w);
+  const ny = (best.c.y - vis.y) / Math.max(0.0001, vis.h);
+  return { x: nx, y: ny, fade };
+}
+
+function drawContentEffects(
+  ctx: CanvasRenderingContext2D,
+  layout: StageLayout,
+  scene: Project["scene"],
+  clicks: Project["clicks"],
+  srcT: number,
+  vis: { x: number; y: number; w: number; h: number }
+) {
+  const { x, y, w, h } = layout.content;
+  const spot = (scene.spotlight ?? 0) > 0.5 ? activeSpotlight(srcT, clicks, vis) : null;
+  // 暗角：径向渐变压暗四角，边缘比中心更暗
+  if ((scene.vignette ?? 0) > 0.5) {
+    const maxA = (scene.vignette / 100) * 0.72;
+    const rMax = 0.5 * Math.hypot(w, h);
+    const cx = x + w / 2;
+    const cy = y + h / 2;
+    const grad = ctx.createRadialGradient(cx, cy, 0, cx, cy, rMax);
+    grad.addColorStop(0, "rgba(0,0,0,0)");
+    grad.addColorStop(0.247, "rgba(0,0,0,0)");
+    grad.addColorStop(0.5, `rgba(0,0,0,${maxA * 0.347})`);
+    grad.addColorStop(0.7, `rgba(0,0,0,${maxA * 0.8})`);
+    grad.addColorStop(0.885, `rgba(0,0,0,${maxA})`);
+    grad.addColorStop(1, `rgba(0,0,0,${maxA})`);
+    ctx.fillStyle = grad;
+    ctx.fillRect(x, y, w, h);
+  }
+  if (spot && (scene.spotlight ?? 0) > 0.5) {
+    const strength = (scene.spotlight / 100) * 0.68 * spot.fade;
+    const cx = x + spot.x * w;
+    const cy = y + spot.y * h;
+    const R = Math.min(w, h) * 0.34;
+    const grad = ctx.createRadialGradient(cx, cy, 0, cx, cy, R * 2.05);
+    grad.addColorStop(0, "rgba(0,0,0,0)");
+    grad.addColorStop(0.488, "rgba(0,0,0,0)");
+    grad.addColorStop(0.732, `rgba(0,0,0,${strength * 0.5})`);
+    grad.addColorStop(0.976, `rgba(0,0,0,${strength})`);
+    grad.addColorStop(1, `rgba(0,0,0,${strength})`);
+    ctx.fillStyle = grad;
+    ctx.fillRect(x, y, w, h);
+  }
+  // 胶片颗粒：叠一层细噪点，随播放头轻微移动
+  if ((scene.grain ?? 0) > 0.5) {
+    const tw = ctx.canvas.width;
+    const th = ctx.canvas.height;
+    const tile = getNoiseTile(tw, th);
+    if (tile) {
+      const pat = ctx.createPattern(tile, "repeat");
+      if (pat) {
+        ctx.save();
+        ctx.globalCompositeOperation = "overlay";
+        ctx.globalAlpha = clamp((scene.grain / 100) * 0.5, 0, 1);
+        const ox = Math.floor(srcT * 1000) % tw;
+        ctx.translate(ox, 0);
+        ctx.fillStyle = pat;
+        ctx.fillRect(x - ox, y, w, h);
+        ctx.restore();
+      }
+    }
+  }
+}
+
 export interface RenderOptions {
   selectedCaptionId?: string | null;
   hideCaptions?: boolean;
@@ -80,20 +302,24 @@ export function renderStage(
   const hit = timelineToSource(project.segments, timelineT);
   const srcT = hit ? hit.sourceT : 0;
 
-  // 阴影
+  // 阴影（落在样机 / 窗口外框上）
   if (project.scene.shadow > 0) {
+    const o = layout.outer;
     ctx.save();
     ctx.shadowColor = `rgba(2, 1, 8, ${layout.shadowAlpha})`;
     ctx.shadowBlur = layout.shadowBlur;
     ctx.shadowOffsetY = layout.shadowOffsetY;
     ctx.fillStyle = "#08060F";
-    roundRectPath(ctx, x, y, w, h, layout.radius);
+    roundRectPath(ctx, o.x, o.y, o.w, o.h, layout.outerRadius);
     ctx.fill();
     ctx.restore();
   }
 
+  // 样机 / 窗口 / 浏览器外框
+  drawFrameBack(ctx, layout, project.scene);
+
   // 画面
-  const sample = zoomAt(srcT, project.clicks, project.zoom);
+  const sample = zoomAt(srcT, project.clicks, project.zoom, timelineT, timelineDuration(project));
   const vis = visibleRect(sample);
   ctx.save();
   roundRectPath(ctx, x, y, w, h, layout.radius);
@@ -125,6 +351,7 @@ export function renderStage(
     ctx.textBaseline = "middle";
     ctx.fillText(opts.emptyLabel ?? "等待画面", W / 2, H / 2);
   }
+  drawContentEffects(ctx, layout, project.scene, project.clicks, srcT, vis);
   ctx.restore();
 
   // 圆角描边，模拟玻璃边缘
@@ -185,6 +412,9 @@ export function renderStage(
       drawCaption(ctx, W, H, cap.text, cap.text2, alpha, (1 - enter) * H * 0.012, project.scene);
     }
   }
+
+  // 手机灵动岛与 Home 指示条画在最上层
+  drawFrameFront(ctx, layout);
 
   ctx.restore();
 }

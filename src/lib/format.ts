@@ -53,11 +53,15 @@ export function safeFileName(name: string, fallback = "星幕成片", maxLen = 6
   return s;
 }
 
-export function estimateSize(project: { asset: { duration: number }; segments: { start: number; end: number }[] }, opts: { fps: number; height: number; quality: number; format: "mp4" | "m4a" }) {
+export function estimateSize(
+  project: { asset: { duration: number }; segments: { start: number; end: number }[] },
+  opts: { fps: number; height: number; quality: number; format: "mp4" | "m4a"; codec?: "h264" | "hevc" }
+) {
   const dur = project.segments.reduce((s, x) => s + (x.end - x.start), 0);
   if (opts.format === "m4a") return Math.round((dur * 192000) / 8);
   const baseBitrate = opts.height >= 2160 ? 26000000 : opts.height >= 1080 ? 8200000 : 3800000;
   const q = opts.quality <= 14 ? 1.5 : opts.quality <= 18 ? 1.15 : opts.quality <= 21 ? 0.9 : 0.62;
   const fpsScale = opts.fps > 30 ? 1.35 : 1;
-  return Math.round(((baseBitrate * q * fpsScale) / 8) * dur);
+  const codecScale = opts.codec === "hevc" ? 0.62 : 1;
+  return Math.round(((baseBitrate * q * fpsScale * codecScale) / 8) * dur);
 }

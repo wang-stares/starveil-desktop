@@ -27,6 +27,7 @@ export function normalizeProject(p: Project): Project {
     markers: (p.markers ?? []).map((m) => ({ ...m, t: clamp(Number.isFinite(m.t) ? m.t : 0, 0, total) })),
     scene: { ...DEFAULT_SCENE, ...(p.scene ?? {}) },
     zoom: { ...DEFAULT_ZOOM, ...(p.zoom ?? {}) },
+    audioMute: p.audioMute === true,
   };
 }
 

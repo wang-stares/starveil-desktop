@@ -1,4 +1,14 @@
-export type Ratio = "16:9" | "9:16" | "1:1" | "4:3" | "21:9";
+export type Ratio = "16:9" | "9:16" | "1:1" | "4:3" | "3:4" | "21:9" | "2.39:1" | "1:2.39";
+
+/** 场景样机外框：桌面窗口、浏览器窗口、手机或平板设备框。 */
+export type FrameStyle =
+  | "none"
+  | "window-light"
+  | "window-dark"
+  | "browser-light"
+  | "browser-dark"
+  | "phone"
+  | "tablet";
 
 export interface ClickEvent {
   id: string;
@@ -43,11 +53,15 @@ export interface Scene {
   captionBg: number; // 0..100 opacity
   captionBottom: number; // % from top
   captionColor: string;
+  frame: FrameStyle;
+  vignette: number; // 0..100 镜头暗角
+  grain: number; // 0..100 胶片颗粒
+  spotlight: number; // 0..100 点击聚光（点击后压暗周围）
 }
 
 export interface ZoomStyle {
   enabled: boolean;
-  mode: "classic" | "flow";
+  mode: "classic" | "flow" | "push";
   scale: number;
   dwell: number;
   easing: "silky" | "snappy" | "gentle";
@@ -74,6 +88,7 @@ export interface Project {
   markers: Marker[];
   scene: Scene;
   zoom: ZoomStyle;
+  audioMute: boolean;
 }
 
 export interface ScenePreset {
@@ -84,6 +99,7 @@ export interface ScenePreset {
 
 export interface ExportOptions {
   format: "mp4" | "m4a";
+  codec: "h264" | "hevc";
   fps: number;
   height: number;
   quality: number; // lower crf = better

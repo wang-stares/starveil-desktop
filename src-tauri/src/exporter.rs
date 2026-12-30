@@ -47,9 +47,19 @@ struct ZoomSample {
     fy: f64,
 }
 
-fn zoom_at(t: f64, clicks: &[ClickEvent], style: &ZoomStyle) -> ZoomSample {
+fn zoom_at_ext(t: f64, clicks: &[ClickEvent], style: &ZoomStyle, timeline_t: f64, duration: f64) -> ZoomSample {
     if !style.enabled {
         return ZoomSample { z: 1.0, fx: 0.5, fy: 0.5 };
+    }
+    // 缓慢推进：不依赖点击，按成片时间从 1.0× 推进到设定倍率，焦点保持在画面中心
+    if style.mode == "push" {
+        if duration <= 0.001 {
+            return ZoomSample { z: 1.0, fx: 0.5, fy: 0.5 };
+        }
+        let p = clamp(timeline_t / duration, 0.0, 1.0);
+        let k = smootherstep(0.0, 1.0, p);
+        let peak = style.scale.max(1.02);
+        return ZoomSample { z: 1.0 + (peak - 1.0) * k, fx: 0.5, fy: 0.5 };
     }
     let (zoom_in_d, zoom_out_d, pan_d) = easing_params(&style.easing);
     let mut enabled: Vec<&ClickEvent> = clicks.iter().filter(|c| c.enabled).collect();
@@ -112,6 +122,12 @@ fn zoom_at(t: f64, clicks: &[ClickEvent], style: &ZoomStyle) -> ZoomSample {
     ZoomSample { z: 1.0, fx: 0.5, fy: 0.5 }
 }
 
+/// 兼容旧调用与单元测试：不带时间线时长时 push 模式退回 1.0×。
+#[allow(dead_code)]
+fn zoom_at(t: f64, clicks: &[ClickEvent], style: &ZoomStyle) -> ZoomSample {
+    zoom_at_ext(t, clicks, style, t, 0.0)
+}
+
 fn visible_rect(s: ZoomSample) -> (f64, f64, f64, f64) {
     let w = 1.0 / s.z;
     let h = 1.0 / s.z;
@@ -127,7 +143,10 @@ fn canvas_size(ratio: &str, height: u32) -> (u32, u32) {
         "9:16" => (1080.0f64, 1920.0f64),
         "1:1" => (1080.0, 1080.0),
         "4:3" => (1440.0, 1080.0),
+        "3:4" => (1080.0, 1440.0),
         "21:9" => (2520.0, 1080.0),
+        "2.39:1" => (2580.0, 1080.0),
+        "1:2.39" => (1080.0, 2580.0),
         _ => (1920.0, 1080.0),
     };
     let k = height.max(240) as f64 / 1080.0;
@@ -156,6 +175,7 @@ fn timeline_offsets(segments: &[Segment], fps: f64) -> Vec<f64> {
     out
 }
 
+#[derive(Clone)]
 struct Layout {
     x: f64,
     y: f64,
@@ -165,6 +185,15 @@ struct Layout {
     shadow_blur: f64,
     shadow_offset_y: f64,
     shadow_alpha: f64,
+    outer_x: f64,
+    outer_y: f64,
+    outer_w: f64,
+    outer_h: f64,
+    outer_radius: f64,
+    frame: String,
+    bar_height: f64,
+    bezel: f64,
+    min_side: f64,
 }
 
 fn compute_layout(cw: u32, ch: u32, scene: &Scene, src_aspect: f64) -> Layout {
@@ -172,17 +201,46 @@ fn compute_layout(cw: u32, ch: u32, scene: &Scene, src_aspect: f64) -> Layout {
     let hf = ch as f64;
     let min_side = wf.min(hf);
     let pad = scene.padding / 100.0 * min_side;
-    let box_w = (wf - pad * 2.0).max(1.0);
-    let box_h = (hf - pad * 2.0).max(1.0);
+    let frame = scene.frame.as_str();
+    let is_window = frame == "window-light" || frame == "window-dark";
+    let is_browser = frame == "browser-light" || frame == "browser-dark";
+    let is_bar_frame = is_window || is_browser;
+    let is_phone = frame == "phone";
+    let is_tablet = frame == "tablet";
+    let bar_height = if is_bar_frame { min_side * 0.046 } else { 0.0 };
+    let bezel = if is_phone {
+        min_side * 0.024
+    } else if is_tablet {
+        min_side * 0.03
+    } else {
+        0.0
+    };
+    let inset_top = if is_bar_frame { bar_height } else { bezel };
+    let inset_side = if is_bar_frame { 0.0 } else { bezel };
+    let inset_bottom = if is_bar_frame { 0.0 } else { bezel };
+    let box_x = pad + inset_side;
+    let box_y = pad + inset_top;
+    let box_w = (wf - pad * 2.0 - inset_side * 2.0).max(1.0);
+    let box_h = (hf - pad * 2.0 - inset_top - inset_bottom).max(1.0);
     let mut c_w = box_w;
     let mut c_h = c_w / src_aspect.max(0.01);
     if c_h > box_h {
         c_h = box_h;
         c_w = c_h * src_aspect.max(0.01);
     }
-    let x = pad + (box_w - c_w) / 2.0;
-    let y = pad + (box_h - c_h) / 2.0;
+    let x = box_x + (box_w - c_w) / 2.0;
+    let y = box_y + (box_h - c_h) / 2.0;
     let radius = (scene.radius / 100.0) * c_w.min(c_h);
+    let (outer_x, outer_y, outer_w, outer_h, outer_radius) = if is_bar_frame {
+        let oh = c_h + bar_height;
+        (x, y - bar_height, c_w, oh, (radius + min_side * 0.006).min(c_w.min(oh) / 2.0))
+    } else if bezel > 0.0 {
+        let ow = c_w + bezel * 2.0;
+        let oh = c_h + bezel * 2.0;
+        (x - bezel, y - bezel, ow, oh, (radius + bezel * 1.6).min(ow.min(oh) / 2.0))
+    } else {
+        (x, y, c_w, c_h, radius)
+    };
     let strength = scene.shadow / 100.0;
     Layout {
         x,
@@ -193,6 +251,15 @@ fn compute_layout(cw: u32, ch: u32, scene: &Scene, src_aspect: f64) -> Layout {
         shadow_blur: strength * min_side * 0.075,
         shadow_offset_y: strength * min_side * 0.028,
         shadow_alpha: strength * 0.62,
+        outer_x,
+        outer_y,
+        outer_w,
+        outer_h,
+        outer_radius,
+        frame: scene.frame.clone(),
+        bar_height,
+        bezel,
+        min_side,
     }
 }
 
@@ -296,17 +363,17 @@ fn draw_shadow(canvas: &mut [u8], cw: u32, ch: u32, l: &Layout) {
     }
     let blur = l.shadow_blur.max(1.0);
     let ext = blur * 1.75;
-    let x0 = (l.x - ext).floor().max(0.0) as u32;
-    let x1 = ((l.x + l.w + ext).ceil()).min(cw as f64).max(0.0) as u32;
-    let y0 = (l.y + l.shadow_offset_y - ext).floor().max(0.0) as u32;
-    let y1 = ((l.y + l.h + l.shadow_offset_y + ext).ceil()).min(ch as f64).max(0.0) as u32;
+    let x0 = (l.outer_x - ext).floor().max(0.0) as u32;
+    let x1 = ((l.outer_x + l.outer_w + ext).ceil()).min(cw as f64).max(0.0) as u32;
+    let y0 = (l.outer_y + l.shadow_offset_y - ext).floor().max(0.0) as u32;
+    let y1 = ((l.outer_y + l.outer_h + l.shadow_offset_y + ext).ceil()).min(ch as f64).max(0.0) as u32;
     let ex = ext as f32;
     let (lx, ly, lw, lh, lr) = (
-        l.x as f32,
-        (l.y + l.shadow_offset_y) as f32,
-        l.w as f32,
-        l.h as f32,
-        l.radius as f32,
+        l.outer_x as f32,
+        (l.outer_y + l.shadow_offset_y) as f32,
+        l.outer_w as f32,
+        l.outer_h as f32,
+        l.outer_radius as f32,
     );
     let base_alpha = l.shadow_alpha as f32;
     for py in y0..y1 {
@@ -327,7 +394,64 @@ fn draw_shadow(canvas: &mut [u8], cw: u32, ch: u32, l: &Layout) {
     }
 }
 
+/// 在任意圆角矩形内裁剪绘制，回调返回 (r,g,b,a)。
+#[allow(clippy::too_many_arguments)]
+fn draw_rrect<F: Fn(f32, f32) -> (f32, f32, f32, f32)>(
+    canvas: &mut [u8],
+    cw: u32,
+    ch: u32,
+    rx: f32,
+    ry: f32,
+    rw: f32,
+    rh: f32,
+    rr: f32,
+    alpha_at: F,
+) {
+    let x0 = rx.floor().max(0.0) as u32;
+    let x1 = (rx + rw).ceil().min(cw as f32 - 1.0).max(0.0) as u32;
+    let y0 = ry.floor().max(0.0) as u32;
+    let y1 = (ry + rh).ceil().min(ch as f32 - 1.0).max(0.0) as u32;
+    for py in y0..=y1 {
+        let fy = py as f32 + 0.5;
+        let row = (py * cw) as usize * 3;
+        for px in x0..=x1 {
+            let fx = px as f32 + 0.5;
+            let clip = (0.5 - rrect_dist(fx, fy, rx, ry, rw, rh, rr)).clamp(0.0, 1.0);
+            if clip <= 0.0 {
+                continue;
+            }
+            let (r, g, b, a) = alpha_at(fx, fy);
+            if a > 0.001 {
+                blend_px(canvas, row + px as usize * 3, r, g, b, a * clip);
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_disc(canvas: &mut [u8], cw: u32, ch: u32, cx: f32, cy: f32, radius: f32, rgb: (f32, f32, f32), alpha: f32) {
+    let ext = radius + 1.0;
+    let x0 = (cx - ext).floor().max(0.0) as u32;
+    let x1 = (cx + ext).ceil().min(cw as f32 - 1.0).max(0.0) as u32;
+    let y0 = (cy - ext).floor().max(0.0) as u32;
+    let y1 = (cy + ext).ceil().min(ch as f32 - 1.0).max(0.0) as u32;
+    for py in y0..=y1 {
+        let fy = py as f32 + 0.5;
+        let row = (py * cw) as usize * 3;
+        for px in x0..=x1 {
+            let fx = px as f32 + 0.5;
+            let d = ((fx - cx).powi(2) + (fy - cy).powi(2)).sqrt();
+            let cov = (0.5 + radius - d).clamp(0.0, 1.0);
+            if cov > 0.0 {
+                blend_px(canvas, row + px as usize * 3, rgb.0, rgb.1, rgb.2, alpha * cov);
+            }
+        }
+    }
+}
+
 /// 在画面圆角矩形内裁剪绘制，回调返回 (r,g,b,a)。
+/// 在画面圆角矩形内裁剪绘制，回调返回 (r,g,b,a)。
+#[allow(clippy::too_many_arguments)]
 fn draw_clipped<F: Fn(f32, f32) -> (f32, f32, f32, f32)>(
     canvas: &mut [u8],
     cw: u32,
@@ -359,6 +483,122 @@ fn draw_clipped<F: Fn(f32, f32) -> (f32, f32, f32, f32)>(
             }
         }
     }
+}
+
+/* ============================ 场景外框 ============================ */
+
+#[inline]
+fn hash_noise(x: u32, y: u32, seed: i64) -> f32 {
+    let mut h = (x as u64)
+        .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        ^ (y as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9)
+        ^ (seed as u64).wrapping_mul(0x94D0_49BB_1331_11EB);
+    h ^= h >> 30;
+    h = h.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    h ^= h >> 27;
+    h = h.wrapping_mul(0x94D0_49BB_1331_11EB);
+    h ^= h >> 31;
+    ((h & 0xFFFF) as f32 / 32767.5) - 1.0
+}
+
+fn draw_frame_back(canvas: &mut [u8], cw: u32, ch: u32, l: &Layout) {
+    let f = l.frame.as_str();
+    if f == "none" {
+        return;
+    }
+    let body: (f32, f32, f32) = match f {
+        "window-light" => (242.0, 244.0, 249.0),
+        "window-dark" => (29.0, 32.0, 43.0),
+        "browser-light" => (233.0, 237.0, 245.0),
+        "browser-dark" => (32.0, 36.0, 49.0),
+        _ => (17.0, 19.0, 24.0),
+    };
+    let (ox, oy, ow, oh, orr) = (
+        l.outer_x as f32,
+        l.outer_y as f32,
+        l.outer_w as f32,
+        l.outer_h as f32,
+        l.outer_radius as f32,
+    );
+    draw_rrect(canvas, cw, ch, ox, oy, ow, oh, orr, |_, _| (body.0, body.1, body.2, 1.0));
+
+    if f == "phone" || f == "tablet" {
+        let stroke = ((l.min_side * 0.002) as f32).max(1.0);
+        draw_rrect(canvas, cw, ch, ox, oy, ow, oh, orr, |fx, fy| {
+            let d = rrect_dist(fx, fy, ox, oy, ow, oh, orr);
+            let band = (stroke * 0.5 + 0.5 - (d + stroke * 0.5).abs()).clamp(0.0, 1.0);
+            (255.0, 255.0, 255.0, 0.14 * band)
+        });
+    }
+
+    let bar = l.bar_height as f32;
+    if bar > 0.0 {
+        let cy = oy + bar * 0.5;
+        let dr = ((l.min_side as f32) * 0.0062).max(2.0);
+        let gap = (dr * 2.6).max((l.min_side as f32) * 0.018);
+        let start_x = ox + bar * 0.62 + dr;
+        let dots = [(255.0, 95.0, 87.0), (254.0, 188.0, 46.0), (40.0, 200.0, 64.0)];
+        let ring_w = ((l.min_side as f32) * 0.0007).max(0.6);
+        for (i, col) in dots.iter().enumerate() {
+            let cx = start_x + i as f32 * gap;
+            draw_disc(canvas, cw, ch, cx, cy, dr + ring_w, (0.0, 0.0, 0.0), 0.16);
+            draw_disc(canvas, cw, ch, cx, cy, dr, *col, 1.0);
+        }
+        if f.starts_with("browser") {
+            let light = f == "browser-light";
+            let ax = ox + ow * 0.2;
+            let aw = ow * 0.6;
+            let ah = bar * 0.56;
+            let ay = oy + bar * 0.22;
+            let fill = if light { (255.0, 255.0, 255.0) } else { (20.0, 23.0, 34.0) };
+            draw_rrect(canvas, cw, ch, ax, ay, aw, ah, ah * 0.5, |_, _| (fill.0, fill.1, fill.2, 1.0));
+            // 地址栏细描边
+            let sw = ((l.min_side * 0.001) as f32).max(1.0);
+            let edge = if light { (20.0, 30.0, 50.0, 0.10) } else { (255.0, 255.0, 255.0, 0.08) };
+            draw_rrect(canvas, cw, ch, ax, ay, aw, ah, ah * 0.5, |fx, fy| {
+                let d = rrect_dist(fx, fy, ax, ay, aw, ah, ah * 0.5);
+                let band = (sw * 0.5 + 0.5 - (d + sw * 0.5).abs()).clamp(0.0, 1.0);
+                (edge.0, edge.1, edge.2, edge.3 * band)
+            });
+            let dot = if light { (166.0, 178.0, 198.0) } else { (91.0, 102.0, 122.0) };
+            draw_disc(canvas, cw, ch, ax + ah * 0.58, ay + ah * 0.5, ah * 0.13, dot, 1.0);
+        }
+    }
+    if f == "tablet" {
+        let portrait = l.w <= l.h;
+        let cx = if portrait { l.x + l.w / 2.0 } else { l.x - l.bezel / 2.0 } as f32;
+        let cy = if portrait { l.y - l.bezel / 2.0 } else { l.y + l.h / 2.0 } as f32;
+        let cr = ((l.bezel as f32) * 0.3).max(1.5);
+        draw_disc(canvas, cw, ch, cx, cy, cr, (38.0, 43.0, 56.0), 1.0);
+        draw_disc(canvas, cw, ch, cx, cy, cr * 0.45, (12.0, 18.0, 32.0), 1.0);
+    }
+}
+
+fn draw_frame_front(canvas: &mut [u8], cw: u32, ch: u32, l: &Layout) {
+    if l.frame != "phone" {
+        return;
+    }
+    let (cxf, cyf, cwf, chf) = (l.x as f32, l.y as f32, l.w as f32, l.h as f32);
+    let portrait = l.w <= l.h;
+    let margin = cwf.min(chf) * 0.02;
+    let (px, py, pw, ph) = if portrait {
+        let pw = cwf * 0.25;
+        let ph = (cwf * 0.07).min(chf * 0.045).max(6.0);
+        (cxf + (cwf - pw) / 2.0, cyf + margin, pw, ph)
+    } else {
+        let ph = chf * 0.25;
+        let pw = (chf * 0.07).min(cwf * 0.045).max(6.0);
+        (cxf + margin, cyf + (chf - ph) / 2.0, pw, ph)
+    };
+    let pr = pw.min(ph) * 0.5;
+    draw_rrect(canvas, cw, ch, px, py, pw, ph, pr, |_, _| (5.0, 6.0, 8.0, 1.0));
+    let m = pw.min(ph);
+    draw_disc(canvas, cw, ch, px + pw - m * 0.62, py + ph * 0.5, m * 0.16, (54.0, 72.0, 110.0), 0.5);
+    let hh = (cwf.min(chf) * 0.005).max(2.0);
+    let hw = (cwf * 0.34).min(cwf - margin * 2.0);
+    let hx = cxf + (cwf - hw) / 2.0;
+    let hy = cyf + chf - margin - hh;
+    draw_rrect(canvas, cw, ch, hx, hy, hw, hh, hh * 0.5, |_, _| (255.0, 255.0, 255.0, 0.62));
 }
 
 /* ============================ 字幕 ============================ */
@@ -559,6 +799,7 @@ struct Composer {
     src_h: u32,
     fonts: FontSet,
     cap_cache: HashMap<String, CaptionLayer>,
+    duration: f64,
 }
 
 impl Composer {
@@ -575,8 +816,38 @@ impl Composer {
             (self.src_w.max(16), self.src_h.max(16))
         };
         let src_aspect = sw as f64 / sh.max(1) as f64;
-        let sample = zoom_at(src_t, &self.clicks, &self.zoom);
+        let sample = zoom_at_ext(src_t, &self.clicks, &self.zoom, timeline_t, self.duration);
         let (vx, vy, vw, vh) = visible_rect(sample);
+        let vig = clamp(self.scene.vignette / 100.0, 0.0, 1.0) * 0.72;
+        let grain = clamp(self.scene.grain / 100.0, 0.0, 1.0) as f32;
+        let spot_strength = clamp(self.scene.spotlight / 100.0, 0.0, 1.0);
+        let frame_seed = (timeline_t * 1000.0).round() as i64;
+        let mut spot: Option<(f32, f32, f64)> = None;
+        if spot_strength > 0.0 {
+            let mut best: Option<(&ClickEvent, f64)> = None;
+            for c in &self.clicks {
+                if !c.enabled {
+                    continue;
+                }
+                let dt = src_t - c.t;
+                if !(0.0..=1.2).contains(&dt) {
+                    continue;
+                }
+                if best.map_or(true, |(bc, _)| c.t > bc.t) {
+                    best = Some((c, dt));
+                }
+            }
+            if let Some((c, dt)) = best {
+                let fade = smoothstep(0.0, 0.12, dt) * (1.0 - smoothstep(0.75, 1.2, dt));
+                if fade > 0.002 {
+                    let nx = ((c.x - vx) / vw.max(1e-4)) as f32;
+                    let ny = ((c.y - vy) / vh.max(1e-4)) as f32;
+                    if (-0.25..=1.25).contains(&nx) && (-0.25..=1.25).contains(&ny) {
+                        spot = Some((nx, ny, fade));
+                    }
+                }
+            }
+        }
 
         if let Some(src) = src {
             if src.len() >= (sw * sh * 3) as usize {
@@ -618,15 +889,46 @@ impl Composer {
                         let cov = (0.5 - d).clamp(0.0, 1.0);
                         let si = ((row * out_w + col) * 3) as usize;
                         let di = ((cy as u32 * w + cx as u32) * 3) as usize;
+                        let mut rf = rbuf[si] as f32;
+                        let mut gf = rbuf[si + 1] as f32;
+                        let mut bf = rbuf[si + 2] as f32;
+                        if vig > 0.0 || grain > 0.0 || spot.is_some() {
+                            let mut mul = 1.0f32;
+                            if vig > 0.0 {
+                                let nx = ((fx - (lx + lwf * 0.5)) / (lwf * 0.5).max(1.0)) as f64;
+                                let ny = ((fy - (ly + lhf * 0.5)) / (lhf * 0.5).max(1.0)) as f64;
+                                let rr = (nx * nx + ny * ny).sqrt();
+                                let k = smoothstep(0.35, 1.25, rr) * vig * 0.72;
+                                mul *= (1.0 - k) as f32;
+                            }
+                            if let Some((snx, sny, sfade)) = spot {
+                                let sx = lx + snx * lwf;
+                                let sy = ly + sny * lhf;
+                                let dist = ((fx - sx).powi(2) + (fy - sy).powi(2)).sqrt() as f64;
+                                let radius = (lwf.min(lhf) * 0.34) as f64;
+                                let k = smoothstep(radius, radius * 2.0, dist) * spot_strength * 0.68 * sfade;
+                                mul *= (1.0 - k as f32).clamp(0.0, 1.0);
+                            }
+                            rf = (rf * mul).clamp(0.0, 255.0);
+                            gf = (gf * mul).clamp(0.0, 255.0);
+                            bf = (bf * mul).clamp(0.0, 255.0);
+                            if grain > 0.0 {
+                                let n = hash_noise(cx as u32, cy as u32, frame_seed);
+                                let delta = n * grain * 22.0;
+                                rf = (rf + delta).clamp(0.0, 255.0);
+                                gf = (gf + delta).clamp(0.0, 255.0);
+                                bf = (bf + delta).clamp(0.0, 255.0);
+                            }
+                        }
                         if cov >= 0.999 {
-                            canvas[di] = rbuf[si];
-                            canvas[di + 1] = rbuf[si + 1];
-                            canvas[di + 2] = rbuf[si + 2];
+                            canvas[di] = rf as u8;
+                            canvas[di + 1] = gf as u8;
+                            canvas[di + 2] = bf as u8;
                         } else {
                             let ia = 1.0 - cov;
-                            canvas[di] = (canvas[di] as f32 * ia + rbuf[si] as f32 * cov) as u8;
-                            canvas[di + 1] = (canvas[di + 1] as f32 * ia + rbuf[si + 1] as f32 * cov) as u8;
-                            canvas[di + 2] = (canvas[di + 2] as f32 * ia + rbuf[si + 2] as f32 * cov) as u8;
+                            canvas[di] = (canvas[di] as f32 * ia + rf * cov) as u8;
+                            canvas[di + 1] = (canvas[di + 1] as f32 * ia + gf * cov) as u8;
+                            canvas[di + 2] = (canvas[di + 2] as f32 * ia + bf * cov) as u8;
                         }
                     }
                 }
@@ -757,6 +1059,7 @@ impl Composer {
                 }
             }
         }
+        draw_frame_front(&mut canvas, w, h, l);
         canvas
     }
 }
@@ -849,6 +1152,9 @@ pub fn export_project(
 
     // ---------- 仅音频导出 ----------
     if options.format == "m4a" {
+        if project.audio_mute {
+            return Err("工程已静音原声，请先关闭「静音原声」再导出音频。".into());
+        }
         if !project.asset.has_audio {
             return Err("源视频没有音轨，无法只导出音频。".into());
         }
@@ -918,6 +1224,7 @@ pub fn export_project(
     let layout = compute_layout(W, H, &project.scene, src_aspect);
     let mut base = build_background(W, H, &project.scene);
     draw_shadow(&mut base, W, H, &layout);
+    draw_frame_back(&mut base, W, H, &layout);
     let mut composer = Composer {
         w: W,
         h: H,
@@ -931,9 +1238,10 @@ pub fn export_project(
         src_h: sh,
         fonts: FontSet::load(),
         cap_cache: HashMap::new(),
+        duration: total_frames as f64 / out_fps as f64,
     };
 
-    let has_audio = project.asset.has_audio;
+    let has_audio = project.asset.has_audio && !project.audio_mute;
     let audio_filter = if has_audio { build_audio_filter(project, 1) } else { None };
 
     // 启动编码器
@@ -951,10 +1259,19 @@ pub fn export_project(
     } else {
         enc.args(["-map", "0:v:0", "-an"]);
     }
-    enc.args([
-        "-c:v", "libx264", "-preset", "medium", "-crf", &options.quality.clamp(8, 42).to_string(),
-        "-pix_fmt", "yuv420p", "-movflags", "+faststart",
-    ])
+    let crf = options.quality.clamp(8, 42).to_string();
+    if options.codec == "hevc" {
+        enc.args([
+            "-c:v", "libx265", "-preset", "medium", "-crf", &crf, "-tag:v", "hvc1", "-x265-params",
+            "log-level=error", "-pix_fmt", "yuv420p", "-movflags", "+faststart",
+        ]);
+    } else {
+        enc.args([
+            "-c:v", "libx264", "-preset", "medium", "-crf", &crf, "-pix_fmt", "yuv420p",
+            "-movflags", "+faststart",
+        ]);
+    }
+    enc
     .arg(&out_path)
     .stdin(Stdio::piped())
     .stdout(Stdio::null())
@@ -1068,6 +1385,7 @@ mod tests {
             markers: vec![],
             scene: Scene::default(),
             zoom: ZoomStyle::default(),
+            audio_mute: false,
         }
     }
 
@@ -1109,6 +1427,45 @@ mod tests {
     }
 
     #[test]
+    fn push_mode_advances_with_timeline_and_ignores_clicks() {
+        let mut st = style("classic");
+        st.mode = "push".into();
+        st.scale = 1.12;
+        let clicks = [click("a", 1.0, 0.25, 0.75)];
+        let start = zoom_at_ext(0.0, &clicks, &st, 0.0, 8.0);
+        assert!((start.z - 1.0).abs() < 1e-9);
+        let mid = zoom_at_ext(4.0, &clicks, &st, 4.0, 8.0);
+        assert!((mid.z - 1.06).abs() < 1e-3, "mid z = {}", mid.z);
+        let end = zoom_at_ext(8.0, &clicks, &st, 8.0, 8.0);
+        assert!((end.z - 1.12).abs() < 1e-9);
+        assert!((end.fx - 0.5).abs() < 1e-9 && (end.fy - 0.5).abs() < 1e-9);
+        // 时长未知时退回 1.0×，不会突然跳到片尾倍率
+        let unknown = zoom_at(4.0, &clicks, &st);
+        assert!((unknown.z - 1.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn window_and_device_frames_expand_outer_rect_and_shrink_content() {
+        let mut scene = Scene::default();
+        let base = compute_layout(1920, 1080, &scene, 16.0 / 9.0);
+        scene.frame = "window-dark".into();
+        let win = compute_layout(1920, 1080, &scene, 16.0 / 9.0);
+        assert!(win.bar_height > 0.0);
+        assert!(win.h < base.h);
+        assert!(win.outer_y < win.y);
+        assert!((win.outer_h - (win.h + win.bar_height)).abs() < 1e-6);
+        assert!((win.outer_w - win.w).abs() < 1e-6);
+
+        scene.frame = "phone".into();
+        let phone = compute_layout(1920, 1080, &scene, 16.0 / 9.0);
+        assert!(phone.bezel > 0.0);
+        assert!(phone.w < base.w && phone.h < base.h);
+        assert!((phone.outer_x - (phone.x - phone.bezel)).abs() < 1e-6);
+        assert!((phone.outer_w - (phone.w + phone.bezel * 2.0)).abs() < 1e-6);
+        assert!((phone.outer_y - (phone.y - phone.bezel)).abs() < 1e-6);
+    }
+
+    #[test]
     fn visible_rect_clamps_focus_to_bounds() {
         let s = ZoomSample { z: 2.0, fx: 0.0, fy: 1.0 };
         let (x, y, w, h) = visible_rect(s);
@@ -1126,7 +1483,11 @@ mod tests {
         assert_eq!(canvas_size("1:1", 1080), (1080, 1080));
         assert_eq!(canvas_size("1:1", 720), (720, 720));
         assert_eq!(canvas_size("4:3", 720), (960, 720));
+        assert_eq!(canvas_size("3:4", 1080), (1080, 1440));
+        assert_eq!(canvas_size("3:4", 720), (720, 960));
         assert_eq!(canvas_size("21:9", 1080), (2520, 1080));
+        assert_eq!(canvas_size("2.39:1", 1080), (2580, 1080));
+        assert_eq!(canvas_size("1:2.39", 1080), (1080, 2580));
         assert_eq!(canvas_size("16:9", 2160), (3840, 2160));
         assert_eq!(canvas_size("9:16", 2160), (2160, 3840));
         assert_eq!(canvas_size("未知比例", 1080), (1920, 1080));

@@ -87,8 +87,8 @@ export function Monitor() {
     const v = videoRef.current;
     if (!v) return;
     v.volume = volume;
-    v.muted = muted;
-  }, [volume, muted, url]);
+    v.muted = muted || project.audioMute;
+  }, [volume, muted, url, project.audioMute]);
 
   useEffect(() => {
     const v = videoRef.current;
@@ -256,7 +256,7 @@ export function Monitor() {
       toast("请点在画面内容区域内，圆角外的留白不算", "info");
       return;
     }
-    const sample = zoomAt(hit.sourceT, p.clicks, p.zoom);
+    const sample = zoomAt(hit.sourceT, p.clicks, p.zoom, st.t, timelineDuration(p));
     const vis = visibleRect(sample);
     const sx = clamp(vis.x + nx * vis.w, 0, 1);
     const sy = clamp(vis.y + ny * vis.h, 0, 1);
@@ -351,6 +351,10 @@ export function Monitor() {
             type="button"
             className={`pick-btn ${picking ? "is-active" : ""}`}
             onClick={() => {
+              if (!picking && project.zoom.mode === "push") {
+                toast("当前是「缓慢推进」模式，不按点击聚焦；切成经典或连续再拾取焦点", "info");
+                return;
+              }
               const next = !useEditor.getState().pickingFocus;
               useEditor.getState().setPickingFocus(next);
               toast(next ? "在预览画面上点一下，就在当前时刻落一个聚焦点" : "已退出拾取焦点", "info");
@@ -400,7 +404,7 @@ export function Monitor() {
         ref={videoRef}
         src={url ?? undefined}
         className="hidden-media"
-        muted={muted}
+        muted={muted || project.audioMute}
         playsInline
         preload="auto"
         onLoadedMetadata={(e) => {
