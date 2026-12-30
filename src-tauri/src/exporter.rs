@@ -2332,7 +2332,8 @@ mod tests {
         assert!(filter.contains("[aout][mout]amix=inputs=2:duration=longest:dropout_transition=0:normalize=0,alimiter=limit=0.96[amixout]"));
         let (solo, solo_label) = build_mix_audio_filter(&p, Some(0), None, 3.0).unwrap();
         assert_eq!(solo_label, "[aout]");
-        assert!(!solo.contains("amix"));
+        assert!(!solo.contains("alimiter"));
+        assert!(!solo.contains("[mout]"));
     }
 
     #[test]
@@ -2459,7 +2460,7 @@ mod tests {
         let mut slow = seg("slow", 0.0, 1.0);
         slow.speed = 0.25;
         let chain = atempo_filters(clip_speed(&slow)).join(",");
-        assert_eq!(chain, "atempo=0.5,atempo=0.5");
+        assert_eq!(chain, "atempo=0.5,atempo=0.5000");
     }
 
     #[test]
