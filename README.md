@@ -164,7 +164,7 @@ Remove-Item ffmpeg.zip, ffmpeg-dist -Recurse -Force
 
 # 2. 构建 NSIS 安装包
 npm run tauri build
-# 产物：src-tauri/target/release/bundle/nsis/StarVeil_0.6.0_x64-setup.exe
+# 产物：src-tauri/target/release/bundle/nsis/StarVeil_0.7.0_x64-setup.exe
 ```
 
 也可以直接借助 CI：推送到 `main` 或手动触发 **Actions → Build Windows Installer**，构建完成后在 Artifacts 下载；打 `v*` 标签时会自动创建 GitHub Release 并附加安装包。
@@ -218,6 +218,11 @@ starveil-desktop/
 ---
 
 ## 更新记录
+
+- **v0.7.0 · 首页精简**：
+  - 移除首页底部的「星幕的拿手好戏」营销区块，创作台首页只保留主视觉与「继续创作」项目区
+  - 四张能力卡移到「关于星幕」弹窗（2×2 紧凑排版，可滚动），内容不丢
+  - 补充「关于」弹窗滚动样式；前端 70 项单测、构建与 CI 通过
 
 - **v0.6.0 · 自定义背景图片**：
   - 画布面板新增「背景图片」：选择 JPG / PNG 复制进工程目录，预览与 Rust 导出统一按 `cover` 铺满画布并居中裁切；支持更换、清除，点渐变色可切回渐变

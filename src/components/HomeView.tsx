@@ -476,44 +476,6 @@ export function HomeView() {
           )}
         </section>
 
-        <section className="home-section">
-          <div className="section-head">
-            <div>
-              <h2>星幕的拿手好戏</h2>
-              <p>把 DogSC 的自动运镜、场景预设与多轨剪辑，带到 Windows 和你的工作流里。</p>
-            </div>
-          </div>
-          <div className="feature-grid">
-            {[
-              {
-                icon: <MousePointer2 size={18} />,
-                title: "点击成轨",
-                desc: "全局记录鼠标点击，自动生成推近、停留、平移与回落，按住缓动慢慢看。",
-              },
-              {
-                icon: <Scissors size={18} />,
-                title: "口误即剪",
-                desc: "S 切开、D 删除、Q/W 修剪到播放头，多段剪辑自动接上并同步字幕。",
-              },
-              {
-                icon: <Captions size={18} />,
-                title: "双语字幕",
-                desc: "在画布上看最终样式，支持第二语言、SRT 导入导出与烧录导出。",
-              },
-              {
-                icon: <Layers size={18} />,
-                title: "一块星幕，多种比例",
-                desc: "背景、边距、圆角、阴影与比例都能存成场景预设，竖屏方形一键切换。",
-              },
-            ].map((f) => (
-              <div className="feature-card" key={f.title}>
-                <div className="feature-icon">{f.icon}</div>
-                <div className="feature-title">{f.title}</div>
-                <div className="feature-desc">{f.desc}</div>
-              </div>
-            ))}
-          </div>
-        </section>
       </main>
 
       <Modal open={modal === "guide"} onClose={() => setModal(null)} width={560}>
@@ -595,6 +557,20 @@ export function HomeView() {
           <p className="about-p">
             星幕不是 DogSC 的官方 Windows 版本，也与原作者没有隶属关系。界面、文案与图标均为原创设计。
           </p>
+          <div className="about-section-title">星幕的拿手好戏</div>
+          <div className="about-feature-grid">
+            {[
+              { icon: <MousePointer2 size={15} />, title: "点击成轨", desc: "全局记录鼠标点击，自动生成推近、停留、平移与回落，按住缓动慢慢看。" },
+              { icon: <Scissors size={15} />, title: "口误即剪", desc: "S 切开、D 删除、Q/W 修剪到播放头，多段剪辑自动接上并同步字幕。" },
+              { icon: <Captions size={15} />, title: "双语字幕", desc: "在画布上看最终样式，支持第二语言、SRT 导入导出与烧录导出。" },
+              { icon: <Layers size={15} />, title: "一块星幕，多种比例", desc: "背景、边距、圆角、阴影与 8 种画幅都能存成场景预设，一键切换。" },
+            ].map((f) => (
+              <div className="about-feature-card" key={f.title}>
+                <div className="about-feature-head">{f.icon}<span>{f.title}</span></div>
+                <div className="about-feature-desc">{f.desc}</div>
+              </div>
+            ))}
+          </div>
           <div className="about-links">
             <button
               type="button"
