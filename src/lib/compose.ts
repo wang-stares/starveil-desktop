@@ -1,6 +1,7 @@
 import type { Project } from "./types";
 import type { StageLayout } from "./scene";
 import { computeLayout, hexToRgba } from "./scene";
+import { filterCss } from "./colorGrade";
 import { clamp, smoothstep, timelineDuration, timelineToSource, visibleRect, zoomAt } from "./zoom";
 
 export type FrameSource = HTMLVideoElement | HTMLImageElement | HTMLCanvasElement | null;
@@ -341,6 +342,15 @@ export function renderStage(
   ctx.fillRect(x, y, w, h);
   if (source) {
     try {
+      const cssFilter = filterCss(project.scene);
+      const flipped = project.scene.flipH || project.scene.flipV;
+      if (flipped) {
+        ctx.save();
+        ctx.translate(x + w / 2, y + h / 2);
+        ctx.scale(project.scene.flipH ? -1 : 1, project.scene.flipV ? -1 : 1);
+        ctx.translate(-(x + w / 2), -(y + h / 2));
+      }
+      ctx.filter = cssFilter;
       ctx.drawImage(
         source,
         vis.x * src.w,
@@ -352,7 +362,10 @@ export function renderStage(
         w,
         h
       );
+      ctx.filter = "none";
+      if (flipped) ctx.restore();
     } catch {
+      ctx.filter = "none";
       /* 视频帧尚未就绪 */
     }
   } else {

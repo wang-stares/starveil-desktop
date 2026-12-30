@@ -7,7 +7,7 @@ import { newId } from "../lib/scene";
 import { useApp } from "./app";
 
 export type LeftTab = "media" | "captions" | "motion" | "scenes" | "assistant";
-export type InspectorFocus = "canvas" | "motion" | "captions";
+export type InspectorFocus = "canvas" | "motion" | "grade" | "captions";
 
 interface EditorState {
   project: Project | null;

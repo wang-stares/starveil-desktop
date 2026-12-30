@@ -16,7 +16,13 @@ function sanitizePreset(raw: unknown): ScenePreset | null {
   return {
     id: String(item.id),
     name: String(item.name).slice(0, 20),
-    scene: { ...DEFAULT_SCENE, ...(item.scene as Partial<Scene>), bgImage: "" },
+    scene: {
+      ...DEFAULT_SCENE,
+      ...(item.scene as Partial<Scene>),
+      bgImage: "",
+      filterId: "none", brightness: 0, contrast: 0, saturation: 0, hue: 0,
+      flipH: false, flipV: false,
+    },
   };
 }
 
@@ -59,6 +65,11 @@ export function makeUserPreset(name: string, scene: Scene, existing: ScenePreset
   return {
     id: newId("upre"),
     name: candidate,
-    scene: { ...scene, bgImage: "" },
+    scene: {
+      ...scene,
+      bgImage: "",
+      filterId: "none", brightness: 0, contrast: 0, saturation: 0, hue: 0,
+      flipH: false, flipV: false,
+    },
   };
 }

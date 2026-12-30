@@ -813,6 +813,68 @@ fn build_caption_layer(W: f64, H: f64, text: &str, text2: Option<&str>, scene: &
     CaptionLayer { box_w, box_h, lw, lh, data: layer }
 }
 
+/* ============================ 调色（与预览端一致的亮度/对比度/饱和度/色相顺序） ============================ */
+
+#[derive(Debug, Clone, Copy)]
+struct ColorGrade {
+    bf: f32,
+    cf: f32,
+    sat: f32,
+    hue_cos: f32,
+    hue_sin: f32,
+    active: bool,
+}
+
+impl ColorGrade {
+    fn from_scene(scene: &Scene) -> Self {
+        let b = clamp(scene.brightness, -100.0, 100.0) / 100.0;
+        let c = clamp(scene.contrast, -100.0, 100.0) / 100.0;
+        let s = clamp(scene.saturation, -100.0, 100.0) / 100.0;
+        let h = clamp(scene.hue, -180.0, 180.0).to_radians() as f32;
+        Self {
+            bf: (1.0 + b) as f32,
+            cf: (1.0 + c) as f32,
+            sat: (1.0 + s) as f32,
+            hue_cos: h.cos(),
+            hue_sin: h.sin(),
+            active: b != 0.0 || c != 0.0 || s != 0.0 || h != 0.0,
+        }
+    }
+
+    #[inline]
+    fn apply(&self, r: f32, g: f32, b: f32) -> (f32, f32, f32) {
+        if !self.active {
+            return (r, g, b);
+        }
+        // 1) 亮度（0..255 域直接乘系数）
+        let mut rr = r * self.bf;
+        let mut gg = g * self.bf;
+        let mut bb = b * self.bf;
+        // 2) 对比度（围绕 127.5 拉伸）
+        let mid = 127.5f32;
+        rr = (rr - mid) * self.cf + mid;
+        gg = (gg - mid) * self.cf + mid;
+        bb = (bb - mid) * self.cf + mid;
+        // 3) 饱和度（CSS 同款亮度系数）
+        let s = self.sat;
+        let nr = (0.213 + 0.787 * s) * rr + (0.715 - 0.715 * s) * gg + (0.072 - 0.072 * s) * bb;
+        let ng = (0.213 - 0.213 * s) * rr + (0.715 + 0.285 * s) * gg + (0.072 - 0.072 * s) * bb;
+        let nb = (0.213 - 0.213 * s) * rr + (0.715 - 0.715 * s) * gg + (0.072 + 0.928 * s) * bb;
+        // 4) 色相旋转（CSS hue-rotate 同款矩阵）
+        let (cos, sin) = (self.hue_cos, self.hue_sin);
+        let hr = (0.213 + cos * 0.787 - sin * 0.213) * nr
+            + (0.715 - cos * 0.715 - sin * 0.715) * ng
+            + (0.072 - cos * 0.072 + sin * 0.928) * nb;
+        let hg = (0.213 - cos * 0.213 + sin * 0.143) * nr
+            + (0.715 + cos * 0.285 + sin * 0.140) * ng
+            + (0.072 - cos * 0.072 - sin * 0.283) * nb;
+        let hb = (0.213 - cos * 0.213 - sin * 0.787) * nr
+            + (0.715 - cos * 0.715 + sin * 0.715) * ng
+            + (0.072 + cos * 0.928 + sin * 0.072) * nb;
+        (hr.clamp(0.0, 255.0), hg.clamp(0.0, 255.0), hb.clamp(0.0, 255.0))
+    }
+}
+
 /* ============================ 合成一帧 ============================ */
 
 struct Composer {
@@ -848,6 +910,7 @@ impl Composer {
         let src_aspect = sw as f64 / sh.max(1) as f64;
         let sample = zoom_at_ext(src_t, &self.clicks, &self.zoom, timeline_t, self.duration);
         let (vx, vy, vw, vh) = visible_rect(sample);
+        let grade = ColorGrade::from_scene(&self.scene);
         let vig = clamp(self.scene.vignette / 100.0, 0.0, 1.0) * 0.72;
         let grain = clamp(self.scene.grain / 100.0, 0.0, 1.0) as f32;
         let spot_strength = clamp(self.scene.spotlight / 100.0, 0.0, 1.0);
@@ -895,7 +958,13 @@ impl Composer {
                 }
                 let out_w = (l.w.round() as u32).max(2);
                 let out_h = (l.h.round() as u32).max(2);
-                let resized = image::imageops::resize(&crop, out_w, out_h, image::imageops::FilterType::CatmullRom);
+                let mut resized = image::imageops::resize(&crop, out_w, out_h, image::imageops::FilterType::CatmullRom);
+                if self.scene.flip_h {
+                    resized = image::imageops::flip_horizontal(&resized);
+                }
+                if self.scene.flip_v {
+                    resized = image::imageops::flip_vertical(&resized);
+                }
                 let rbuf = resized.as_raw();
                 let ox = l.x.round() as i32;
                 let oy = l.y.round() as i32;
@@ -922,6 +991,12 @@ impl Composer {
                         let mut rf = rbuf[si] as f32;
                         let mut gf = rbuf[si + 1] as f32;
                         let mut bf = rbuf[si + 2] as f32;
+                        if grade.active {
+                            let (gr, gg, gb) = grade.apply(rf, gf, bf);
+                            rf = gr;
+                            gf = gg;
+                            bf = gb;
+                        }
                         if vig > 0.0 || grain > 0.0 || spot.is_some() {
                             let mut mul = 1.0f32;
                             if vig > 0.0 {
@@ -1598,5 +1673,32 @@ mod tests {
         for (i, o) in off.iter().enumerate() {
             assert!((*o - i as f64 * (seg_out_frames(0.51, fps) as f64 / fps)).abs() < 1e-9);
         }
+    }
+
+    #[test]
+    fn color_grade_neutral_is_identity() {
+        let s = Scene::default();
+        let g = ColorGrade::from_scene(&s);
+        assert!(!g.active);
+        let (r, gg, b) = g.apply(12.0, 128.0, 240.0);
+        assert_eq!((r, gg, b), (12.0, 128.0, 240.0));
+    }
+
+    #[test]
+    fn color_grade_mono_and_contrast_are_clamped() {
+        let mut s = Scene::default();
+        s.saturation = -100.0;
+        let g = ColorGrade::from_scene(&s);
+        assert!(g.active);
+        let (r, gg, b) = g.apply(255.0, 100.0, 20.0);
+        assert!((r - gg).abs() < 0.01 && (gg - b).abs() < 0.01, "saturation -100 should be grayscale");
+        assert!(r >= 0.0 && r <= 255.0);
+
+        s = Scene::default();
+        s.contrast = 50.0;
+        s.brightness = 100.0;
+        let g = ColorGrade::from_scene(&s);
+        let (r, gg, b) = g.apply(250.0, 250.0, 250.0);
+        assert!((r - 255.0).abs() < 0.01 && (gg - 255.0).abs() < 0.01 && (b - 255.0).abs() < 0.01);
     }
 }

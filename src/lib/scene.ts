@@ -66,6 +66,13 @@ export const DEFAULT_SCENE: Scene = {
   vignette: 0,
   grain: 0,
   spotlight: 0,
+  filterId: "none",
+  brightness: 0,
+  contrast: 0,
+  saturation: 0,
+  hue: 0,
+  flipH: false,
+  flipV: false,
 };
 
 export const DEFAULT_ZOOM: ZoomStyle = {

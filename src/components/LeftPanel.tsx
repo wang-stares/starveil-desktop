@@ -507,9 +507,9 @@ function ScenesPanel() {
 
   const applyPreset = (preset: ScenePreset) => {
     useEditor.getState().mutate((d) => {
-      // 预设只切换风格，不覆盖当前工程已选的背景图片
-      const bgImage = d.scene.bgImage ?? "";
-      d.scene = { ...preset.scene, bgImage };
+      // 预设只切换画布风格，不覆盖当前工程的背景图片与调色参数
+      const { bgImage, filterId, brightness, contrast, saturation, hue, flipH, flipV } = d.scene;
+      d.scene = { ...preset.scene, bgImage, filterId, brightness, contrast, saturation, hue, flipH, flipV };
     });
     toast(`已套用「${preset.name}」`, "ok");
   };

@@ -59,6 +59,15 @@ export interface Scene {
   vignette: number; // 0..100 镜头暗角
   grain: number; // 0..100 胶片颗粒
   spotlight: number; // 0..100 点击聚光（点击后压暗周围）
+  /** 调色滤镜预设 id（none / clear / warm / cool / film / vivid / mono / dusk） */
+  filterId: string;
+  brightness: number; // -100..100
+  contrast: number; // -100..100
+  saturation: number; // -100..100
+  hue: number; // -180..180 度
+  /** 画面水平镜像 / 垂直翻转（剪映式基础变换） */
+  flipH: boolean;
+  flipV: boolean;
 }
 
 export interface ZoomStyle {

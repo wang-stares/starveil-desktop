@@ -14,6 +14,7 @@ import {
 } from "lucide-react";
 import { useEditor } from "../store/editor";
 import { BACKGROUNDS, DEFAULT_SCENE, FRAME_STYLES, RATIOS } from "../lib/scene";
+import { FILTER_PRESETS, filterCss, gradeFromPreset } from "../lib/colorGrade";
 import { buildZoomSessions, sourceToTimeline, timelineDuration } from "../lib/zoom";
 import { fmtTimecode } from "../lib/format";
 import { api } from "../lib/tauri";
@@ -192,6 +193,23 @@ function CanvasSection() {
         <p className="insp-desc">暗角与颗粒为整片增加镜头质感；点击聚光会在点击后短暂压暗四周，把视线聚到操作位置。</p>
       </Section>
 
+      <Section icon={<RotateCcw size={14} />} title="画面方向" hint="剪映式镜像翻转">
+        <div className="switch-row">
+          <div>
+            <div className="switch-title">水平镜像</div>
+            <div className="switch-sub">左右翻转画面，适合自拍或纠正镜像录屏</div>
+          </div>
+          <Toggle checked={scene.flipH} onChange={(v) => mutateScene((d) => (d.flipH = v))} label="水平镜像" />
+        </div>
+        <div className="switch-row">
+          <div>
+            <div className="switch-title">垂直翻转</div>
+            <div className="switch-sub">上下翻转画面，字幕、涟漪与外框不受影响</div>
+          </div>
+          <Toggle checked={scene.flipV} onChange={(v) => mutateScene((d) => (d.flipV = v))} label="垂直翻转" />
+        </div>
+      </Section>
+
       <Section icon={<SlidersHorizontal size={14} />} title="声音" hint={project.audioMute ? "已静音" : "保留原声"}>
         <div className="switch-row">
           <div>
@@ -352,6 +370,101 @@ function MotionSection() {
       <div className="insp-note">
         <RotateCcw size={13} />
         <span>运镜是非破坏性的：原片保持完整，只在预览和导出时按当前参数实时合成。</span>
+      </div>
+    </>
+  );
+}
+
+function GradeSection() {
+  const project = useEditor((s) => s.project)!;
+  const scene = project.scene;
+  const mutateScene = (fn: (d: typeof project.scene) => void, coalesce?: string) =>
+    useEditor.getState().mutate((d) => fn(d.scene), { coalesce });
+
+  return (
+    <>
+      <Section icon={<Palette size={14} />} title="滤镜" hint="剪映式预设 · 可继续微调">
+        <div className="grade-grid">
+          {FILTER_PRESETS.map((preset) => {
+            const active = scene.filterId === preset.id;
+            return (
+              <button
+                key={preset.id}
+                type="button"
+                className={`grade-card ${active ? "is-active" : ""}`}
+                title={`${preset.name} · ${preset.blurb}`}
+                onClick={() => {
+                  mutateScene((d) => Object.assign(d, gradeFromPreset(preset)));
+                }}
+              >
+                <span
+                  className="grade-swatch"
+                  style={{ background: `linear-gradient(135deg, ${preset.swatch[0]}, ${preset.swatch[1]})`, filter: filterCss({ ...preset, brightness: 0 }) }}
+                />
+                <span className="grade-name">{preset.name}</span>
+                {active && (
+                  <span className="grade-check">
+                    <span />
+                  </span>
+                )}
+              </button>
+            );
+          })}
+        </div>
+      </Section>
+
+      <Section icon={<SlidersHorizontal size={14} />} title="调节" hint="双击滑杆复位">
+        <Slider
+          label="亮度"
+          value={scene.brightness}
+          min={-100}
+          max={100}
+          step={1}
+          defaultValue={0}
+          onChange={(v) => mutateScene((d) => { d.brightness = v; }, "grade-b")}
+        />
+        <Slider
+          label="对比度"
+          value={scene.contrast}
+          min={-100}
+          max={100}
+          step={1}
+          defaultValue={0}
+          onChange={(v) => mutateScene((d) => { d.contrast = v; }, "grade-c")}
+        />
+        <Slider
+          label="饱和度"
+          value={scene.saturation}
+          min={-100}
+          max={100}
+          step={1}
+          defaultValue={0}
+          onChange={(v) => mutateScene((d) => { d.saturation = v; }, "grade-s")}
+        />
+        <Slider
+          label="色相"
+          value={scene.hue}
+          min={-180}
+          max={180}
+          step={1}
+          unit="°"
+          defaultValue={0}
+          onChange={(v) => mutateScene((d) => { d.hue = v; }, "grade-h")}
+        />
+        <div className="grade-actions">
+          <button
+            type="button"
+            className="btn btn-ghost btn-sm"
+            onClick={() => mutateScene((d) => Object.assign(d, gradeFromPreset(FILTER_PRESETS[0])))}
+          >
+            <RotateCcw size={13} /> 还原原图
+          </button>
+        </div>
+      </Section>
+
+      <div className="insp-note">
+        <Palette size={13} />
+        <span>调色只作用于视频画面，不改变背景与外框；预览与导出共用同一组参数，随时可还原。</span>
       </div>
     </>
   );
@@ -543,7 +656,7 @@ export function Inspector() {
     <aside className="inspector glass-panel">
       <div className="inspector-head">
         <div className="inspector-title">
-          {focus === "canvas" ? "画布" : focus === "motion" ? "运镜" : "字幕"}
+          {focus === "canvas" ? "画布" : focus === "motion" ? "运镜" : focus === "grade" ? "调色" : "字幕"}
         </div>
         <Segmented
           size="sm"
@@ -552,6 +665,7 @@ export function Inspector() {
           options={[
             { value: "canvas", label: "画布" },
             { value: "motion", label: "运镜" },
+            { value: "grade", label: "调色" },
             { value: "captions", label: "字幕" },
           ]}
         />
@@ -559,6 +673,7 @@ export function Inspector() {
       <div className="inspector-scroll">
         {focus === "canvas" && <CanvasSection />}
         {focus === "motion" && <MotionSection />}
+        {focus === "grade" && <GradeSection />}
         {focus === "captions" && <CaptionSection />}
       </div>
     </aside>

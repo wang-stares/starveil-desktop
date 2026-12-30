@@ -25,7 +25,17 @@ export function normalizeProject(p: Project): Project {
       })
       .filter((c) => c.end - c.start > 0.05),
     markers: (p.markers ?? []).map((m) => ({ ...m, t: clamp(Number.isFinite(m.t) ? m.t : 0, 0, total) })),
-    scene: { ...DEFAULT_SCENE, ...(p.scene ?? {}) },
+    scene: {
+      ...DEFAULT_SCENE,
+      ...(p.scene ?? {}),
+      filterId: (p.scene?.filterId ?? "none") || "none",
+      brightness: clamp(Number.isFinite(p.scene?.brightness) ? p.scene!.brightness : 0, -100, 100),
+      contrast: clamp(Number.isFinite(p.scene?.contrast) ? p.scene!.contrast : 0, -100, 100),
+      saturation: clamp(Number.isFinite(p.scene?.saturation) ? p.scene!.saturation : 0, -100, 100),
+      hue: clamp(Number.isFinite(p.scene?.hue) ? p.scene!.hue : 0, -180, 180),
+      flipH: p.scene?.flipH === true,
+      flipV: p.scene?.flipV === true,
+    },
     zoom: { ...DEFAULT_ZOOM, ...(p.zoom ?? {}) },
     audioMute: p.audioMute === true,
   };

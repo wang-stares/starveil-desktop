@@ -142,6 +142,21 @@ pub struct Scene {
     pub grain: f64,
     #[serde(default)]
     pub spotlight: f64,
+    /// 调色滤镜预设 id；实际渲染使用下方四项调色参数。
+    #[serde(default)]
+    pub filter_id: String,
+    #[serde(default)]
+    pub brightness: f64,
+    #[serde(default)]
+    pub contrast: f64,
+    #[serde(default)]
+    pub saturation: f64,
+    #[serde(default)]
+    pub hue: f64,
+    #[serde(default)]
+    pub flip_h: bool,
+    #[serde(default)]
+    pub flip_v: bool,
 }
 
 impl Default for Scene {
@@ -165,6 +180,13 @@ impl Default for Scene {
             vignette: 0.0,
             grain: 0.0,
             spotlight: 0.0,
+            filter_id: "none".into(),
+            brightness: 0.0,
+            contrast: 0.0,
+            saturation: 0.0,
+            hue: 0.0,
+            flip_h: false,
+            flip_v: false,
         }
     }
 }
