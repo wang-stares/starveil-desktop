@@ -8,7 +8,7 @@
 
 > 灵感来自开源项目 [DogSC](https://github.com/laogou717/dogsc)（MIT，© 2026 神烦老狗）。StarVeil 是独立的 Windows 实现，不是官方移植，也不包含 DogSC 的代码或美术资源。详见 [CREDITS.md](CREDITS.md)。
 
-[![License: MIT](https://img.shields.io/badge/license-MIT-9b7bff.svg)](LICENSE)
+[![License: MIT](https://img.shields.io/badge/license-MIT-2e6bff.svg)](LICENSE)
 ![Platform](https://img.shields.io/badge/platform-Windows%2010%20%7C%2011%20x64-6f8cff)
 ![Tauri](https://img.shields.io/badge/Tauri-2.x-24c8db)
 ![React](https://img.shields.io/badge/React-18-61dafb)
@@ -46,7 +46,7 @@
 - **自动运镜**：点击时推近到焦点 1.9×（可调），停留后缓缓回落；相邻点击自动合并成一次运镜并平滑移动焦点。
   - 两种风格：**经典**（单次推近）/ **连续**（流式跟随）；三档节奏预设（讲解型 / 教程型 / 快节奏）；三档缓动（丝滑 / 迅捷 / 柔和）。
   - 每一次运镜都可在左侧列表单独开关、删除，或手动添加缩放点。
-- **场景画布**：5 种画幅（16:9 / 9:16 / 1:1 / 4:3 / 21:9）、6 套主题预设（星幕默认、极夜影院、月银卡片、竖屏星语、方寸星河、素净教程），可细调渐变背景、角度、边距、圆角、阴影、玻璃描边与点击涟漪。
+- **场景画布**：5 种画幅（16:9 / 9:16 / 1:1 / 4:3 / 21:9）、6 套主题预设（星幕默认 · 星夜蓝、极夜影院、月白卡片、竖屏星语、方寸星河、素净教程），可细调渐变背景、角度、边距、圆角、阴影、玻璃描边与点击涟漪。
 - **双语字幕**：主行 + 副行双语，逐条设置入出点；支持导入 / 导出 SRT；字幕样式（字号、底色透明度、离底距离、颜色）随场景统一调整。
 - **时间线精剪**：分割（`S`）、删除（`D` / `Delete`）、片段左 / 右边缘修剪（`Q` / `W`）、多片段拼接、标记、片段缩略图、缩放轨与字幕轨可视化、撤销 / 重做。
 
@@ -148,7 +148,7 @@ Remove-Item ffmpeg.zip, ffmpeg-dist -Recurse -Force
 
 # 2. 构建 NSIS 安装包
 npm run tauri build
-# 产物：src-tauri/target/release/bundle/nsis/StarVeil_0.1.0_x64-setup.exe
+# 产物：src-tauri/target/release/bundle/nsis/StarVeil_0.2.0_x64-setup.exe
 ```
 
 也可以直接借助 CI：推送到 `main` 或手动触发 **Actions → Build Windows Installer**，构建完成后在 Artifacts 下载；打 `v*` 标签时会自动创建 GitHub Release 并附加安装包。
@@ -163,7 +163,7 @@ starveil-desktop/
 │  ├─ components/             #   HomeView / RecordView / EditorView / Timeline / Inspector…
 │  ├─ lib/                    #   scene·zoom·compose（合成器几何）、srt、tauri API 封装、演示工程
 │  ├─ store/                  #   Zustand：app / editor（撤销重做）/ media
-│  └─ styles/app.css          #   设计系统（午夜紫 + 月光银）
+│  └─ styles/app.css          #   设计系统（Miuix 浅色 · 星幕蓝）
 ├─ src-tauri/                 # Rust 后端（Tauri 2）
 │  ├─ src/recorder.rs         #   WGC 抓帧 → 定速写管道 → raw.mp4；录制会话生命周期
 │  ├─ src/exporter.rs         #   逐帧合成器：背景 / 阴影 / 运镜 / 涟漪 / 字幕 → x264
@@ -193,6 +193,13 @@ starveil-desktop/
 - 字幕：主行 700 字重、副行 68% 字号 / 82% 不透明度，进 0.18s、出 0.16s 淡入淡出并伴 1.2% 画布高度的上浮。
 
 更多设计细节见 [docs/design-system.md](docs/design-system.md) 与 [docs/architecture.md](docs/architecture.md)。
+
+---
+
+## 更新记录
+
+- **v0.2.0 · 星幕蓝界面重设计**：整体换成 Miuix 浅色语言——暖白画布 `#f3f4f6`、白色大圆角卡片、细描边、黑体粗标题与星幕蓝 `#2e6bff` 强调色；重绘品牌图标与横幅，场景预设换成「星夜蓝 / 极光青 / 月白 / 靛紫雾」蓝色家族，导出画面的光晕与点击涟漪同步改为蓝色。功能与工程数据格式不变。
+- **v0.1.0**：首个可用版本——Windows 录屏、点击自动运镜、场景画布、双语字幕、时间线精剪与 MP4 / M4A 导出。
 
 ---
 

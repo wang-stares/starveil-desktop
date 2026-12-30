@@ -70,7 +70,7 @@ WGC (windows-capture 2.0.1, 自由线程)
   "segments": [{ "id": "seg_…", "start": 0, "end": 42.0 }],     // 时间线顺序 = 源时间拼接顺序
   "captions": [{ "id": "cap_…", "start": 1.0, "end": 4.0, "text": "主行", "text2": "Second line" }],
   "markers":  [{ "id": "mrk_…", "t": 12.3, "label": "口误" }],
-  "scene":  { "ratio": "16:9", "bgFrom": "#221742", "bgTo": "#07060F", "bgAngle": 160,
+  "scene":  { "ratio": "16:9", "bgFrom": "#22397D", "bgTo": "#080D1F", "bgAngle": 160,
               "padding": 3.2, "radius": 2.2, "shadow": 45, "showClicks": true,
               "captionSize": 4.4, "captionBg": 73, "captionBottom": 88.5, "captionColor": "#FFFFFF" },
   "zoom":   { "enabled": true, "mode": "classic", "scale": 1.9, "dwell": 2.4, "easing": "silky" }

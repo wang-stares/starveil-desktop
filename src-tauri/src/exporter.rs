@@ -210,16 +210,16 @@ fn build_background(w: u32, h: u32, scene: &Scene) -> Vec<u8> {
             if d < gr {
                 let k = 1.0 - d / gr;
                 let a = if k > 0.5 { 0.16 + (0.04 - 0.16) * ((k - 0.5) / 0.5) } else { 0.04 * (k / 0.5) };
-                r = r * (1.0 - a) + 155.0 * a;
-                g = g * (1.0 - a) + 123.0 * a;
+                r = r * (1.0 - a) + 46.0 * a;
+                g = g * (1.0 - a) + 107.0 * a;
                 b = b * (1.0 - a) + 255.0 * a;
             }
             let dm = ((px - mx).powi(2) + (py - my).powi(2)).sqrt();
             if dm < mr {
-                let a = 0.07 * (1.0 - dm / mr).powi(2);
-                r = r * (1.0 - a) + 244.0 * a;
-                g = g * (1.0 - a) + 230.0 * a;
-                b = b * (1.0 - a) + 198.0 * a;
+                let a = 0.08 * (1.0 - dm / mr).powi(2);
+                r = r * (1.0 - a) + 207.0 * a;
+                g = g * (1.0 - a) + 224.0 * a;
+                b = b * (1.0 - a) + 255.0 * a;
             }
             let i = ((y * w + x) * 3) as usize;
             out[i] = r.round().clamp(0.0, 255.0) as u8;
@@ -655,21 +655,21 @@ impl Composer {
                 draw_clipped(&mut canvas, w, h, l, cxp - ext, cyp - ext, cxp + ext, cyp + ext, |fx, fy| {
                     let dist = ((fx - cxp).powi(2) + (fy - cyp).powi(2)).sqrt();
                     let cov = (0.5 + inner_r - dist).clamp(0.0, 1.0);
-                    (190.0, 168.0, 255.0, 0.14 * alpha * cov)
+                    (46.0, 107.0, 255.0, 0.16 * alpha * cov)
                 });
                 // 外环
                 let ext = ring_r + ring_lw + 1.5;
                 draw_clipped(&mut canvas, w, h, l, cxp - ext, cyp - ext, cxp + ext, cyp + ext, |fx, fy| {
                     let dist = ((fx - cxp).powi(2) + (fy - cyp).powi(2)).sqrt();
                     let cov = (0.5 + ring_lw / 2.0 - (dist - ring_r).abs()).clamp(0.0, 1.0);
-                    (232.0, 220.0, 255.0, 0.85 * alpha * cov)
+                    (86.0, 136.0, 255.0, 0.9 * alpha * cov)
                 });
                 // 中心星点
                 let ext = dot_r + 1.5;
                 draw_clipped(&mut canvas, w, h, l, cxp - ext, cyp - ext, cxp + ext, cyp + ext, |fx, fy| {
                     let dist = ((fx - cxp).powi(2) + (fy - cyp).powi(2)).sqrt();
                     let cov = (0.5 + dot_r - dist).clamp(0.0, 1.0);
-                    (255.0, 250.0, 240.0, 0.95 * alpha * cov)
+                    (255.0, 255.0, 255.0, 0.95 * alpha * cov)
                 });
                 ripples.push((cxp, cyp, ring_r, alpha));
             }

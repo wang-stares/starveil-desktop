@@ -37,15 +37,15 @@ function drawBackground(ctx: CanvasRenderingContext2D, W: number, H: number, pro
 
   // 柔和的星幕光晕，让画面背景更有层次
   const glow = ctx.createRadialGradient(W * 0.78, H * 0.16, 0, W * 0.78, H * 0.16, Math.max(W, H) * 0.55);
-  glow.addColorStop(0, "rgba(155, 123, 255, 0.16)");
-  glow.addColorStop(0.5, "rgba(155, 123, 255, 0.04)");
-  glow.addColorStop(1, "rgba(155, 123, 255, 0)");
+  glow.addColorStop(0, "rgba(46, 107, 255, 0.16)");
+  glow.addColorStop(0.5, "rgba(46, 107, 255, 0.045)");
+  glow.addColorStop(1, "rgba(46, 107, 255, 0)");
   ctx.fillStyle = glow;
   ctx.fillRect(0, 0, W, H);
 
   const moon = ctx.createRadialGradient(W * 0.08, H * 0.96, 0, W * 0.08, H * 0.96, Math.max(W, H) * 0.42);
-  moon.addColorStop(0, "rgba(244, 230, 198, 0.07)");
-  moon.addColorStop(1, "rgba(244, 230, 198, 0)");
+  moon.addColorStop(0, "rgba(207, 224, 255, 0.08)");
+  moon.addColorStop(1, "rgba(207, 224, 255, 0)");
   ctx.fillStyle = moon;
   ctx.fillRect(0, 0, W, H);
 }
@@ -159,16 +159,16 @@ export function renderStage(
       const ringR = (0.014 + 0.05 * eased) * unit;
       ctx.beginPath();
       ctx.arc(cx, cy, ringR, 0, Math.PI * 2);
-      ctx.strokeStyle = `rgba(232, 220, 255, ${0.85 * alpha})`;
+      ctx.strokeStyle = `rgba(86, 136, 255, ${0.9 * alpha})`;
       ctx.lineWidth = Math.max(1.5, unit * 0.0075);
       ctx.stroke();
       ctx.beginPath();
       ctx.arc(cx, cy, unit * 0.011, 0, Math.PI * 2);
-      ctx.fillStyle = `rgba(255, 250, 240, ${0.95 * alpha})`;
+      ctx.fillStyle = `rgba(255, 255, 255, ${0.95 * alpha})`;
       ctx.fill();
       ctx.beginPath();
       ctx.arc(cx, cy, ringR * 0.55, 0, Math.PI * 2);
-      ctx.fillStyle = `rgba(190, 168, 255, ${0.14 * alpha})`;
+      ctx.fillStyle = `rgba(46, 107, 255, ${0.16 * alpha})`;
       ctx.fill();
     }
     ctx.restore();

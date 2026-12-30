@@ -255,7 +255,7 @@ export function HomeView() {
           </div>
           <div className="home-version">
             <span>StarVeil Desktop</span>
-            <span className="mono">v0.1.0</span>
+            <span className="mono">v0.2.0</span>
           </div>
         </div>
       </aside>
@@ -469,7 +469,7 @@ export function HomeView() {
             <BrandMark size={58} />
             <div>
               <div className="about-name">StarVeil <span className="about-cn">星幕</span></div>
-              <div className="about-ver mono">Desktop v0.1.0 · 启明星</div>
+              <div className="about-ver mono">Desktop v0.2.0 · 启明星</div>
             </div>
           </div>
           <p className="about-p">

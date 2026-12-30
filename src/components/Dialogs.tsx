@@ -99,7 +99,7 @@ export function SettingsDialog({ open, onClose }: { open: boolean; onClose: () =
               <div className="about-name">
                 StarVeil <span className="about-cn">星幕</span>
               </div>
-              <div className="about-ver mono">Desktop v0.1.0 · 启明星 · MIT License</div>
+              <div className="about-ver mono">Desktop v0.2.0 · 启明星 · MIT License</div>
             </div>
           </div>
           <p className="about-p">
