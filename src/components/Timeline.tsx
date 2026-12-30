@@ -18,6 +18,7 @@ import {
 import { useEditor } from "../store/editor";
 import { useMedia } from "../store/media";
 import { buildZoomSessions, clamp, sourceToTimeline, timelineDuration } from "../lib/zoom";
+import { buildTimelineLayout, defaultTransition, TRANSITIONS } from "../lib/timeline";
 import { fmtClock, fmtTimecode } from "../lib/format";
 import { moveMarker } from "../lib/edit";
 import type { Caption } from "../lib/types";
@@ -260,13 +261,21 @@ export function Timeline() {
     target.addEventListener("pointercancel", onUp);
   };
 
-  // 每个画面段在成片时间上的起点
-  const segOffsets: number[] = [];
-  let acc = 0;
-  for (const s of project.segments) {
-    segOffsets.push(acc);
-    acc += s.end - s.start;
-  }
+  // 变速 / 转场重叠由统一布局计算，时间线、点击定位和缩略图共用同一套区间
+  const layout = buildTimelineLayout(project.segments);
+  const segOffsets = layout.spans.map((s) => s.start);
+
+  const addTransition = (segId: string, current: string) => {
+    useEditor.getState().setPlaying(false);
+    const st = useEditor.getState();
+    if (current === "none") {
+      st.mutate((d) => {
+        const seg = d.segments.find((x) => x.id === segId);
+        if (seg) seg.transition = defaultTransition("dissolve");
+      });
+    }
+    st.selectSegment(segId);
+  };
 
   const playheadX = t * pps;
 
@@ -421,34 +430,41 @@ export function Timeline() {
               </button>
             )}
 
-            {/* 画面轨 */}
+            {/* 画面轨（按变速后的成片时长排布；转场处两段重叠显示） */}
             {project.segments.map((seg, i) => {
-              const left = segOffsets[i] * pps;
-              const w = Math.max(18, (seg.end - seg.start) * pps);
+              const span = layout.spans[i];
+              if (!span) return null;
+              const left = span.start * pps;
+              const w = Math.max(18, span.duration * pps);
               const selected = selectedSegmentId === seg.id;
               const count = Math.max(1, Math.min(thumbs.length || 1, Math.round(w / 76)));
               const blockThumbs: string[] = [];
               if (thumbs.length) {
+                const srcLen = Math.max(0.001, span.sourceEnd - span.sourceStart);
                 for (let k = 0; k < count; k++) {
-                  const srcT = seg.start + ((k + 0.5) / count) * (seg.end - seg.start);
+                  const srcT = span.sourceStart + ((k + 0.5) / count) * srcLen;
                   const idx = Math.min(thumbs.length - 1, Math.max(0, Math.floor((srcT / project.asset.duration) * thumbs.length)));
                   blockThumbs.push(thumbs[idx]);
                 }
               }
+              const speedLabel = Math.abs(span.speed - 1) > 0.01 ? `${span.speed.toFixed(2).replace(/0+$/, "").replace(/\.$/, "")}×` : "";
+              const cropped = seg.crop && (seg.crop.x !== 0 || seg.crop.y !== 0 || seg.crop.w !== 1 || seg.crop.h !== 1);
+              const hasAnim = seg.enter?.type !== "none" || seg.exit?.type !== "none";
               return (
                 <div
                   key={seg.id}
                   className={`tl-clip ${selected ? "is-selected" : ""}`}
-                  style={{ top: VIDEO_Y, height: VIDEO_H, left, width: w }}
+                  style={{ top: VIDEO_Y, height: VIDEO_H, left, width: w, zIndex: selected ? 4 : 1 + i * 0.01 }}
                   onPointerDown={(e) => {
-                    if ((e.target as HTMLElement).closest(".tl-handle")) return;
+                    if ((e.target as HTMLElement).closest(".tl-handle, .tl-transition")) return;
                     e.stopPropagation();
                     useEditor.getState().setPlaying(false);
                     useEditor.getState().selectSegment(seg.id);
                     const rect = (e.currentTarget as HTMLElement).getBoundingClientRect();
                     const frac = clamp((e.clientX - rect.left) / rect.width, 0, 1);
-                    useEditor.getState().setT(segOffsets[i] + frac * (seg.end - seg.start), false);
+                    useEditor.getState().setT(span.start + frac * span.duration, false);
                   }}
+                  title={`第 ${i + 1} 段 · 成片 ${span.duration.toFixed(1)} 秒${speedLabel ? ` · 速度 ${speedLabel}` : ""}`}
                 >
                   <div className="tl-clip-thumbs">
                     {blockThumbs.length ? (
@@ -461,7 +477,12 @@ export function Timeline() {
                   </div>
                   <span className="tl-clip-label">
                     第 {i + 1} 段
-                    <em>{(seg.end - seg.start).toFixed(1)}s</em>
+                    <em>{span.duration.toFixed(1)}s</em>
+                  </span>
+                  <span className="tl-clip-badges">
+                    {speedLabel && <b className="tl-badge is-speed">{speedLabel}</b>}
+                    {cropped && <b className="tl-badge">裁剪</b>}
+                    {hasAnim && <b className="tl-badge">动画</b>}
                   </span>
                   {selected && (
                     <>
@@ -478,6 +499,40 @@ export function Timeline() {
                     </>
                   )}
                 </div>
+              );
+            })}
+
+            {/* 转场接缝：点一下选中后一段并在右侧调整转场 */}
+            {layout.spans.map((span, i) => {
+              if (i === 0) return null;
+              const seg = project.segments[i];
+              const active = span.transitionDuration > 0;
+              const info = TRANSITIONS.find((t) => t.id === span.transitionType);
+              const left = active
+                ? (span.transitionStart + span.transitionDuration / 2) * pps
+                : span.start * pps;
+              const adjacentSelected = selectedSegmentId === seg.id || selectedSegmentId === project.segments[i - 1]?.id;
+              return (
+                <button
+                  key={`tr-${seg.id}`}
+                  type="button"
+                  className={`tl-transition ${active ? "is-active" : "is-empty"} ${adjacentSelected ? "is-near" : ""}`}
+                  style={{ left, top: VIDEO_Y + 5 }}
+                  onPointerDown={(e) => e.stopPropagation()}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    addTransition(seg.id, active ? span.transitionType : "none");
+                  }}
+                  title={active ? `转场：${info?.label ?? span.transitionType} ${span.transitionDuration.toFixed(1)}s（点击调整）` : "点击添加转场（叠化）"}
+                >
+                  {active ? (
+                    <span className="tl-transition-glyph">
+                      {span.transitionType === "dissolve" ? "叠" : span.transitionType === "black" ? "黑" : span.transitionType === "white" ? "白" : span.transitionType === "push-left" ? "左" : "右"}
+                    </span>
+                  ) : (
+                    <Plus size={10} />
+                  )}
+                </button>
               );
             })}
 
@@ -542,16 +597,19 @@ export function Timeline() {
       }}>
         <span className="tl-overview-label">全览</span>
         <div className="tl-overview-track">
-          {project.segments.map((seg, i) => (
-            <span
-              key={seg.id}
-              className="tl-overview-seg"
-              style={{
-                left: `${(segOffsets[i] / total) * 100}%`,
-                width: `${((seg.end - seg.start) / total) * 100}%`,
-              }}
-            />
-          ))}
+          {project.segments.map((seg, i) => {
+            const sp = layout.spans[i];
+            return (
+              <span
+                key={seg.id}
+                className="tl-overview-seg"
+                style={{
+                  left: `${((sp?.start ?? 0) / total) * 100}%`,
+                  width: `${(((sp?.duration ?? 0.1) / total) * 100)}%`,
+                }}
+              />
+            );
+          })}
           <span className="tl-overview-head" style={{ left: `${(t / total) * 100}%` }} />
         </div>
       </div>

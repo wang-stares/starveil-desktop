@@ -19,6 +19,7 @@ import { useEditor, type LeftTab } from "../store/editor";
 import { api } from "../lib/tauri";
 import { allPresets } from "../lib/presets";
 import { clamp, timelineDuration } from "../lib/zoom";
+import { buildTimelineLayout } from "../lib/timeline";
 import { APP_VERSION } from "../lib/version";
 import { ratioInfo } from "../lib/scene";
 import { BrandMark } from "./Logo";
@@ -142,12 +143,12 @@ export function EditorView() {
           const p = st.project;
           const segIdx = p.segments.findIndex((s) => s.id === st.selectedSegmentId);
           if (segIdx < 0) break;
-          let acc = 0;
-          for (let i = 0; i < segIdx; i++) acc += p.segments[i].end - p.segments[i].start;
-          const seg = p.segments[segIdx];
-          const local = clamp(st.t - acc, 0.35, seg.end - seg.start - 0.05);
+          const layout = buildTimelineLayout(p.segments);
+          const span = layout.spans[segIdx];
+          if (!span) break;
+          const local = clamp(st.t - span.start, 0.35, span.duration - 0.05);
           const edge = e.key.toLowerCase() === "q" ? "left" : "right";
-          st.trimSegment(seg.id, edge, acc + local);
+          st.trimSegment(p.segments[segIdx].id, edge, span.start + local);
           break;
         }
         case "m":

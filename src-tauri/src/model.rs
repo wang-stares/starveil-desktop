@@ -74,12 +74,102 @@ pub struct ClickEvent {
     pub enabled: bool,
 }
 
+fn default_speed() -> f64 {
+    1.0
+}
+fn default_anim_duration() -> f64 {
+    0.5
+}
+fn default_transition_type() -> String {
+    "none".into()
+}
+fn default_original_volume() -> f64 {
+    100.0
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CropRect {
+    #[serde(default)]
+    pub x: f64,
+    #[serde(default)]
+    pub y: f64,
+    #[serde(default = "default_speed")]
+    pub w: f64,
+    #[serde(default = "default_speed")]
+    pub h: f64,
+}
+
+impl Default for CropRect {
+    fn default() -> Self {
+        Self { x: 0.0, y: 0.0, w: 1.0, h: 1.0 }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ClipAnimation {
+    #[serde(default = "default_transition_type")]
+    pub r#type: String,
+    #[serde(default = "default_anim_duration")]
+    pub duration: f64,
+}
+
+impl Default for ClipAnimation {
+    fn default() -> Self {
+        Self { r#type: "none".into(), duration: default_anim_duration() }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ClipTransition {
+    #[serde(default = "default_transition_type")]
+    pub r#type: String,
+    #[serde(default = "default_anim_duration")]
+    pub duration: f64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Segment {
     pub id: String,
     pub start: f64,
     pub end: f64,
+    #[serde(default = "default_speed")]
+    pub speed: f64,
+    #[serde(default)]
+    pub crop: CropRect,
+    #[serde(default)]
+    pub rotation: f64,
+    #[serde(default)]
+    pub enter: ClipAnimation,
+    #[serde(default)]
+    pub exit: ClipAnimation,
+    #[serde(default)]
+    pub transition: ClipTransition,
+}
+
+impl Default for Segment {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            start: 0.0,
+            end: 0.0,
+            speed: 1.0,
+            crop: CropRect::default(),
+            rotation: 0.0,
+            enter: ClipAnimation::default(),
+            exit: ClipAnimation::default(),
+            transition: ClipTransition::default(),
+        }
+    }
+}
+
+impl Default for ClipTransition {
+    fn default() -> Self {
+        Self { r#type: "none".into(), duration: default_anim_duration() }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -250,6 +340,10 @@ pub struct MusicTrack {
     #[serde(default = "default_music_volume")]
     pub volume: f64,
     #[serde(default)]
+    pub fade_in: f64,
+    #[serde(default)]
+    pub fade_out: f64,
+    #[serde(default)]
     pub library_id: String,
 }
 
@@ -275,6 +369,9 @@ pub struct Project {
     pub zoom: ZoomStyle,
     #[serde(default)]
     pub audio_mute: bool,
+    /// 原声音量百分比（0–200）；默认 100
+    #[serde(default = "default_original_volume")]
+    pub original_volume: f64,
     /// 背景音乐轨；不设置时只使用原声
     #[serde(default)]
     pub music: Option<MusicTrack>,

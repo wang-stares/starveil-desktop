@@ -1,6 +1,10 @@
 import { useMemo, useState } from "react";
 import {
+  ArrowLeftRight,
   Captions as CaptionsIcon,
+  Crop,
+  Film,
+  Gauge,
   Image as ImageIcon,
   Layers,
   MousePointer2,
@@ -8,6 +12,7 @@ import {
   Pipette,
   Play,
   RotateCcw,
+  RotateCw,
   SlidersHorizontal,
   Sparkles,
   Trash2,
@@ -21,7 +26,28 @@ import { api } from "../lib/tauri";
 import { useApp } from "../store/app";
 import { Segmented, Slider, Toggle } from "./ui";
 import { ColorPickerDialog } from "./ColorPickerDialog";
-import type { FrameStyle, Ratio } from "../lib/types";
+import type { ClipAnimationType, FrameStyle, Ratio, Segment, TransitionType } from "../lib/types";
+import {
+  ANIMATION_MAX,
+  ANIMATION_MIN,
+  CROP_PRESETS,
+  DEFAULT_ANIM_DURATION,
+  DEFAULT_TRANSITION_DURATION,
+  ENTER_ANIMATIONS,
+  EXIT_ANIMATIONS,
+  FULL_CROP,
+  ROTATION_LIMIT,
+  SPEED_MAX,
+  SPEED_MIN,
+  TRANSITION_MAX,
+  TRANSITION_MIN,
+  TRANSITIONS,
+  clipSpeed,
+  cropForAspect,
+  defaultAnimation,
+  defaultTransition,
+  sanitizeCrop,
+} from "../lib/timeline";
 
 function Section({
   icon,
@@ -222,6 +248,19 @@ function CanvasSection() {
             label="静音原声"
           />
         </div>
+        {project.asset.hasAudio && !project.audioMute && (
+          <Slider
+            label="原声音量"
+            value={Math.round(project.originalVolume ?? 100)}
+            min={0}
+            max={200}
+            step={1}
+            unit="%"
+            defaultValue={100}
+            onChange={(v) => useEditor.getState().mutate((d) => (d.originalVolume = v), { coalesce: "original-volume" })}
+          />
+        )}
+        <p className="insp-desc">原声、配乐与片段变速会按同一时间线混合；转场处的两段原声自动交叉淡化。</p>
       </Section>
 
       {picker && (
@@ -649,6 +688,317 @@ function CaptionSection() {
   );
 }
 
+
+const SPEED_PRESETS = [0.5, 0.75, 1, 1.25, 1.5, 2, 4];
+const ROTATION_PRESETS = [-30, -15, 0, 15, 30];
+
+function ClipSection() {
+  const project = useEditor((s) => s.project)!;
+  const selectedId = useEditor((s) => s.selectedSegmentId);
+  const idx = project.segments.findIndex((s) => s.id === selectedId);
+  const seg: Segment | undefined = idx >= 0 ? project.segments[idx] : undefined;
+
+  if (!seg) {
+    return (
+      <div className="clip-empty">
+        <Film size={22} />
+        <p>先在时间线上点选一个画面片段</p>
+        <span>选中后可以调整变速、裁剪、旋转、入场 / 出场动画，以及与上一段之间的转场。</span>
+      </div>
+    );
+  }
+
+  const mutateSeg = (fn: (s: Segment) => void, coalesce?: string) => {
+    useEditor.getState().mutate(
+      (d) => {
+        const target = d.segments.find((x) => x.id === seg.id);
+        if (target) fn(target);
+      },
+      coalesce ? { coalesce } : undefined,
+    );
+  };
+
+  const sourceAspect = project.asset.width / Math.max(1, project.asset.height);
+  const crop = sanitizeCrop(seg.crop);
+  const hasSlackX = 1 - crop.w > 0.01;
+  const hasSlackY = 1 - crop.h > 0.01;
+  const offsetX = hasSlackX ? Math.round(((crop.x - (1 - crop.w) / 2) / ((1 - crop.w) / 2)) * 100) : 0;
+  const offsetY = hasSlackY ? Math.round(((crop.y - (1 - crop.h) / 2) / ((1 - crop.h) / 2)) * 100) : 0;
+  const activeCropPreset = CROP_PRESETS.find((preset) => {
+    if (preset.id === "original") return crop.w > 0.995 && crop.h > 0.995;
+    const target = preset.w / preset.h;
+    const current = (crop.w / crop.h) * sourceAspect;
+    return Math.abs(current - target) / target < 0.025 && (crop.w < 0.995 || crop.h < 0.995 || Math.abs(target - sourceAspect) / sourceAspect < 0.025);
+  });
+  const speed = clipSpeed(seg);
+  const sourceDur = Math.max(0, seg.end - seg.start);
+  const outDur = sourceDur / speed;
+  const isFirst = idx === 0;
+  const tr = seg.transition ?? defaultTransition("none");
+  const trActive = tr.type !== "none";
+
+  const applyCropPreset = (presetId: string) => {
+    mutateSeg((s) => {
+      s.crop = cropForAspect(presetId, sourceAspect, offsetX / 100, offsetY / 100);
+    });
+  };
+
+  return (
+    <>
+      <Section icon={<Film size={14} />} title={`片段 ${idx + 1} / ${project.segments.length}`} hint={`${fmtTimecode(seg.start)} → ${fmtTimecode(seg.end)} 源`}>
+        <div className="clip-summary">
+          <div>
+            <b className="mono">{fmtTimecode(sourceDur)}</b>
+            <span>源素材时长</span>
+          </div>
+          <div>
+            <b className="mono">{outDur.toFixed(2)}s</b>
+            <span>变速后成片时长</span>
+          </div>
+          <div>
+            <b className="mono">{speed.toFixed(2)}×</b>
+            <span>当前速度</span>
+          </div>
+        </div>
+      </Section>
+
+      <Section icon={<Gauge size={14} />} title="变速" hint="0.25× – 4× · 保持音高">
+        <Slider
+          label="播放速度"
+          value={speed}
+          min={SPEED_MIN}
+          max={SPEED_MAX}
+          step={0.05}
+          defaultValue={1}
+          format={(v) => `${v.toFixed(2)}×`}
+          onChange={(v) => mutateSeg((s) => (s.speed = Math.round(v * 100) / 100), "clip-speed")}
+        />
+        <div className="clip-presets">
+          {SPEED_PRESETS.map((v) => (
+            <button
+              key={v}
+              type="button"
+              className={`clip-chip ${Math.abs(speed - v) < 0.011 ? "is-active" : ""}`}
+              onClick={() => mutateSeg((s) => (s.speed = v))}
+            >
+              {v}×
+            </button>
+          ))}
+        </div>
+        <p className="insp-desc">慢动作最低 0.25×，快进最高 4×；时间线、字幕位置与导出会一起重算，原声变速时保持音高。</p>
+      </Section>
+
+      <Section icon={<Crop size={14} />} title="画面裁剪" hint={activeCropPreset?.label ?? "自定义"}>
+        <div className="clip-presets">
+          {CROP_PRESETS.map((preset) => (
+            <button
+              key={preset.id}
+              type="button"
+              className={`clip-chip ${activeCropPreset?.id === preset.id ? "is-active" : ""}`}
+              onClick={() => applyCropPreset(preset.id)}
+            >
+              {preset.label}
+            </button>
+          ))}
+        </div>
+        {hasSlackX ? (
+          <Slider
+            label="水平取景"
+            value={offsetX}
+            min={-100}
+            max={100}
+            step={1}
+            unit="%"
+            defaultValue={0}
+            onChange={(v) =>
+              mutateSeg((s) => {
+                const c = sanitizeCrop(s.crop);
+                c.x = ((1 - c.w) / 2) * (1 + v / 100);
+                s.crop = sanitizeCrop(c);
+              }, "crop-x")
+            }
+          />
+        ) : null}
+        {hasSlackY ? (
+          <Slider
+            label="垂直取景"
+            value={offsetY}
+            min={-100}
+            max={100}
+            step={1}
+            unit="%"
+            defaultValue={0}
+            onChange={(v) =>
+              mutateSeg((s) => {
+                const c = sanitizeCrop(s.crop);
+                c.y = ((1 - c.h) / 2) * (1 + v / 100);
+                s.crop = sanitizeCrop(c);
+              }, "crop-y")
+            }
+          />
+        ) : null}
+        {!hasSlackX && !hasSlackY && <p className="insp-desc">当前是完整原画面；选择 16:9、9:16、1:1 等比例后即可微调取景位置。</p>}
+        <button type="button" className="btn btn-ghost btn-sm clip-reset-line" onClick={() => mutateSeg((s) => (s.crop = { ...FULL_CROP }))}>
+          <RotateCcw size={12} /> 还原完整画面
+        </button>
+      </Section>
+
+      <Section icon={<RotateCw size={14} />} title="旋转" hint="自动放大铺满，不露黑边">
+        <Slider
+          label="旋转角度"
+          value={seg.rotation ?? 0}
+          min={-ROTATION_LIMIT}
+          max={ROTATION_LIMIT}
+          step={1}
+          unit="°"
+          defaultValue={0}
+          onChange={(v) => mutateSeg((s) => (s.rotation = v), "clip-rotation")}
+        />
+        <div className="clip-presets">
+          {ROTATION_PRESETS.map((v) => (
+            <button
+              key={v}
+              type="button"
+              className={`clip-chip ${Math.abs((seg.rotation ?? 0) - v) < 0.5 ? "is-active" : ""}`}
+              onClick={() => mutateSeg((s) => (s.rotation = v))}
+            >
+              {v === 0 ? "回正" : `${v > 0 ? "+" : ""}${v}°`}
+            </button>
+          ))}
+        </div>
+      </Section>
+
+      <Section icon={<Sparkles size={14} />} title="入场 / 出场动画" hint="缩放、位移与透明度">
+        <div className="clip-anim-block">
+          <div className="clip-anim-title">入场</div>
+          <div className="clip-presets">
+            {(ENTER_ANIMATIONS as { id: ClipAnimationType; label: string }[]).map((a) => (
+              <button
+                key={a.id}
+                type="button"
+                className={`clip-chip ${(seg.enter?.type ?? "none") === a.id ? "is-active" : ""}`}
+                onClick={() =>
+                  mutateSeg((s) => {
+                    const prev = s.enter ?? defaultAnimation("none");
+                    s.enter = a.id === "none" ? defaultAnimation("none") : { type: a.id, duration: prev.duration || DEFAULT_ANIM_DURATION };
+                  })
+                }
+              >
+                {a.label}
+              </button>
+            ))}
+          </div>
+          {seg.enter?.type !== "none" && (
+            <Slider
+              label="入场时长"
+              value={seg.enter.duration}
+              min={ANIMATION_MIN}
+              max={ANIMATION_MAX}
+              step={0.1}
+              unit="s"
+              defaultValue={DEFAULT_ANIM_DURATION}
+              onChange={(v) => mutateSeg((s) => (s.enter.duration = v), "enter-dur")}
+            />
+          )}
+        </div>
+        <div className="clip-anim-block">
+          <div className="clip-anim-title">出场</div>
+          <div className="clip-presets">
+            {(EXIT_ANIMATIONS as { id: ClipAnimationType; label: string }[]).map((a) => (
+              <button
+                key={a.id}
+                type="button"
+                className={`clip-chip ${(seg.exit?.type ?? "none") === a.id ? "is-active" : ""}`}
+                onClick={() =>
+                  mutateSeg((s) => {
+                    const prev = s.exit ?? defaultAnimation("none");
+                    s.exit = a.id === "none" ? defaultAnimation("none") : { type: a.id, duration: prev.duration || DEFAULT_ANIM_DURATION };
+                  })
+                }
+              >
+                {a.label}
+              </button>
+            ))}
+          </div>
+          {seg.exit?.type !== "none" && (
+            <Slider
+              label="出场时长"
+              value={seg.exit.duration}
+              min={ANIMATION_MIN}
+              max={ANIMATION_MAX}
+              step={0.1}
+              unit="s"
+              defaultValue={DEFAULT_ANIM_DURATION}
+              onChange={(v) => mutateSeg((s) => (s.exit.duration = v), "exit-dur")}
+            />
+          )}
+        </div>
+        <p className="insp-desc">动画只作用于画面内容，画布背景、样机外框、字幕与点击涟漪保持稳定；入场和出场合计不超过片段时长的 80%。</p>
+      </Section>
+
+      <Section icon={<ArrowLeftRight size={14} />} title="片头转场" hint={isFirst ? "首段无片头" : trActive ? "与上一段重叠过渡" : "直接硬切"}>
+        {isFirst ? (
+          <p className="insp-desc">这是第一段画面，没有上一段可以衔接；转场添加在两个片段之间的接缝上。</p>
+        ) : (
+          <>
+            <div className="clip-transition-grid">
+              {(TRANSITIONS as { id: TransitionType; label: string }[]).map((t) => (
+                <button
+                  key={t.id}
+                  type="button"
+                  className={`clip-transition-chip ${(tr.type ?? "none") === t.id ? "is-active" : ""}`}
+                  onClick={() =>
+                    mutateSeg((s) => {
+                      const prev = s.transition ?? defaultTransition("none");
+                      s.transition =
+                        t.id === "none"
+                          ? defaultTransition("none")
+                          : { type: t.id, duration: prev.duration || DEFAULT_TRANSITION_DURATION };
+                    })
+                  }
+                >
+                  {t.label}
+                </button>
+              ))}
+            </div>
+            {trActive && (
+              <Slider
+                label="转场时长"
+                value={tr.duration}
+                min={TRANSITION_MIN}
+                max={TRANSITION_MAX}
+                step={0.1}
+                unit="s"
+                defaultValue={DEFAULT_TRANSITION_DURATION}
+                onChange={(v) => mutateSeg((s) => (s.transition.duration = v), "transition-dur")}
+              />
+            )}
+            <p className="insp-desc">叠化 / 闪黑 / 闪白 / 左推 / 右推会占用两段画面的重叠时间，总片长相应缩短；最长不超过较短一段的一半。</p>
+          </>
+        )}
+      </Section>
+
+      <Section icon={<RotateCcw size={14} />} title="重置片段" hint="不影响相邻转场">
+        <button
+          type="button"
+          className="btn btn-ghost btn-sm clip-reset-line"
+          onClick={() =>
+            mutateSeg((s) => {
+              s.speed = 1;
+              s.crop = { ...FULL_CROP };
+              s.rotation = 0;
+              s.enter = defaultAnimation("none");
+              s.exit = defaultAnimation("none");
+            })
+          }
+        >
+          <RotateCcw size={12} /> 还原变速、裁剪、旋转与动画
+        </button>
+      </Section>
+    </>
+  );
+}
+
 export function Inspector() {
   const focus = useEditor((s) => s.inspectorFocus);
   const setFocus = useEditor((s) => s.setInspectorFocus);
@@ -656,7 +1006,7 @@ export function Inspector() {
     <aside className="inspector glass-panel">
       <div className="inspector-head">
         <div className="inspector-title">
-          {focus === "canvas" ? "画布" : focus === "motion" ? "运镜" : focus === "grade" ? "调色" : "字幕"}
+          {focus === "canvas" ? "画布" : focus === "motion" ? "运镜" : focus === "grade" ? "调色" : focus === "clip" ? "片段" : "字幕"}
         </div>
         <Segmented
           size="sm"
@@ -664,6 +1014,7 @@ export function Inspector() {
           onChange={setFocus}
           options={[
             { value: "canvas", label: "画布" },
+            { value: "clip", label: "片段" },
             { value: "motion", label: "运镜" },
             { value: "grade", label: "调色" },
             { value: "captions", label: "字幕" },
@@ -675,6 +1026,7 @@ export function Inspector() {
         {focus === "motion" && <MotionSection />}
         {focus === "grade" && <GradeSection />}
         {focus === "captions" && <CaptionSection />}
+        {focus === "clip" && <ClipSection />}
       </div>
     </aside>
   );

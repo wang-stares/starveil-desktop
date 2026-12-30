@@ -164,15 +164,163 @@ fn seg_out_frames(len: f64, fps: f64) -> u64 {
     (len.max(0.0) * fps).round() as u64
 }
 
-/// 每一段画面在成片时间轴上的起始时间（秒）。字幕、动画与画面都以这张表为准。
-fn timeline_offsets(segments: &[Segment], fps: f64) -> Vec<f64> {
-    let mut acc = 0.0f64;
-    let mut out = Vec::with_capacity(segments.len());
-    for s in segments {
-        out.push(acc);
-        acc += seg_out_frames(s.end - s.start, fps) as f64 / fps;
+const SPEED_MIN: f64 = 0.25;
+const SPEED_MAX: f64 = 4.0;
+const TRANSITION_MIN: f64 = 0.2;
+const TRANSITION_MAX: f64 = 1.5;
+#[allow(dead_code)]
+const ANIMATION_MIN: f64 = 0.2;
+#[allow(dead_code)]
+const ANIMATION_MAX: f64 = 2.0;
+const DEFAULT_TRANSITION_DURATION: f64 = 0.5;
+#[allow(dead_code)]
+const DEFAULT_ANIM_DURATION: f64 = 0.5;
+
+fn clip_speed(seg: &Segment) -> f64 {
+    if seg.speed.is_finite() { seg.speed.clamp(SPEED_MIN, SPEED_MAX) } else { 1.0 }
+}
+
+/// 片段变速后的成片时长（秒）。
+fn clip_out_duration(seg: &Segment) -> f64 {
+    let len = (seg.end - seg.start).max(0.0);
+    len / clip_speed(seg)
+}
+
+fn valid_transition(ty: &str) -> bool {
+    matches!(ty, "dissolve" | "black" | "white" | "push-left" | "push-right")
+}
+
+/// 与前端 timeline.ts 的 effectiveTransitionDuration 保持一致：转场归属后一段的片头。
+fn effective_transition_duration(segments: &[Segment], idx: usize) -> f64 {
+    if idx == 0 || idx >= segments.len() {
+        return 0.0;
     }
-    out
+    let tr = &segments[idx].transition;
+    if !valid_transition(&tr.r#type) {
+        return 0.0;
+    }
+    let want = if tr.duration.is_finite() {
+        tr.duration.clamp(TRANSITION_MIN, TRANSITION_MAX)
+    } else {
+        DEFAULT_TRANSITION_DURATION
+    };
+    let max = clip_out_duration(&segments[idx - 1]).min(clip_out_duration(&segments[idx])) * 0.5;
+    if max < TRANSITION_MIN {
+        return 0.0;
+    }
+    want.min(max).max(TRANSITION_MIN)
+}
+
+#[allow(dead_code)]
+#[derive(Clone, Debug)]
+struct TimelineSpan {
+    index: usize,
+    start: f64,
+    end: f64,
+    duration: f64,
+    source_start: f64,
+    source_end: f64,
+    speed: f64,
+    transition_type: String,
+    transition_duration: f64,
+    transition_start: f64,
+}
+
+/// 连续时间版本的时间线布局（用于音频滤镜与单元测试）。
+fn build_timeline_layout(segments: &[Segment]) -> (Vec<TimelineSpan>, f64) {
+    let mut spans = Vec::with_capacity(segments.len());
+    let mut prev_end = 0.0f64;
+    for (i, seg) in segments.iter().enumerate() {
+        let duration = clip_out_duration(seg);
+        let td = effective_transition_duration(segments, i);
+        let start = if i == 0 { 0.0 } else { (prev_end - td).max(0.0) };
+        let end = start + duration;
+        spans.push(TimelineSpan {
+            index: i,
+            start,
+            end,
+            duration,
+            source_start: seg.start,
+            source_end: seg.end,
+            speed: clip_speed(seg),
+            transition_type: if td > 0.0 { seg.transition.r#type.clone() } else { "none".into() },
+            transition_duration: td,
+            transition_start: start,
+        });
+        prev_end = end;
+    }
+    (spans, prev_end)
+}
+
+#[derive(Clone, Debug)]
+struct FrameSpan {
+    index: usize,
+    start_f: u64,
+    end_f: u64,
+    dur_f: u64,
+    speed: f64,
+    source_start: f64,
+    source_end: f64,
+    transition_type: String,
+    td_f: u64,
+}
+
+/// 逐帧量化的时间线布局：转场让后段起点前移，总帧数相应减少。
+fn build_frame_layout(segments: &[Segment], fps: f64) -> Vec<FrameSpan> {
+    let fps = fps.max(1.0);
+    let mut spans: Vec<FrameSpan> = Vec::with_capacity(segments.len());
+    let mut prev_end = 0u64;
+    let mut prev_dur = 0u64;
+    for (i, seg) in segments.iter().enumerate() {
+        let dur_f = seg_out_frames(clip_out_duration(seg), fps);
+        let td_sec = effective_transition_duration(segments, i);
+        let mut td_f = (td_sec * fps).round() as u64;
+        let max_td = prev_dur.min(dur_f) / 2;
+        if td_f > max_td {
+            td_f = max_td;
+        }
+        if i == 0 || td_f == 0 || dur_f == 0 {
+            td_f = 0;
+        }
+        let start_f = if i == 0 { 0 } else { prev_end.saturating_sub(td_f) };
+        let end_f = start_f + dur_f;
+        spans.push(FrameSpan {
+            index: i,
+            start_f,
+            end_f,
+            dur_f,
+            speed: clip_speed(seg),
+            source_start: seg.start,
+            source_end: seg.end,
+            transition_type: if td_f > 0 { seg.transition.r#type.clone() } else { "none".into() },
+            td_f,
+        });
+        prev_end = end_f;
+        prev_dur = dur_f;
+    }
+    spans
+}
+
+fn active_frame_spans(spans: &[FrameSpan], frame: u64) -> Vec<usize> {
+    let mut active: Vec<usize> = spans
+        .iter()
+        .enumerate()
+        .filter(|(_, sp)| sp.dur_f > 0 && frame >= sp.start_f && frame < sp.end_f)
+        .map(|(i, _)| i)
+        .collect();
+    if active.len() > 2 {
+        active = vec![active[0], *active.last().unwrap()];
+    }
+    active
+}
+
+/// 每一段画面在成片时间轴上的起始时间（秒），按导出帧率量化。
+#[allow(dead_code)]
+fn timeline_offsets(segments: &[Segment], fps: f64) -> Vec<f64> {
+    build_frame_layout(segments, fps)
+        .iter()
+        .map(|sp| sp.start_f as f64 / fps)
+        .collect()
 }
 
 #[derive(Clone)]
@@ -877,16 +1025,166 @@ impl ColorGrade {
 
 /* ============================ 合成一帧 ============================ */
 
+#[derive(Clone, Copy)]
+struct AnimState {
+    alpha: f64,
+    scale: f64,
+    dx: f64,
+    dy: f64,
+}
+
+impl Default for AnimState {
+    fn default() -> Self {
+        Self { alpha: 1.0, scale: 1.0, dx: 0.0, dy: 0.0 }
+    }
+}
+
+fn smooth_unit(p: f64) -> f64 {
+    let c = clamp(p, 0.0, 1.0);
+    c * c * (3.0 - 2.0 * c)
+}
+
+fn effective_animations(seg: &Segment) -> (ClipAnimation, ClipAnimation) {
+    let dur = clip_out_duration(seg).max(0.0);
+    let cap = dur * 0.4;
+    let mut ent = if seg.enter.r#type == "none" || cap <= 0.0 { 0.0 } else { seg.enter.duration.clamp(0.0, cap) };
+    let mut ext = if seg.exit.r#type == "none" || cap <= 0.0 { 0.0 } else { seg.exit.duration.clamp(0.0, cap) };
+    let total = ent + ext;
+    let max_sum = dur * 0.8;
+    if total > max_sum && total > 1e-9 {
+        let k = max_sum / total;
+        ent *= k;
+        ext *= k;
+    }
+    (
+        ClipAnimation { r#type: seg.enter.r#type.clone(), duration: ent },
+        ClipAnimation { r#type: seg.exit.r#type.clone(), duration: ext },
+    )
+}
+
+fn apply_animation(st: &mut AnimState, ty: &str, p: f64, is_enter: bool, canvas_w: f64, canvas_h: f64) {
+    let e = smooth_unit(p);
+    match ty {
+        "fade" => st.alpha *= if is_enter { e } else { 1.0 - e },
+        "zoom" => {
+            st.alpha *= if is_enter { e } else { 1.0 - e };
+            st.scale *= if is_enter { 0.86 + 0.14 * e } else { 1.0 - 0.14 * e };
+        }
+        "slide-up" => {
+            if is_enter {
+                st.dy += (1.0 - e) * canvas_h * 0.08;
+            }
+        }
+        "slide-down" => {
+            if !is_enter {
+                st.dy += e * canvas_h * 0.08;
+            }
+        }
+        "slide-left" => {
+            if is_enter {
+                st.dx += (1.0 - e) * canvas_w * 0.08;
+            }
+        }
+        "slide-right" => {
+            if !is_enter {
+                st.dx += e * canvas_w * 0.08;
+            }
+        }
+        _ => {}
+    }
+}
+
+fn animation_at(seg: &Segment, local_out: f64, canvas_w: f64, canvas_h: f64) -> AnimState {
+    let mut st = AnimState::default();
+    let (enter, exit) = effective_animations(seg);
+    let dur = clip_out_duration(seg);
+    if enter.r#type != "none" && enter.duration > 0.0 && local_out < enter.duration {
+        apply_animation(&mut st, &enter.r#type, local_out / enter.duration, true, canvas_w, canvas_h);
+    }
+    if exit.r#type != "none" && exit.duration > 0.0 && local_out > dur - exit.duration {
+        apply_animation(&mut st, &exit.r#type, (local_out - (dur - exit.duration)) / exit.duration, false, canvas_w, canvas_h);
+    }
+    st
+}
+
+fn sanitize_crop(crop: &CropRect) -> CropRect {
+    let w = if crop.w.is_finite() { crop.w.clamp(0.05, 1.0) } else { 1.0 };
+    let h = if crop.h.is_finite() { crop.h.clamp(0.05, 1.0) } else { 1.0 };
+    let x = if crop.x.is_finite() { crop.x.clamp(0.0, 1.0 - w) } else { 0.0 };
+    let y = if crop.y.is_finite() { crop.y.clamp(0.0, 1.0 - h) } else { 0.0 };
+    CropRect { x, y, w, h }
+}
+
+/// 把裁剪框与点击缩放合并成最终源矩形（与前端 effectiveSourceRect 同步）。
+fn effective_source_rect(crop: &CropRect, vis: (f64, f64, f64, f64)) -> (f64, f64, f64, f64) {
+    let crop = sanitize_crop(crop);
+    let zoom = 1.0 / clamp(vis.2.min(1.0).max(1e-6), 1e-6, 1.0);
+    let cx = clamp(vis.0 + vis.2 / 2.0, 0.0, 1.0);
+    let cy = clamp(vis.1 + vis.3 / 2.0, 0.0, 1.0);
+    let lx = clamp((cx - crop.x) / crop.w, 0.0, 1.0);
+    let ly = clamp((cy - crop.y) / crop.h, 0.0, 1.0);
+    let lw = (1.0 / zoom).min(1.0);
+    let lh = lw;
+    let vx = clamp(lx - lw / 2.0, 0.0, 1.0 - lw);
+    let vy = clamp(ly - lh / 2.0, 0.0, 1.0 - lh);
+    (crop.x + vx * crop.w, crop.y + vy * crop.h, lw * crop.w, lh * crop.h)
+}
+
+fn rotation_cover_scale(rotation_deg: f64, aspect: f64) -> f64 {
+    let rad = rotation_deg.abs().to_radians();
+    let c = rad.cos();
+    let s = rad.sin();
+    let a = aspect.max(1e-6);
+    c + a.max(1.0 / a) * s
+}
+
+fn sample_rgb(src: &[u8], sw: u32, sh: u32, nx: f64, ny: f64) -> (f32, f32, f32) {
+    if sw == 0 || sh == 0 || src.len() < 3 {
+        return (0.0, 0.0, 0.0);
+    }
+    let x = clamp(nx, 0.0, 1.0) * (sw.saturating_sub(1)) as f64;
+    let y = clamp(ny, 0.0, 1.0) * (sh.saturating_sub(1)) as f64;
+    let x0 = x.floor() as u32;
+    let y0 = y.floor() as u32;
+    let x1 = (x0 + 1).min(sw - 1);
+    let y1 = (y0 + 1).min(sh - 1);
+    let tx = (x - x0 as f64) as f32;
+    let ty = (y - y0 as f64) as f32;
+    let idx = |px: u32, py: u32| ((py as usize * sw as usize + px as usize) * 3).min(src.len().saturating_sub(3));
+    let p00 = idx(x0, y0);
+    let p10 = idx(x1, y0);
+    let p01 = idx(x0, y1);
+    let p11 = idx(x1, y1);
+    let lerp = |a: u8, b: u8, c: u8, d: u8| -> f32 {
+        let top = a as f32 + (b as f32 - a as f32) * tx;
+        let bot = c as f32 + (d as f32 - c as f32) * tx;
+        top + (bot - top) * ty
+    };
+    (
+        lerp(src[p00], src[p10], src[p01], src[p11]),
+        lerp(src[p00 + 1], src[p10 + 1], src[p01 + 1], src[p11 + 1]),
+        lerp(src[p00 + 2], src[p10 + 2], src[p01 + 2], src[p11 + 2]),
+    )
+}
+
+struct ClipFrame<'a> {
+    index: usize,
+    source_t: f64,
+    local_out: f64,
+    src: Option<&'a [u8]>,
+}
+
 struct Composer {
     w: u32,
     h: u32,
-    /// 背景 + 阴影已经预先合成好，每帧直接克隆，省掉逐帧重画阴影
+    /// 背景 + 阴影 + 样机背框已经预先合成好，每帧直接克隆
     base: Vec<u8>,
     layout: Layout,
     scene: Scene,
     zoom: ZoomStyle,
     clicks: Vec<ClickEvent>,
     captions: Vec<Caption>,
+    segments: Vec<Segment>,
     src_w: u32,
     src_h: u32,
     fonts: FontSet,
@@ -895,21 +1193,38 @@ struct Composer {
 }
 
 impl Composer {
-    #[allow(clippy::too_many_arguments)]
-    fn render(&mut self, src_t: f64, timeline_t: f64, src: Option<&[u8]>) -> Vec<u8> {
+    /// 渲染单个片段图层：背景 + 内容（裁剪 / 旋转 / 动画 / 调色 / 质感 / 涟漪 / 玻璃描边 / 样机前框），不含字幕。
+    fn render_clip(&self, clip: &ClipFrame, timeline_t: f64) -> Vec<u8> {
         let (w, h) = (self.w, self.h);
         let mut canvas = self.base.clone();
         let l = &self.layout;
+        let Some(seg) = self.segments.get(clip.index) else { return canvas };
+        let anim = animation_at(seg, clip.local_out, w as f64, h as f64);
+        let alpha_anim = clamp(anim.alpha, 0.0, 1.0) as f32;
+        let (sw, sh) = (self.src_w.max(16), self.src_h.max(16));
+        let sample = zoom_at_ext(clip.source_t, &self.clicks, &self.zoom, timeline_t, self.duration);
+        let vis = visible_rect(sample);
+        let crop = sanitize_crop(&seg.crop);
+        let eff = effective_source_rect(&crop, vis);
 
-        // ---------- 画面 ----------
-        let (sw, sh) = if src.is_some() && self.src_w > 0 && self.src_h > 0 {
-            (self.src_w, self.src_h)
-        } else {
-            (self.src_w.max(16), self.src_h.max(16))
-        };
-        let src_aspect = sw as f64 / sh.max(1) as f64;
-        let sample = zoom_at_ext(src_t, &self.clicks, &self.zoom, timeline_t, self.duration);
-        let (vx, vy, vw, vh) = visible_rect(sample);
+        // 裁剪后的显示矩形：按裁剪内容宽高比等比放进内容区，多出来的部分用深色底衬住
+        let crop_aspect = ((eff.2 * sw as f64).max(1.0)) / ((eff.3 * sh as f64).max(1.0));
+        let mut vw = l.w;
+        let mut vh = l.w / crop_aspect;
+        if vh > l.h {
+            vh = l.h;
+            vw = l.h * crop_aspect;
+        }
+        let vx = l.x + (l.w - vw) / 2.0;
+        let vy = l.y + (l.h - vh) / 2.0;
+        let cx = l.x + l.w / 2.0;
+        let cy = l.y + l.h / 2.0;
+        let rad = (seg.rotation * std::f64::consts::PI) / 180.0;
+        let cos_r = rad.cos();
+        let sin_r = rad.sin();
+        let rot_scale = if seg.rotation.abs() > 1e-6 { rotation_cover_scale(seg.rotation, crop_aspect) } else { 1.0 };
+
+        let anim_scale = anim.scale.max(1e-4) as f32;
         let grade = ColorGrade::from_scene(&self.scene);
         let vig = clamp(self.scene.vignette / 100.0, 0.0, 1.0) * 0.72;
         let grain = clamp(self.scene.grain / 100.0, 0.0, 1.0) as f32;
@@ -922,7 +1237,7 @@ impl Composer {
                 if !c.enabled {
                     continue;
                 }
-                let dt = src_t - c.t;
+                let dt = clip.source_t - c.t;
                 if !(0.0..=1.2).contains(&dt) {
                     continue;
                 }
@@ -933,116 +1248,113 @@ impl Composer {
             if let Some((c, dt)) = best {
                 let fade = smoothstep(0.0, 0.12, dt) * (1.0 - smoothstep(0.75, 1.2, dt));
                 if fade > 0.002 {
-                    let nx = ((c.x - vx) / vw.max(1e-4)) as f32;
-                    let ny = ((c.y - vy) / vh.max(1e-4)) as f32;
-                    if (-0.25..=1.25).contains(&nx) && (-0.25..=1.25).contains(&ny) {
-                        spot = Some((nx, ny, fade));
-                    }
+                    let nx = ((c.x - eff.0) / eff.2.max(1e-4)) as f32;
+                    let ny = ((c.y - eff.1) / eff.3.max(1e-4)) as f32;
+                    spot = Some((nx, ny, fade));
                 }
             }
         }
 
-        if let Some(src) = src {
-            if src.len() >= (sw * sh * 3) as usize {
-                let sx0 = ((vx * sw as f64).round() as i64).clamp(0, sw as i64 - 1) as u32;
-                let sy0 = ((vy * sh as f64).round() as i64).clamp(0, sh as i64 - 1) as u32;
-                let cw_src = ((vw * sw as f64).round() as u32).max(1).min(sw - sx0);
-                let ch_src = ((vh * sh as f64).round() as u32).max(1).min(sh - sy0);
-                let row_bytes = (cw_src * 3) as usize;
-                let mut crop = image::RgbImage::new(cw_src, ch_src);
-                let dst = crop.as_mut();
-                for row in 0..ch_src as usize {
-                    let s0 = (((sy0 as usize + row) * sw as usize) + sx0 as usize) * 3;
-                    let d0 = row * row_bytes;
-                    dst[d0..d0 + row_bytes].copy_from_slice(&src[s0..s0 + row_bytes]);
-                }
-                let out_w = (l.w.round() as u32).max(2);
-                let out_h = (l.h.round() as u32).max(2);
-                let mut resized = image::imageops::resize(&crop, out_w, out_h, image::imageops::FilterType::CatmullRom);
-                if self.scene.flip_h {
-                    resized = image::imageops::flip_horizontal(&resized);
-                }
-                if self.scene.flip_v {
-                    resized = image::imageops::flip_vertical(&resized);
-                }
-                let rbuf = resized.as_raw();
-                let ox = l.x.round() as i32;
-                let oy = l.y.round() as i32;
+        if let Some(src) = clip.src {
+            if src.len() >= (sw * sh * 3) as usize && alpha_anim > 0.001 {
+                let stroke = ((w as f64 * 0.0012) as f32).max(1.0);
+                let x0 = l.x.floor().max(0.0) as u32;
+                let x1 = (l.x + l.w).ceil().min(w as f64).max(0.0) as u32;
+                let y0 = l.y.floor().max(0.0) as u32;
+                let y1 = (l.y + l.h).ceil().min(h as f64).max(0.0) as u32;
                 let (lx, ly, lwf, lhf, lr) = (l.x as f32, l.y as f32, l.w as f32, l.h as f32, l.radius as f32);
-                for row in 0..out_h {
-                    let cy = oy + row as i32;
-                    if cy < 0 || cy >= h as i32 {
-                        continue;
-                    }
-                    let fy = cy as f32 + 0.5;
-                    for col in 0..out_w {
-                        let cx = ox + col as i32;
-                        if cx < 0 || cx >= w as i32 {
-                            continue;
-                        }
-                        let fx = cx as f32 + 0.5;
+                let matte = (11.0f32, 9.0f32, 19.0f32);
+                let (vcx, vcy) = (cx as f32, cy as f32);
+                for py in y0..y1 {
+                    let fy = py as f32 + 0.5;
+                    let row = (py * w) as usize * 3;
+                    for px in x0..x1 {
+                        let fx = px as f32 + 0.5;
                         let d = rrect_dist(fx, fy, lx, ly, lwf, lhf, lr);
                         if d > 0.5 {
                             continue;
                         }
                         let cov = (0.5 - d).clamp(0.0, 1.0);
-                        let si = ((row * out_w + col) * 3) as usize;
-                        let di = ((cy as u32 * w + cx as u32) * 3) as usize;
-                        let mut rf = rbuf[si] as f32;
-                        let mut gf = rbuf[si + 1] as f32;
-                        let mut bf = rbuf[si + 2] as f32;
-                        if grade.active {
-                            let (gr, gg, gb) = grade.apply(rf, gf, bf);
-                            rf = gr;
-                            gf = gg;
-                            bf = gb;
+                        if cov <= 0.0 {
+                            continue;
                         }
-                        if vig > 0.0 || grain > 0.0 || spot.is_some() {
-                            let mut mul = 1.0f32;
-                            if vig > 0.0 {
-                                let nx = ((fx - (lx + lwf * 0.5)) / (lwf * 0.5).max(1.0)) as f64;
-                                let ny = ((fy - (ly + lhf * 0.5)) / (lhf * 0.5).max(1.0)) as f64;
-                                let rr = (nx * nx + ny * ny).sqrt();
-                                let k = smoothstep(0.35, 1.25, rr) * vig * 0.72;
-                                mul *= (1.0 - k) as f32;
-                            }
-                            if let Some((snx, sny, sfade)) = spot {
-                                let sx = lx + snx * lwf;
-                                let sy = ly + sny * lhf;
-                                let dist = ((fx - sx).powi(2) + (fy - sy).powi(2)).sqrt() as f64;
-                                let radius = (lwf.min(lhf) * 0.34) as f64;
-                                let k = smoothstep(radius, radius * 2.0, dist) * spot_strength * 0.68 * sfade;
-                                mul *= (1.0 - k as f32).clamp(0.0, 1.0);
-                            }
-                            rf = (rf * mul).clamp(0.0, 255.0);
-                            gf = (gf * mul).clamp(0.0, 255.0);
-                            bf = (bf * mul).clamp(0.0, 255.0);
-                            if grain > 0.0 {
-                                let n = hash_noise(cx as u32, cy as u32, frame_seed);
-                                let delta = n * grain * 22.0;
-                                rf = (rf + delta).clamp(0.0, 255.0);
-                                gf = (gf + delta).clamp(0.0, 255.0);
-                                bf = (bf + delta).clamp(0.0, 255.0);
-                            }
+                        // 反解动画变换，得到内容虚拟坐标（此时仍在“未旋转的裁剪框”坐标里）
+                        let ux = (fx - vcx - anim.dx as f32) / anim_scale + vcx;
+                        let uy = (fy - vcy - anim.dy as f32) / anim_scale + vcy;
+                        // 反解翻转 + 旋转 + 铺满放大
+                        let mut u1 = ux - vcx;
+                        let mut v1 = uy - vcy;
+                        if self.scene.flip_h {
+                            u1 = -u1;
                         }
-                        if cov >= 0.999 {
-                            canvas[di] = rf as u8;
-                            canvas[di + 1] = gf as u8;
-                            canvas[di + 2] = bf as u8;
+                        if self.scene.flip_v {
+                            v1 = -v1;
+                        }
+                        let rx = cx + (u1 as f64 * cos_r + v1 as f64 * sin_r) / rot_scale;
+                        let ry = cy + (-(u1 as f64) * sin_r + v1 as f64 * cos_r) / rot_scale;
+                        let mut cr = matte.0;
+                        let mut cg = matte.1;
+                        let mut cb = matte.2;
+                        if rx >= vx && rx < vx + vw && ry >= vy && ry < vy + vh {
+                            let nx = eff.0 + ((rx - vx) / vw.max(1e-6)) * eff.2;
+                            let ny = eff.1 + ((ry - vy) / vh.max(1e-6)) * eff.3;
+                            let (mut rf, mut gf, mut bf) = sample_rgb(src, sw, sh, nx, ny);
+                            if grade.active {
+                                let (gr, gg, gb) = grade.apply(rf as f32, gf as f32, bf as f32);
+                                rf = gr as f32;
+                                gf = gg as f32;
+                                bf = gb as f32;
+                            }
+                            if vig > 0.0 || grain > 0.0 || spot.is_some() {
+                                let mut mul = 1.0f32;
+                                if vig > 0.0 {
+                                    let nxv = ((ux - (lx + lwf * 0.5)) / (lwf * 0.5).max(1.0)) as f64;
+                                    let nyv = ((uy - (ly + lhf * 0.5)) / (lhf * 0.5).max(1.0)) as f64;
+                                    let rr = (nxv * nxv + nyv * nyv).sqrt();
+                                    let k = smoothstep(0.35, 1.25, rr) * vig * 0.72;
+                                    mul *= (1.0 - k) as f32;
+                                }
+                                if let Some((snx, sny, sfade)) = spot {
+                                    // 聚光位置随动画一起缩放 / 位移
+                                    let sx0 = lx + snx * lwf;
+                                    let sy0 = ly + sny * lhf;
+                                    let sx = vcx + (sx0 - vcx) * anim_scale + anim.dx as f32;
+                                    let sy = vcy + (sy0 - vcy) * anim_scale + anim.dy as f32;
+                                    let dist = ((fx - sx).powi(2) + (fy - sy).powi(2)).sqrt() as f64;
+                                    let radius = (lwf.min(lhf) * 0.34) as f64;
+                                    let k = smoothstep(radius, radius * 2.0, dist) * spot_strength * 0.68 * sfade;
+                                    mul *= (1.0 - k as f32).clamp(0.0, 1.0);
+                                }
+                                rf *= mul;
+                                gf *= mul;
+                                bf *= mul;
+                                if grain > 0.0 {
+                                    let n = hash_noise(px, py, frame_seed);
+                                    let delta = n * grain * 22.0;
+                                    rf = (rf + delta).clamp(0.0, 255.0);
+                                    gf = (gf + delta).clamp(0.0, 255.0);
+                                    bf = (bf + delta).clamp(0.0, 255.0);
+                                }
+                            }
+                            cr = rf;
+                            cg = gf;
+                            cb = bf;
+                        }
+                        let a = cov * alpha_anim;
+                        let di = row + px as usize * 3;
+                        if a >= 0.999 {
+                            canvas[di] = cr as u8;
+                            canvas[di + 1] = cg as u8;
+                            canvas[di + 2] = cb as u8;
                         } else {
-                            let ia = 1.0 - cov;
-                            canvas[di] = (canvas[di] as f32 * ia + rf * cov) as u8;
-                            canvas[di + 1] = (canvas[di + 1] as f32 * ia + gf * cov) as u8;
-                            canvas[di + 2] = (canvas[di + 2] as f32 * ia + bf * cov) as u8;
+                            let ia = 1.0 - a;
+                            canvas[di] = (canvas[di] as f32 * ia + cr * a) as u8;
+                            canvas[di + 1] = (canvas[di + 1] as f32 * ia + cg * a) as u8;
+                            canvas[di + 2] = (canvas[di + 2] as f32 * ia + cb * a) as u8;
                         }
                     }
                 }
                 // ---------- 玻璃描边 ----------
-                let stroke = ((w as f64 * 0.0012) as f32).max(1.0);
-                let x0 = (l.x - 2.0).floor().max(0.0) as u32;
-                let x1 = (l.x + l.w + 2.0).ceil().min(w as f64).max(0.0) as u32;
-                let y0 = (l.y - 2.0).floor().max(0.0) as u32;
-                let y1 = (l.y + l.h + 2.0).ceil().min(h as f64).max(0.0) as u32;
                 for py in y0..y1 {
                     let fy = py as f32 + 0.5;
                     let row = (py * w) as usize * 3;
@@ -1054,41 +1366,46 @@ impl Composer {
                         }
                         let band = (stroke / 2.0 + 0.5 - (d + stroke / 2.0).abs()).clamp(0.0, 1.0);
                         if band > 0.0 {
-                            blend_px(&mut canvas, row + px as usize * 3, 255.0, 255.0, 255.0, 0.10 * band);
+                            blend_px(&mut canvas, row + px as usize * 3, 255.0, 255.0, 255.0, 0.10 * band * alpha_anim);
                         }
                     }
                 }
             }
         }
 
-        // ---------- 点击涟漪 ----------
-        if self.scene.show_clicks {
-            let unit = if l.w / src_aspect > l.h { l.h } else { l.w / src_aspect };
+        // ---------- 点击涟漪（跟随裁剪 / 旋转 / 动画） ----------
+        if self.scene.show_clicks && alpha_anim > 0.001 && clip.src.is_some() {
+            let unit = vw.min(vh);
             for c in &self.clicks {
                 if !c.enabled {
                     continue;
                 }
-                let dt = src_t - c.t;
+                let dt = clip.source_t - c.t;
                 if !(0.0..=0.72).contains(&dt) {
                     continue;
                 }
-                if c.x < vx || c.x > vx + vw || c.y < vy || c.y > vy + vh {
-                    continue;
-                }
-                let nx = (c.x - vx) / vw;
-                let ny = (c.y - vy) / vh;
-                if nx < -0.08 || nx > 1.08 || ny < -0.08 || ny > 1.08 {
+                let nx = (c.x - eff.0) / eff.2.max(1e-4);
+                let ny = (c.y - eff.1) / eff.3.max(1e-4);
+                if nx < -0.04 || nx > 1.04 || ny < -0.04 || ny > 1.04 {
                     continue;
                 }
                 let p = clamp(dt / 0.72, 0.0, 1.0);
                 let eased = 1.0 - (1.0 - p).powi(3);
-                let alpha = (1.0 - p).powf(1.4) as f32;
-                let cxp = (l.x + nx * l.w) as f32;
-                let cyp = (l.y + ny * l.h) as f32;
+                let alpha = ((1.0 - p).powf(1.4) as f32) * alpha_anim;
+                let mut px0 = vx + clamp(nx, 0.0, 1.0) * vw;
+                let mut py0 = vy + clamp(ny, 0.0, 1.0) * vh;
+                let dx = (px0 - cx) * rot_scale;
+                let dy = (py0 - cy) * rot_scale;
+                px0 = cx + dx * cos_r - dy * sin_r;
+                py0 = cy + dx * sin_r + dy * cos_r;
+                px0 = cx + (px0 - cx) * anim_scale as f64 + anim.dx;
+                py0 = cy + (py0 - cy) * anim_scale as f64 + anim.dy;
+
+                let cxp = px0 as f32;
+                let cyp = py0 as f32;
                 let ring_r = ((0.014 + 0.05 * eased) * unit) as f32;
                 let ring_lw = ((unit * 0.0075) as f32).max(1.5);
                 let dot_r = (unit * 0.011) as f32;
-                // 内圈柔光
                 let inner_r = ring_r * 0.55;
                 let ext = inner_r + 1.5;
                 draw_clipped(&mut canvas, w, h, l, cxp - ext, cyp - ext, cxp + ext, cyp + ext, |fx, fy| {
@@ -1096,14 +1413,12 @@ impl Composer {
                     let cov = (0.5 + inner_r - dist).clamp(0.0, 1.0);
                     (46.0, 107.0, 255.0, 0.16 * alpha * cov)
                 });
-                // 外环
                 let ext = ring_r + ring_lw + 1.5;
                 draw_clipped(&mut canvas, w, h, l, cxp - ext, cyp - ext, cxp + ext, cyp + ext, |fx, fy| {
                     let dist = ((fx - cxp).powi(2) + (fy - cyp).powi(2)).sqrt();
                     let cov = (0.5 + ring_lw / 2.0 - (dist - ring_r).abs()).clamp(0.0, 1.0);
                     (86.0, 136.0, 255.0, 0.9 * alpha * cov)
                 });
-                // 中心星点
                 let ext = dot_r + 1.5;
                 draw_clipped(&mut canvas, w, h, l, cxp - ext, cyp - ext, cxp + ext, cyp + ext, |fx, fy| {
                     let dist = ((fx - cxp).powi(2) + (fy - cyp).powi(2)).sqrt();
@@ -1112,8 +1427,74 @@ impl Composer {
                 });
             }
         }
+        draw_frame_front(&mut canvas, w, h, l);
+        canvas
+    }
 
-        // ---------- 字幕 ----------
+    /// 合成一帧：叠加转场（叠化 / 闪黑 / 闪白 / 推屏）、字幕与画面外框。
+    fn render(&mut self, timeline_t: f64, clips: &[ClipFrame], transition: Option<(&str, f64)>) -> Vec<u8> {
+        let (w, h) = (self.w, self.h);
+        let mut canvas = if clips.len() >= 2 && transition.is_some() {
+            let prev_canvas = self.render_clip(&clips[0], timeline_t);
+            let next_canvas = self.render_clip(&clips[1], timeline_t);
+            let (ty, p) = transition.unwrap();
+            let p = clamp(p, 0.0, 1.0);
+            match ty {
+                "dissolve" => {
+                    let mut out = prev_canvas;
+                    for i in 0..out.len() {
+                        out[i] = (out[i] as f64 * (1.0 - p) + next_canvas[i] as f64 * p).round().clamp(0.0, 255.0) as u8;
+                    }
+                    out
+                }
+                "black" | "white" => {
+                    let mut out = if p < 0.5 { prev_canvas } else { next_canvas };
+                    let c = if ty == "black" { 0.0f64 } else { 255.0f64 };
+                    let a = if p < 0.5 { p * 2.0 } else { (1.0 - p) * 2.0 };
+                    if a > 0.0001 {
+                        for v in out.iter_mut() {
+                            *v = (*v as f64 * (1.0 - a) + c * a).round().clamp(0.0, 255.0) as u8;
+                        }
+                    }
+                    out
+                }
+                "push-left" | "push-right" => {
+                    let dir = if ty == "push-left" { 1.0 } else { -1.0 };
+                    let mut out = self.base.clone();
+                    let shift_prev = -dir * p * w as f64;
+                    let shift_next = dir * (1.0 - p) * w as f64;
+                    for (src_canvas, dx) in [(&prev_canvas, shift_prev), (&next_canvas, shift_next)] {
+                        let offset = dx.round() as i64;
+                        let (sx_lo, sx_hi) = if offset >= 0 { (0i64, w as i64) } else { (-offset, w as i64) };
+                        let sx_hi = sx_hi.min(w as i64 - offset);
+                        let sx_lo = sx_lo.max(0);
+                        if sx_lo >= sx_hi {
+                            continue;
+                        }
+                        for y in 0..h {
+                            let row = (y as usize * w as usize) * 3;
+                            for sx in sx_lo..sx_hi {
+                                let tx = sx + offset;
+                                if tx < 0 || tx >= w as i64 {
+                                    continue;
+                                }
+                                let si = row + sx as usize * 3;
+                                let di = row + tx as usize * 3;
+                                out[di..di + 3].copy_from_slice(&src_canvas[si..si + 3]);
+                            }
+                        }
+                    }
+                    out
+                }
+                _ => next_canvas,
+            }
+        } else if let Some(clip) = clips.last() {
+            self.render_clip(clip, timeline_t)
+        } else {
+            self.base.clone()
+        };
+
+        // ---------- 字幕（转场期间只画一次，避免重影） ----------
         let wf = w as f64;
         let hf = h as f64;
         for cap in &self.captions {
@@ -1164,41 +1545,93 @@ impl Composer {
                 }
             }
         }
-        draw_frame_front(&mut canvas, w, h, l);
         canvas
     }
 }
 
 /* ============================ 音频滤镜 ============================ */
 
+fn atempo_filters(speed: f64) -> Vec<String> {
+    let mut v = speed.clamp(SPEED_MIN, SPEED_MAX);
+    let mut out = Vec::new();
+    while v > 2.0 + 1e-9 {
+        out.push("atempo=2.0".to_string());
+        v /= 2.0;
+    }
+    while v < 0.5 - 1e-9 {
+        out.push("atempo=0.5".to_string());
+        v /= 0.5;
+    }
+    if (v - 1.0).abs() > 1e-4 {
+        out.push(format!("atempo={:.4}", v));
+    }
+    if out.is_empty() {
+        out.push("atempo=1.0".to_string());
+    }
+    out
+}
+
+/// 逐段处理原声：裁剪 → 保音高变速 → 对齐成片时长 → 原声音量 → 转场处淡入淡出 → 延迟到片段起点 → 重叠混音。
 fn build_audio_filter(project: &Project, input_index: usize) -> Option<(String, String)> {
+    let (spans, _) = build_timeline_layout(&project.segments);
+    let gain = clamp(project.original_volume / 100.0, 0.0, 2.0);
     let mut parts: Vec<String> = Vec::new();
     let mut labels: Vec<String> = Vec::new();
     let mut idx = 0usize;
-    for seg in &project.segments {
-        let len = seg.end - seg.start;
-        if len <= 0.02 {
+    for (i, span) in spans.iter().enumerate() {
+        let seg = &project.segments[span.index];
+        let out_dur = clip_out_duration(seg);
+        if out_dur <= 0.02 {
             continue;
         }
         let start = seg.start.max(0.0);
         let end = seg.end.max(start + 0.01);
-        // apad 把比画面短的音轨补静音到与片段等长，避免逐段拼接后音画漂移
-        parts.push(format!(
-            "[{}:a]atrim=start={:.4}:end={:.4},asetpts=PTS-STARTPTS,apad=whole_dur={:.4}[s{}]",
-            input_index, start, end, len, idx
+        let speed = clip_speed(seg);
+        let mut chain = format!(
+            "[{}:a]atrim=start={:.4}:end={:.4},asetpts=PTS-STARTPTS",
+            input_index, start, end
+        );
+        for f in atempo_filters(speed) {
+            chain.push(',');
+            chain.push_str(&f);
+        }
+        // apad 补静音到准确成片时长，再裁掉 atempo 造成的毫秒级偏差
+        chain.push_str(&format!(
+            ",apad=whole_dur={:.4},atrim=start=0:end={:.4},asetpts=PTS-STARTPTS,volume={:.3}",
+            out_dur, out_dur, gain
         ));
+        let fade_in = if span.transition_duration > 0.001 { span.transition_duration.min(out_dur * 0.5) } else { 0.0 };
+        let fade_out = spans
+            .get(i + 1)
+            .map(|n| if n.transition_duration > 0.001 { n.transition_duration.min(out_dur * 0.5) } else { 0.0 })
+            .unwrap_or(0.0);
+        if fade_in > 0.0 {
+            chain.push_str(&format!(",afade=t=in:st=0:d={:.4}", fade_in));
+        }
+        if fade_out > 0.0 {
+            chain.push_str(&format!(",afade=t=out:st={:.4}:d={:.4}", (out_dur - fade_out).max(0.0), fade_out));
+        }
+        let delay_ms = (span.start.max(0.0) * 1000.0).round() as u64;
+        if delay_ms > 0 {
+            chain.push_str(&format!(",adelay=delays={}:all=1", delay_ms));
+        }
+        chain.push_str(&format!("[s{}]", idx));
+        parts.push(chain);
         labels.push(format!("[s{}]", idx));
         idx += 1;
     }
     if labels.is_empty() {
         return None;
     }
-    parts.push(format!("{}concat=n={}:v=0:a=1[aout]", labels.join(""), idx));
+    if idx == 1 {
+        parts.push(format!("{}anull[aout]", labels[0]));
+    } else {
+        parts.push(format!("{}amix=inputs={}:duration=longest:dropout_transition=0:normalize=0[aout]", labels.join(""), idx));
+    }
     Some((parts.join(";"), "[aout]".to_string()))
 }
 
-/// 把原声（按片段重排）与配乐（自动循环并裁到成片时长）混合成一条音轨。
-/// `orig_idx` 是原视频输入索引，`music_idx` 是配乐输入索引；两者可为 None。
+/// 把原声（逐段处理并重叠对齐）与配乐（循环裁到成片时长 + 淡入淡出）混合成一条音轨。
 fn build_mix_audio_filter(
     project: &Project,
     orig_idx: Option<usize>,
@@ -1213,12 +1646,23 @@ fn build_mix_audio_filter(
         })
     });
     let music_label = music_idx.map(|idx| {
-        let vol = project.music.as_ref().map(|m| m.volume).unwrap_or(80.0).clamp(0.0, 100.0) / 100.0;
+        let music = project.music.as_ref();
+        let vol = music.map(|m| m.volume).unwrap_or(80.0).clamp(0.0, 100.0) / 100.0;
         let dur = total_duration.max(0.05);
-        parts.push(format!(
-            "[{}:a]atrim=start=0:end={:.4},asetpts=PTS-STARTPTS,volume={:.3}[mout]",
+        let mut chain = format!(
+            "[{}:a]atrim=start=0:end={:.4},asetpts=PTS-STARTPTS,volume={:.3}",
             idx, dur, vol
-        ));
+        );
+        let fi = music.map(|m| m.fade_in.max(0.0)).unwrap_or(0.0).min(dur);
+        let fo = music.map(|m| m.fade_out.max(0.0)).unwrap_or(0.0).min(dur);
+        if fi > 0.001 {
+            chain.push_str(&format!(",afade=t=in:st=0:d={:.4}", fi));
+        }
+        if fo > 0.001 {
+            chain.push_str(&format!(",afade=t=out:st={:.4}:d={:.4}", (dur - fo).max(0.0), fo));
+        }
+        chain.push_str("[mout]");
+        parts.push(chain);
         "[mout]".to_string()
     });
     match (orig_label, music_label) {
@@ -1279,6 +1723,90 @@ impl Decoder {
     }
 }
 
+/// 每个片段按需启动一个顺序解码器，导出时只保留当前活跃（最多两段）的解码进程。
+struct SegmentFeed {
+    decoder: Option<Decoder>,
+    first_idx: i64,
+    cur_idx: i64,
+    eof: bool,
+    got_any: bool,
+    buf: Vec<u8>,
+}
+
+impl SegmentFeed {
+    fn new(frame_bytes: usize) -> Self {
+        Self {
+            decoder: None,
+            first_idx: 0,
+            cur_idx: 0,
+            eof: false,
+            got_any: false,
+            buf: vec![0u8; frame_bytes],
+        }
+    }
+
+    fn ensure_started(&mut self, ffmpeg: &Path, video: &Path, seg_start: f64, src_fps: f64) -> Result<(), String> {
+        if self.decoder.is_some() {
+            return Ok(());
+        }
+        let seek = (seg_start - 0.4).max(0.0);
+        let first_idx = (seek * src_fps).round() as i64;
+        let decoder = Decoder::spawn(ffmpeg, video, seek)?;
+        self.decoder = Some(decoder);
+        self.first_idx = first_idx;
+        self.cur_idx = first_idx;
+        self.eof = false;
+        self.got_any = false;
+        Ok(())
+    }
+
+    /// 读取到最接近 src_t 的源帧；素材耗尽时保持最后一帧，完全解不出时返回 None。
+    fn frame_at(&mut self, src_t: f64, src_fps: f64) -> Option<&[u8]> {
+        let target = ((src_t.max(0.0) * src_fps).floor() as i64).max(self.first_idx);
+        if !self.got_any && !self.eof {
+            let ok = match self.decoder.as_mut() {
+                Some(d) => d.read_frame(&mut self.buf),
+                None => false,
+            };
+            self.got_any = ok;
+            self.eof = !ok;
+        }
+        while self.got_any && !self.eof && self.cur_idx < target {
+            let ok = match self.decoder.as_mut() {
+                Some(d) => d.read_frame(&mut self.buf),
+                None => false,
+            };
+            if ok {
+                self.cur_idx += 1;
+            } else {
+                self.eof = true;
+            }
+        }
+        if self.got_any {
+            Some(&self.buf)
+        } else {
+            None
+        }
+    }
+
+    fn stop(&mut self) {
+        if let Some(d) = self.decoder.take() {
+            d.kill();
+        }
+    }
+}
+
+fn get_two_mut<T>(items: &mut [T], i: usize, j: usize) -> (&mut T, &mut T) {
+    debug_assert!(i != j && i < items.len() && j < items.len());
+    if i < j {
+        let (a, b) = items.split_at_mut(j);
+        (&mut a[i], &mut b[0])
+    } else {
+        let (a, b) = items.split_at_mut(i);
+        (&mut b[0], &mut a[j])
+    }
+}
+
 pub fn export_project(
     app: &AppHandle,
     project: &Project,
@@ -1311,7 +1839,7 @@ pub fn export_project(
                 "源视频没有音轨且没有配乐，无法只导出音频。".into()
             });
         }
-        let total_duration: f64 = project.segments.iter().map(|s| (s.end - s.start).max(0.0)).sum();
+        let (_, total_duration) = build_timeline_layout(&project.segments);
         let mut cmd = command(&ffmpeg);
         cmd.args(["-y", "-hide_banner", "-loglevel", "error", "-i"]).arg(&video_path);
         let mut music_idx = None;
@@ -1375,12 +1903,8 @@ pub fn export_project(
     } else {
         (1920, 1080)
     };
-    let out_offsets = timeline_offsets(&project.segments, out_fps as f64);
-    let total_frames: u64 = project
-        .segments
-        .iter()
-        .map(|s| seg_out_frames(s.end - s.start, out_fps as f64))
-        .sum();
+    let frame_spans = build_frame_layout(&project.segments, out_fps as f64);
+    let total_frames: u64 = frame_spans.iter().map(|s| s.end_f).max().unwrap_or(0);
     if total_frames == 0 {
         return Err("时间线为空，请先在时间线上保留至少一段画面。".into());
     }
@@ -1398,6 +1922,7 @@ pub fn export_project(
         zoom: project.zoom.clone(),
         clicks: project.clicks.clone(),
         captions: project.captions.clone(),
+        segments: project.segments.clone(),
         src_w: sw,
         src_h: sh,
         fonts: FontSet::load(),
@@ -1460,70 +1985,88 @@ pub fn export_project(
     let mut enc_stdin = encoder.stdin.take().ok_or_else(|| "无法写入编码器".to_string())?;
 
     let frame_bytes = (sw as usize) * (sh as usize) * 3;
-    let mut src_buf = vec![0u8; frame_bytes];
     let mut done: u64 = 0;
     let mut last_percent: i64 = -1;
     emit_progress(app, 1, "合成画面", Some("逐帧合成画面、运镜与字幕".into()));
 
-    // 成片时间轴的累计偏移：剪掉片头 / 删掉一段后，字幕与动画仍按成片时间出现
-    for (seg_idx, seg) in project.segments.iter().enumerate() {
-        let seg_len = (seg.end - seg.start).max(0.0);
-        let seg_frames = seg_out_frames(seg_len, out_fps as f64);
-        if seg_frames == 0 {
+    // 逐帧按成片时间线取活跃片段：普通帧 1 路，转场重叠帧 2 路（前一段尾 + 后一段头）。
+    let mut feeds: Vec<SegmentFeed> = (0..project.segments.len()).map(|_| SegmentFeed::new(frame_bytes)).collect();
+    for frame_idx in 0..total_frames {
+        if cancel.load(Ordering::Relaxed) {
+            for f in feeds.iter_mut() {
+                f.stop();
+            }
+            let _ = encoder.kill();
+            let _ = std::fs::remove_file(&out_path);
+            return Err("已取消导出".into());
+        }
+        let active = active_frame_spans(&frame_spans, frame_idx);
+        if active.is_empty() {
             continue;
         }
-        let tl_offset = out_offsets[seg_idx];
-        let seek = (seg.start - 0.4).max(0.0);
-        let first_idx = (seek * src_fps).round() as i64;
-        let mut decoder = match Decoder::spawn(&ffmpeg, &video_path, seek) {
-            Ok(d) => d,
-            Err(e) => {
+        for &si in &active {
+            let seg_start = project.segments[si].start;
+            if let Err(e) = feeds[si].ensure_started(&ffmpeg, &video_path, seg_start, src_fps) {
+                for f in feeds.iter_mut() {
+                    f.stop();
+                }
                 let _ = encoder.kill();
                 let _ = std::fs::remove_file(&out_path);
                 return Err(e);
             }
-        };
-        let mut cur_idx = first_idx;
-        // 某段素材完全解不出帧时不跳过该段，而是按时间线回退成纯背景，避免成片时长和音轨错位
-        let have_frame = decoder.read_frame(&mut src_buf);
-        let mut eof = !have_frame;
-        for j in 0..seg_frames {
-            if cancel.load(Ordering::Relaxed) {
-                decoder.kill();
-                let _ = encoder.kill();
-                let _ = std::fs::remove_file(&out_path);
-                return Err("已取消导出".into());
-            }
-            let local_t = j as f64 / out_fps as f64;
-            let src_t = (seg.start + local_t).min(seg.end);
-            let timeline_t = tl_offset + local_t;
-            if have_frame && !eof {
-                let target = ((src_t * src_fps).floor() as i64).max(first_idx);
-                while cur_idx < target {
-                    if decoder.read_frame(&mut src_buf) {
-                        cur_idx += 1;
-                    } else {
-                        // 素材帧耗尽：后续输出帧重复最后一帧
-                        eof = true;
-                        break;
-                    }
-                }
-            }
-            let frame = composer.render(src_t, timeline_t, if have_frame { Some(&src_buf) } else { None });
-            if enc_stdin.write_all(&frame).is_err() {
-                decoder.kill();
-                let _ = encoder.wait();
-                let _ = std::fs::remove_file(&out_path);
-                return Err("编码器意外退出，导出失败。".into());
-            }
-            done += 1;
-            let percent = ((done as f64 / total_frames as f64) * 97.0) as i64 + 2;
-            if percent != last_percent && (percent % 2 == 0 || done == total_frames) {
-                last_percent = percent;
-                emit_progress(app, percent.min(99) as u32, "合成画面", None);
-            }
         }
-        decoder.kill();
+        let timeline_t = frame_idx as f64 / out_fps as f64;
+        let prepared: Vec<(usize, f64, f64)> = active
+            .iter()
+            .map(|&si| {
+                let sp = &frame_spans[si];
+                let local_out = (frame_idx.saturating_sub(sp.start_f)) as f64 / out_fps as f64;
+                let src_t = (sp.source_start + local_out * sp.speed).clamp(sp.source_start, sp.source_end);
+                (si, src_t, local_out)
+            })
+            .collect();
+
+        let frame = if prepared.len() == 2 {
+            let (i0, src0, lo0) = prepared[0];
+            let (i1, src1, lo1) = prepared[1];
+            let (f0, f1) = get_two_mut(&mut feeds, i0, i1);
+            let s0 = f0.frame_at(src0, src_fps);
+            let s1 = f1.frame_at(src1, src_fps);
+            let clips = [
+                ClipFrame { index: frame_spans[i0].index, source_t: src0, local_out: lo0, src: s0 },
+                ClipFrame { index: frame_spans[i1].index, source_t: src1, local_out: lo1, src: s1 },
+            ];
+            let next_sp = &frame_spans[i1];
+            let transition = if next_sp.td_f > 0 && frame_idx >= next_sp.start_f && frame_idx < next_sp.start_f + next_sp.td_f {
+                let progress = (frame_idx - next_sp.start_f) as f64 / next_sp.td_f as f64;
+                Some((next_sp.transition_type.as_str(), progress))
+            } else {
+                None
+            };
+            composer.render(timeline_t, &clips, transition)
+        } else {
+            let (i0, src0, lo0) = prepared[0];
+            let s0 = feeds[i0].frame_at(src0, src_fps);
+            let clips = [ClipFrame { index: frame_spans[i0].index, source_t: src0, local_out: lo0, src: s0 }];
+            composer.render(timeline_t, &clips, None)
+        };
+        if enc_stdin.write_all(&frame).is_err() {
+            for f in feeds.iter_mut() {
+                f.stop();
+            }
+            let _ = encoder.wait();
+            let _ = std::fs::remove_file(&out_path);
+            return Err("编码器意外退出，导出失败。".into());
+        }
+        done += 1;
+        let percent = ((done as f64 / total_frames as f64) * 97.0) as i64 + 2;
+        if percent != last_percent && (percent % 2 == 0 || done == total_frames) {
+            last_percent = percent;
+            emit_progress(app, percent.min(99) as u32, "合成画面", None);
+        }
+    }
+    for f in feeds.iter_mut() {
+        f.stop();
     }
     drop(enc_stdin);
     emit_progress(app, 99, "封装完成", Some("正在写入 MP4 容器".into()));
@@ -1549,7 +2092,7 @@ mod tests {
     }
 
     fn seg(id: &str, start: f64, end: f64) -> Segment {
-        Segment { id: id.into(), start, end }
+        Segment { id: id.into(), start, end, ..Default::default() }
     }
 
     fn project_with_segments(segments: Vec<Segment>) -> Project {
@@ -1566,6 +2109,7 @@ mod tests {
             scene: Scene::default(),
             zoom: ZoomStyle::default(),
             audio_mute: false,
+            original_volume: 100.0,
             music: None,
         }
     }
@@ -1714,7 +2258,7 @@ mod tests {
         assert!(filter.contains("apad=whole_dur=2.5000"));
         assert!(filter.contains("atrim=start=5.0000:end=6.0000"));
         assert!(filter.contains("apad=whole_dur=1.0000"));
-        assert!(filter.contains("concat=n=2:v=0:a=1[aout]"));
+        assert!(filter.contains("amix=inputs=2:duration=longest:dropout_transition=0:normalize=0[aout]"));
         assert!(!filter.contains("8.0000"));
     }
 
@@ -1759,6 +2303,8 @@ mod tests {
             name: "配乐".into(),
             duration: 30.0,
             volume: 50.0,
+            fade_in: 0.0,
+            fade_out: 0.0,
             library_id: "lib_x".into(),
         });
         let (filter, label) = build_mix_audio_filter(&p, None, Some(1), 3.5).unwrap();
@@ -1776,6 +2322,8 @@ mod tests {
             name: "配乐".into(),
             duration: 8.0,
             volume: 80.0,
+            fade_in: 0.0,
+            fade_out: 0.0,
             library_id: String::new(),
         });
         let (filter, label) = build_mix_audio_filter(&p, Some(0), Some(1), 3.0).unwrap();
@@ -1813,4 +2361,123 @@ mod tests {
         let (r, gg, b) = g.apply(250.0, 250.0, 250.0);
         assert!((r - 255.0).abs() < 0.01 && (gg - 255.0).abs() < 0.01 && (b - 255.0).abs() < 0.01);
     }
+    #[test]
+    fn speed_scales_output_duration_and_frames() {
+        let mut a = seg("a", 0.0, 4.0);
+        a.speed = 2.0;
+        assert!((clip_out_duration(&a) - 2.0).abs() < 1e-9);
+        let spans = build_frame_layout(&[a], 30.0);
+        assert_eq!(spans[0].dur_f, 60);
+        assert!((clip_speed(&Segment { speed: 99.0, ..Default::default() }) - 4.0).abs() < 1e-9);
+        assert!((clip_speed(&Segment { speed: 0.01, ..Default::default() }) - 0.25).abs() < 1e-9);
+    }
+
+    #[test]
+    fn transition_overlaps_and_shortens_timeline() {
+        let mut b = seg("b", 4.0, 6.0);
+        b.transition = ClipTransition { r#type: "dissolve".into(), duration: 0.5 };
+        let segs = vec![seg("a", 0.0, 2.0), b];
+        let (layout, total) = build_timeline_layout(&segs);
+        assert!((total - 3.5).abs() < 1e-9);
+        assert!((layout[1].start - 1.5).abs() < 1e-9);
+        assert!((layout[1].transition_duration - 0.5).abs() < 1e-9);
+        let fps = 30.0;
+        let spans = build_frame_layout(&segs, fps);
+        assert_eq!(spans[0].dur_f, 60);
+        assert_eq!(spans[1].start_f, 45);
+        assert_eq!(spans[1].td_f, 15);
+        assert_eq!(spans[1].end_f, 105);
+        assert_eq!(active_frame_spans(&spans, 44), vec![0]);
+        assert_eq!(active_frame_spans(&spans, 45), vec![0, 1]);
+        assert_eq!(active_frame_spans(&spans, 59), vec![0, 1]);
+        assert_eq!(active_frame_spans(&spans, 60), vec![1]);
+        assert_eq!(active_frame_spans(&spans, 104), vec![1]);
+    }
+
+    #[test]
+    fn transition_clamps_to_half_of_shorter_clip() {
+        let mut b = seg("b", 4.0, 4.6); // 0.6s
+        b.transition = ClipTransition { r#type: "push-left".into(), duration: 1.5 };
+        let segs = vec![seg("a", 0.0, 2.0), b];
+        let td = effective_transition_duration(&segs, 1);
+        assert!((td - 0.3).abs() < 1e-9, "got {}", td);
+        // 片段太短、一半不足 0.2s 时直接不加转场
+        let mut c = seg("c", 4.0, 4.2);
+        c.transition = ClipTransition { r#type: "dissolve".into(), duration: 0.5 };
+        let segs2 = vec![seg("a", 0.0, 2.0), c];
+        assert_eq!(effective_transition_duration(&segs2, 1), 0.0);
+    }
+
+    #[test]
+    fn animation_state_respects_clip_cap_and_slides() {
+        let mut a = seg("a", 0.0, 2.0);
+        a.enter = ClipAnimation { r#type: "fade".into(), duration: 0.5 };
+        a.exit = ClipAnimation { r#type: "slide-right".into(), duration: 0.5 };
+        let start = animation_at(&a, 0.0, 1000.0, 500.0);
+        assert!(start.alpha.abs() < 1e-6);
+        assert!(start.dx.abs() < 1e-6);
+        let mid = animation_at(&a, 1.0, 1000.0, 500.0);
+        assert!((mid.alpha - 1.0).abs() < 1e-6);
+        let end = animation_at(&a, 1.85, 1000.0, 500.0);
+        assert!(end.dx > 40.0 && end.dx < 80.0, "slide-right dx = {}", end.dx);
+        // 过长动画被压到片段 40%：2 秒片段里入场 fade 最长 0.8s
+        a.enter.duration = 5.0;
+        let (enter, exit) = effective_animations(&a);
+        assert!(enter.duration <= 0.8 + 1e-9);
+        assert!(exit.duration <= 0.8 + 1e-9);
+    }
+
+    #[test]
+    fn crop_rect_is_clamped_and_rotation_cover_scales() {
+        let c = sanitize_crop(&CropRect { x: 0.9, y: -1.0, w: 2.0, h: 0.0 });
+        assert!((c.w - 1.0).abs() < 1e-9 && (c.x - 0.0).abs() < 1e-9);
+        assert!((c.h - 0.05).abs() < 1e-9 && c.y >= 0.0 && c.y <= 1.0 - c.h + 1e-9);
+        let eff = effective_source_rect(&CropRect { x: 0.25, y: 0.0, w: 0.5, h: 1.0 }, (0.4, 0.0, 0.2, 0.2));
+        assert!(eff.0 >= 0.25 - 1e-9 && eff.0 + eff.2 <= 0.75 + 1e-9);
+        assert!(rotation_cover_scale(45.0, 16.0 / 9.0) > 1.0);
+        assert!((rotation_cover_scale(0.0, 1.5) - 1.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn original_audio_applies_speed_volume_and_transition_fades() {
+        let mut a = seg("a", 0.0, 4.0);
+        a.speed = 2.0;
+        let mut b = seg("b", 6.0, 8.0);
+        b.transition = ClipTransition { r#type: "dissolve".into(), duration: 0.5 };
+        let mut p = project_with_segments(vec![a, b]);
+        p.original_volume = 150.0;
+        let (filter, label) = build_audio_filter(&p, 1).unwrap();
+        assert_eq!(label, "[aout]");
+        assert!(filter.contains("atempo=2.0"));
+        assert!(filter.contains("volume=1.500"));
+        assert!(filter.contains("afade=t=out:st=1.5000:d=0.5000"));
+        assert!(filter.contains("afade=t=in:st=0:d=0.5000"));
+        assert_eq!(filter.matches("adelay=delays=1500:all=1").count(), 1);
+        assert!(!filter.contains("adelay=delays=3500"));
+        assert!(filter.contains("amix=inputs=2:duration=longest"));
+        // 0.25× 慢动作使用两级 atempo 保持音高
+        let mut slow = seg("slow", 0.0, 1.0);
+        slow.speed = 0.25;
+        let chain = atempo_filters(clip_speed(&slow)).join(",");
+        assert_eq!(chain, "atempo=0.5,atempo=0.5");
+    }
+
+    #[test]
+    fn music_fade_in_and_out_are_applied() {
+        let mut p = project_with_segments(vec![seg("a", 0.0, 5.0)]);
+        p.music = Some(MusicTrack {
+            file: "music.mp3".into(),
+            name: "配乐".into(),
+            duration: 30.0,
+            volume: 80.0,
+            fade_in: 1.0,
+            fade_out: 1.5,
+            library_id: String::new(),
+        });
+        let (filter, label) = build_mix_audio_filter(&p, None, Some(1), 5.0).unwrap();
+        assert_eq!(label, "[mout]");
+        assert!(filter.contains("afade=t=in:st=0:d=1.0000"));
+        assert!(filter.contains("afade=t=out:st=3.5000:d=1.5000"));
+    }
+
 }

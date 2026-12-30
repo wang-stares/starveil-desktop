@@ -25,7 +25,8 @@ import { useEditor } from "../store/editor";
 import { useMedia } from "../store/media";
 import { useApp } from "../store/app";
 import { api } from "../lib/tauri";
-import { buildZoomSessions, clamp, sourceToTimeline, timelineDuration } from "../lib/zoom";
+import { buildZoomSessions, clamp, sourceToTimeline, timelineDuration, timelineToSource } from "../lib/zoom";
+import { defaultSegment } from "../lib/timeline";
 import { fmtClock, fmtDuration, fmtTimecode, safeFileName } from "../lib/format";
 import { ratioInfo, BACKGROUNDS, newId } from "../lib/scene";
 import { allPresets, isBuiltinPreset, loadUserPresets, makeUserPreset, MAX_USER_PRESETS, saveUserPresets } from "../lib/presets";
@@ -69,6 +70,41 @@ function MediaPanel() {
           </div>
         </div>
       </div>
+
+      {project.asset.hasAudio && (
+        <div className="music-card">
+          <div className="music-card-head">
+            <div className="music-card-title">
+              <Music size={14} />
+              原声音量
+              {project.audioMute && <span className="mini-tag">已静音</span>}
+            </div>
+            <span className="mono music-volume-val">{project.audioMute ? "静音" : `${Math.round(project.originalVolume ?? 100)}%`}</span>
+          </div>
+          <div className="music-volume">
+            <span>原声</span>
+            <input
+              type="range"
+              min={0}
+              max={200}
+              step={1}
+              value={Math.round(project.originalVolume ?? 100)}
+              disabled={project.audioMute}
+              aria-label="原声音量"
+              onChange={(e) =>
+                useEditor.getState().mutate(
+                  (d) => {
+                    d.originalVolume = Number(e.target.value);
+                  },
+                  { coalesce: "original-volume" },
+                )
+              }
+            />
+            <span className="mono music-volume-val">{Math.round(project.originalVolume ?? 100)}%</span>
+          </div>
+          <p className="music-hint">100% 为原始响度，最高可放大到 200%；转场处两段原声会随画面交叉淡化。</p>
+        </div>
+      )}
 
       <div className={`music-card ${project.music ? "has-music" : ""}`}>
         <div className="music-card-head">
@@ -136,6 +172,46 @@ function MediaPanel() {
                 }
               />
               <span className="mono music-volume-val">{Math.round(project.music.volume)}%</span>
+            </div>
+            <div className="music-volume">
+              <span>淡入</span>
+              <input
+                type="range"
+                min={0}
+                max={5}
+                step={0.1}
+                value={project.music.fadeIn ?? 0}
+                aria-label="配乐淡入"
+                onChange={(e) =>
+                  useEditor.getState().mutate(
+                    (d) => {
+                      if (d.music) d.music.fadeIn = Number(e.target.value);
+                    },
+                    { coalesce: "music-fade-in" },
+                  )
+                }
+              />
+              <span className="mono music-volume-val">{(project.music.fadeIn ?? 0).toFixed(1)}s</span>
+            </div>
+            <div className="music-volume">
+              <span>淡出</span>
+              <input
+                type="range"
+                min={0}
+                max={5}
+                step={0.1}
+                value={project.music.fadeOut ?? 0}
+                aria-label="配乐淡出"
+                onChange={(e) =>
+                  useEditor.getState().mutate(
+                    (d) => {
+                      if (d.music) d.music.fadeOut = Number(e.target.value);
+                    },
+                    { coalesce: "music-fade-out" },
+                  )
+                }
+              />
+              <span className="mono music-volume-val">{(project.music.fadeOut ?? 0).toFixed(1)}s</span>
             </div>
           </>
         ) : (
@@ -428,17 +504,8 @@ function MotionPanel() {
     if (!p) return;
     let sourceT = p.segments[0]?.start ?? 0;
     const st = useEditor.getState();
-    const total = timelineDuration(p);
-    // 把当前成片时间映射回源时间
-    let acc = 0;
-    for (const seg of p.segments) {
-      const len = seg.end - seg.start;
-      if (st.t <= acc + len) {
-        sourceT = seg.start + Math.max(0, st.t - acc);
-        break;
-      }
-      acc += len;
-    }
+    // 把当前成片时间映射回源时间（含变速与转场重叠）
+    sourceT = timelineToSource(p.segments, st.t)?.sourceT ?? p.segments[0]?.start ?? 0;
     st.mutate((d) => {
       d.clicks.push({
         id: newId("clk"),
@@ -741,7 +808,7 @@ function AssistantPanel() {
     useEditor.getState().mutate((d) => {
       const first = d.segments[0];
       if (!first) return;
-      const cut = Math.min(1.5, first.end - first.start - 0.5);
+      const cut = Math.min(1.5, (first.end - first.start) / (first.speed || 1) - 0.5);
       if (cut > 0) first.start += cut;
     });
     useEditor.getState().setT(0);
@@ -783,7 +850,7 @@ function AssistantPanel() {
       return;
     }
     useEditor.getState().mutate((d) => {
-      const dur = d.segments.reduce((s, x) => s + (x.end - x.start), 0);
+      const dur = timelineDuration(d);
       const sorted = d.captions.slice().sort((a, b) => a.start - b.start);
       sorted.forEach((c, i) => {
         const next = sorted[i + 1];
@@ -795,7 +862,7 @@ function AssistantPanel() {
 
   const resetCuts = () => {
     useEditor.getState().mutate((d) => {
-      d.segments = [{ id: newId("seg"), start: 0, end: d.asset.duration }];
+      d.segments = [defaultSegment(newId("seg"), 0, d.asset.duration)];
     });
     useEditor.getState().setT(0);
     toast("已恢复为一整段画面", "ok");

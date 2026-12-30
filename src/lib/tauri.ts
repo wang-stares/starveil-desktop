@@ -312,6 +312,8 @@ export const api = {
         name: item?.name ?? "演示配乐",
         duration: item?.duration ?? 180,
         volume: 80,
+        fadeIn: 0,
+        fadeOut: 0,
         libraryId: itemId,
       };
     }

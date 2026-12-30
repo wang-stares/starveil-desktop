@@ -19,10 +19,49 @@ export interface ClickEvent {
   enabled: boolean;
 }
 
+export interface CropRect {
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+}
+
+export type ClipAnimationType =
+  | "none"
+  | "fade"
+  | "zoom"
+  | "slide-up"
+  | "slide-left"
+  | "slide-down"
+  | "slide-right";
+
+export interface ClipAnimation {
+  type: ClipAnimationType;
+  duration: number;
+}
+
+export type TransitionType = "none" | "dissolve" | "black" | "white" | "push-left" | "push-right";
+
+export interface ClipTransition {
+  /** 作用于本片段片头，与上一段相接；首段无效。 */
+  type: TransitionType;
+  duration: number;
+}
+
 export interface Segment {
   id: string;
   start: number;
   end: number;
+  /** 片段播放速度倍率：0.25–4；默认 1 */
+  speed: number;
+  /** 源画面归一化裁剪框；默认整幅 [0,0,1,1] */
+  crop: CropRect;
+  /** 画面旋转角度：-45～45 度，自动放大铺满避免空边 */
+  rotation: number;
+  enter: ClipAnimation;
+  exit: ClipAnimation;
+  /** 片头转场（与上一片段之间） */
+  transition: ClipTransition;
 }
 
 export interface Caption {
@@ -100,6 +139,8 @@ export interface Project {
   scene: Scene;
   zoom: ZoomStyle;
   audioMute: boolean;
+  /** 原声音量 0–100（与静音开关独立） */
+  originalVolume: number;
   music: MusicTrack | null;
 }
 
@@ -110,6 +151,9 @@ export interface MusicTrack {
   duration: number;
   /** 0–100 */
   volume: number;
+  /** 淡入 / 淡出时长（秒，0–5） */
+  fadeIn: number;
+  fadeOut: number;
   libraryId: string;
 }
 

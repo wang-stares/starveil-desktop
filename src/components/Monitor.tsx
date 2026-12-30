@@ -5,12 +5,23 @@ import { useMedia } from "../store/media";
 import { api } from "../lib/tauri";
 import { renderStage } from "../lib/compose";
 import { computeLayout, newId, ratioInfo } from "../lib/scene";
-import { clamp, sourceToTimeline, timelineDuration, timelineToSource, visibleRect, zoomAt } from "../lib/zoom";
+import { clamp, sourceToTimeline, timelineDuration, timelineHits, timelineToSource, visibleRect, zoomAt } from "../lib/zoom";
 import { generateThumbs, getCachedThumbs } from "../lib/thumbs";
 import { fmtTimecode } from "../lib/format";
 import { useApp } from "../store/app";
+import type { Project } from "../lib/types";
 
 const SPEEDS = [0.5, 1, 1.5, 2];
+
+function musicGain(music: Project["music"], t: number, total: number): number {
+  if (!music) return 1;
+  let g = 1;
+  const fi = Math.max(0, music.fadeIn ?? 0);
+  const fo = Math.max(0, music.fadeOut ?? 0);
+  if (fi > 0.001 && t < fi) g *= clamp(t / fi, 0, 1);
+  if (fo > 0.001 && total > 0 && t > total - fo) g *= clamp((total - t) / fo, 0, 1);
+  return clamp(g, 0, 1);
+}
 
 export function Monitor() {
   const project = useEditor((s) => s.project)!;
@@ -22,11 +33,12 @@ export function Monitor() {
   const toast = useApp((s) => s.toast);
 
   const videoRef = useRef<HTMLVideoElement>(null);
+  const altVideoRef = useRef<HTMLVideoElement>(null);
   const musicRef = useRef<HTMLAudioElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const areaRef = useRef<HTMLDivElement>(null);
   const internal = useRef(false);
-  const playSeg = useRef(0);
+  const syncRef = useRef<(p: Project, tNow: number, isPlaying: boolean, previewSpeed: number, vol: number, mutedNow: boolean) => void>(() => {});
   const [size, setSize] = useState({ w: 640, h: 360 });
   const [muted, setMuted] = useState(false);
   const [volume, setVolume] = useState(0.9);
@@ -36,6 +48,62 @@ export function Monitor() {
   const [musicUrl, setMusicUrl] = useState<string | null>(null);
   const ratio = ratioInfo(project.scene.ratio);
   const total = timelineDuration(project);
+
+  const syncVideos = (
+    p: Project,
+    tNow: number,
+    isPlaying: boolean,
+    previewSpeed: number,
+    vol: number,
+    mutedNow: boolean
+  ) => {
+    const main = videoRef.current;
+    const alt = altVideoRef.current;
+    if (!main) return;
+    const { hits, transition } = timelineHits(p.segments, tNow);
+    const mainHit = hits.length ? hits[hits.length - 1] : null;
+    const prevHit = transition ? transition.prev : null;
+    const baseGain = clamp((p.originalVolume ?? 100) / 100, 0, 1);
+    const apply = (el: HTMLVideoElement | null, hit: typeof mainHit, gain: number) => {
+      if (!el) return;
+      if (!hit) {
+        el.pause();
+        return;
+      }
+      const wantGain = gain * baseGain;
+      el.muted = mutedNow || p.audioMute || wantGain <= 0.001;
+      el.volume = clamp(vol * wantGain, 0, 1);
+      try {
+        el.playbackRate = clamp(previewSpeed * hit.span.speed, 0.0625, 16);
+        // 变速预览保持原音高（Chromium / WebView 默认开启，这里显式固定）
+        (el as HTMLVideoElement & { preservesPitch?: boolean }).preservesPitch = true;
+      } catch {
+        /* noop */
+      }
+      const want = clamp(hit.sourceT, 0, Math.max(0, p.asset.duration));
+      if (!isPlaying) {
+        try {
+          if (Math.abs(el.currentTime - want) > 0.015) el.currentTime = want;
+        } catch {
+          /* noop */
+        }
+        el.pause();
+        return;
+      }
+      const drift = Math.abs(el.currentTime - want);
+      if (drift > 0.12) {
+        try {
+          el.currentTime = want;
+        } catch {
+          /* noop */
+        }
+      }
+      if (el.paused) void el.play().catch(() => {});
+    };
+    apply(main, mainHit, transition ? transition.progress : 1);
+    if (alt) apply(alt, prevHit, transition ? 1 - transition.progress : 0);
+  };
+  syncRef.current = syncVideos;
 
   // 载入视频 URL 与缩略图
   useEffect(() => {
@@ -110,33 +178,19 @@ export function Monitor() {
     };
   }, [project.id, project.music?.file]);
 
-  // 配乐跟随播放 / 暂停
+  // 预览音量 / 播放状态变化时立即同步双路视频与配乐
   useEffect(() => {
-    const m = musicRef.current;
-    if (!m || !musicUrl) return;
-    if (!playing) {
-      m.pause();
-      return;
-    }
     const st = useEditor.getState();
-    try {
-      const md = m.duration;
-      m.currentTime = md > 0 && Number.isFinite(md) ? st.t % md : 0;
-    } catch {
-      /* noop */
-    }
-    m.playbackRate = st.speed;
-    void m.play().catch(() => {});
-  }, [playing, musicUrl]);
-
-  // 配乐音量 / 静音 / 倍速跟随预览控件
-  useEffect(() => {
+    const p = st.project;
+    if (!p) return;
+    syncRef.current(p, st.t, st.playing, st.speed, volume, muted);
     const m = musicRef.current;
     if (!m) return;
-    m.volume = clamp(((project.music?.volume ?? 80) / 100) * volume, 0, 1);
+    const dur = timelineDuration(p);
+    m.volume = clamp(((p.music?.volume ?? 80) / 100) * volume * musicGain(p.music, st.t, dur), 0, 1);
     m.muted = muted;
-    m.playbackRate = speed;
-  }, [project.music?.volume, volume, muted, speed, musicUrl]);
+    m.playbackRate = st.speed;
+  }, [project, volume, muted, url, speed, musicUrl]);
 
   // 适配舞台尺寸
   useEffect(() => {
@@ -161,95 +215,65 @@ export function Monitor() {
     return () => ro.disconnect();
   }, [ratio.value, fullscreen]);
 
-  useEffect(() => {
-    const v = videoRef.current;
-    if (!v) return;
-    v.volume = volume;
-    v.muted = muted || project.audioMute;
-  }, [volume, muted, url, project.audioMute]);
-
-  useEffect(() => {
-    const v = videoRef.current;
-    if (v) v.playbackRate = speed;
-  }, [speed, playing, url]);
-
   // 播放 / 暂停
   useEffect(() => {
-    const v = videoRef.current;
-    if (!v || !url) return;
-    if (!playing) {
-      v.pause();
-      return;
-    }
     const st = useEditor.getState();
     const p = st.project;
     if (!p) return;
-    const dur = timelineDuration(p);
-    let startT = st.t;
-    if (startT >= dur - 0.03) {
-      startT = 0;
-      internal.current = true;
-      useEditor.setState({ t: 0, revision: st.revision + 1 });
-      internal.current = false;
+    if (playing) {
+      const dur = timelineDuration(p);
+      if (dur > 0 && st.t >= dur - 0.03) st.setT(0);
     }
-    const hit = timelineToSource(p.segments, startT);
-    if (!hit) {
-      st.setPlaying(false);
+    const cur = useEditor.getState();
+    syncRef.current(p, cur.t, playing, cur.speed, volume, muted);
+    const m = musicRef.current;
+    if (!m || !musicUrl) return;
+    if (!playing) {
+      m.pause();
       return;
     }
-    playSeg.current = hit.index;
     try {
-      if (Math.abs(v.currentTime - hit.sourceT) > 0.025) v.currentTime = hit.sourceT;
+      const md = m.duration;
+      m.currentTime = md > 0 && Number.isFinite(md) ? cur.t % md : 0;
     } catch {
       /* noop */
     }
-    v.playbackRate = st.speed;
-    void v.play().catch(() => useEditor.getState().setPlaying(false));
-  }, [playing, url]);
+    m.playbackRate = cur.speed;
+    void m.play().catch(() => {});
+  }, [playing, url, musicUrl]);
 
-  // 外部拖动播放头时，让视频跟随
+  // 外部拖动播放头时，双路视频与配乐立即跟随
   useEffect(() => {
     const unsub = useEditor.subscribe((state, prev) => {
-      if (state.t === prev.t || internal.current) return;
+      if (internal.current) return;
+      const projectChanged = state.project !== prev.project;
+      if (state.t === prev.t && !projectChanged && state.playing === prev.playing && state.speed === prev.speed) return;
       const p = state.project;
-      const v = videoRef.current;
-      if (!p || !v) return;
-      const hit = timelineToSource(p.segments, state.t);
-      if (!hit) return;
-      playSeg.current = hit.index;
-      if (Math.abs(v.currentTime - hit.sourceT) > 0.018) {
-        try {
-          v.currentTime = hit.sourceT;
-        } catch {
-          /* noop */
-        }
-      }
-      if (state.playing) {
-        v.playbackRate = state.speed;
-        void v.play().catch(() => {});
-      }
+      if (!p) return;
+      syncRef.current(p, state.t, state.playing, state.speed, volume, muted);
       const m = musicRef.current;
       if (m && m.readyState >= 1 && Number.isFinite(m.duration) && m.duration > 0) {
         try {
           m.currentTime = ((state.t % m.duration) + m.duration) % m.duration;
           m.playbackRate = state.speed;
+          if (state.playing && m.paused) void m.play().catch(() => {});
         } catch {
           /* noop */
         }
       }
     });
     return unsub;
-  }, []);
+  }, [volume, muted]);
 
-  // 合成循环
+  // 合成循环：成片时钟按真实时间推进（含预览倍速），双路视频各自同步到当前片段源时间
   useEffect(() => {
     let raf = 0;
     let lastKey = "";
-    const loopFn = () => {
+    let lastWall = performance.now();
+    const loopFn = (now: number) => {
       raf = requestAnimationFrame(loopFn);
       const st = useEditor.getState();
-      const p = st.project;
-      const v = videoRef.current;
+      let p = st.project;
       const cv = canvasRef.current;
       if (!p || !cv) return;
       const ctx = cv.getContext("2d");
@@ -264,81 +288,80 @@ export function Monitor() {
         lastKey = "";
       }
 
-      // 视频播放 → 成片时间
-      if (st.playing && v && v.readyState >= 2) {
-        let segs = p.segments;
-        let idx = playSeg.current;
-        if (!segs[idx]) {
-          st.setPlaying(false);
-        } else {
-          const seg = segs[idx];
-          if (v.currentTime >= seg.end - 0.018) {
-            if (idx + 1 < segs.length) {
-              playSeg.current = idx + 1;
-              try {
-                v.currentTime = segs[idx + 1].start;
-              } catch {
-                /* noop */
-              }
-            } else if (loop) {
-              playSeg.current = 0;
-              try {
-                v.currentTime = segs[0].start;
-              } catch {
-                /* noop */
-              }
-              void v.play().catch(() => {});
-            } else {
-              internal.current = true;
-              const dur = timelineDuration(p);
-              useEditor.setState({ t: dur, revision: st.revision + 1 });
-              internal.current = false;
-              st.setPlaying(false);
-              v.pause();
-            }
-          } else {
-            let acc = 0;
-            for (let i = 0; i < idx; i++) acc += segs[i].end - segs[i].start;
-            const tt = clamp(acc + (v.currentTime - seg.start), 0, timelineDuration(p));
-            if (Math.abs(tt - st.t) > 0.002) {
-              internal.current = true;
-              useEditor.setState({ t: tt, revision: st.revision + 1 });
-              internal.current = false;
+      if (st.playing) {
+        const totalDur = timelineDuration(p);
+        const dt = Math.min(0.25, Math.max(0, (now - lastWall) / 1000)) * st.speed;
+        lastWall = now;
+        if (totalDur > 0) {
+          let nt = st.t + dt;
+          let stop = false;
+          if (nt >= totalDur) {
+            if (loop) nt = 0;
+            else {
+              nt = totalDur;
+              stop = true;
             }
           }
+          internal.current = true;
+          useEditor.setState({ t: nt, revision: st.revision + 1 });
+          internal.current = false;
+          syncRef.current(p, nt, !stop, st.speed, volume, muted);
+          if (stop) {
+            st.setPlaying(false);
+            const v = videoRef.current;
+            const av = altVideoRef.current;
+            v?.pause();
+            av?.pause();
+          }
         }
+        lastWall = now;
+      } else {
+        lastWall = now;
       }
 
-      const now = useEditor.getState();
+      const nowSt = useEditor.getState();
+      p = nowSt.project!;
+      const nowT = nowSt.t;
 
-      // 配乐与成片时间对齐：循环播放，漂移超过 0.28s 时拉回
+      // 配乐：循环对齐 + 淡入淡出 + 音量 + 预览倍速
       const m = musicRef.current;
       const musicDur = m && Number.isFinite(m.duration) ? m.duration : 0;
-      if (m && now.playing && musicDur > 0.1) {
-        const want = ((now.t % musicDur) + musicDur) % musicDur;
-        let diff = Math.abs(m.currentTime - want);
-        diff = Math.min(diff, Math.abs(musicDur - diff));
-        if ((diff > 0.28 || m.ended) && m.readyState >= 1) {
-          try {
-            m.currentTime = want;
-          } catch {
-            /* noop */
+      if (m && musicUrl) {
+        const totalDur = timelineDuration(p);
+        m.volume = clamp(((p.music?.volume ?? 80) / 100) * volume * musicGain(p.music, nowT, totalDur), 0, 1);
+        m.muted = muted;
+        m.playbackRate = nowSt.speed;
+        if (nowSt.playing && musicDur > 0.1) {
+          const want = ((nowT % musicDur) + musicDur) % musicDur;
+          let diff = Math.abs(m.currentTime - want);
+          diff = Math.min(diff, Math.abs(musicDur - diff));
+          if ((diff > 0.28 || m.ended) && m.readyState >= 1) {
+            try {
+              m.currentTime = want;
+            } catch {
+              /* noop */
+            }
           }
+          if (m.paused) void m.play().catch(() => {});
+        } else if (m.paused === false && !nowSt.playing) {
+          m.pause();
         }
-        if (m.paused) void m.play().catch(() => {});
       }
 
-      const key = `${now.revision}|${now.t.toFixed(4)}|${v?.currentTime.toFixed(4)}|${v?.readyState}|${v?.videoWidth}|${cw}`;
+      const v = videoRef.current;
+      const av = altVideoRef.current;
+      const key = `${nowSt.revision}|${nowT.toFixed(4)}|${v?.currentTime.toFixed(4)}|${v?.readyState}|${av?.currentTime.toFixed(4)}|${av?.readyState}|${cw}`;
       if (key === lastKey) return;
       lastKey = key;
-      renderStage(ctx, cw, ch, v && v.readyState >= 2 ? v : null, p, now.t, {
-        selectedCaptionId: now.selectedCaptionId,
+      renderStage(ctx, cw, ch, v && v.readyState >= 2 ? v : null, p, nowT, {
+        selectedCaptionId: nowSt.selectedCaptionId,
         bgImage,
+        altSource: av && av.readyState >= 2 ? av : null,
       });
     };
-    loopFn();
+    raf = requestAnimationFrame(loopFn);
     return () => cancelAnimationFrame(raf);
-  }, [size.w, size.h, loop, bgImage]);
+  }, [size.w, size.h, loop, bgImage, volume, muted, musicUrl]);
 
   /** 拾取焦点模式：在画面上点一下，按当前取景换算回源坐标，在当前时刻落一个聚焦点。 */
   const pickFocus = (e: React.MouseEvent<HTMLCanvasElement>) => {
@@ -511,7 +534,6 @@ export function Monitor() {
         ref={videoRef}
         src={url ?? undefined}
         className="hidden-media"
-        muted={muted || project.audioMute}
         playsInline
         preload="auto"
         onLoadedMetadata={(e) => {
@@ -523,6 +545,15 @@ export function Monitor() {
           }
           useEditor.getState().bumpRevision();
         }}
+        onLoadedData={() => useEditor.getState().bumpRevision()}
+        onSeeked={() => useEditor.getState().bumpRevision()}
+      />
+      <video
+        ref={altVideoRef}
+        src={url ?? undefined}
+        className="hidden-media"
+        playsInline
+        preload="auto"
         onLoadedData={() => useEditor.getState().bumpRevision()}
         onSeeked={() => useEditor.getState().bumpRevision()}
       />

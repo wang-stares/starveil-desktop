@@ -1,18 +1,29 @@
 import type { Caption, Marker, Project, Segment } from "./types";
-import { clamp, timelineDuration, timelineToSource } from "./zoom";
+import { clamp } from "./zoom";
 import { DEFAULT_SCENE, DEFAULT_ZOOM, newId } from "./scene";
+import {
+  buildTimelineLayout,
+  clipSpeed,
+  defaultAnimation,
+  defaultTransition,
+  sanitizeCrop,
+  sanitizeSegment,
+  timelineDuration,
+  timelineHits,
+} from "./timeline";
 
 const MIN_SEG = 0.35;
 const MIN_CAP = 0.2;
 
 export function normalizeProject(p: Project): Project {
   const duration = Math.max(0, p.asset?.duration ?? 0);
-  let segments = Array.isArray(p.segments) && p.segments.length ? p.segments : [{ id: newId("seg"), start: 0, end: duration }];
+  let segments = Array.isArray(p.segments) && p.segments.length ? p.segments : [defaultSegmentFor(duration)];
   segments = segments
-    .map((s) => ({ ...s, start: clamp(s.start, 0, duration), end: clamp(s.end, 0, duration) }))
+    .map((s) => sanitizeSegment(s, duration))
     .filter((s) => s.end - s.start > 0.02);
-  if (!segments.length) segments = [{ id: newId("seg"), start: 0, end: duration }];
-  const total = segments.reduce((sum, s) => sum + Math.max(0, s.end - s.start), 0);
+  if (!segments.length) segments = [defaultSegmentFor(duration)];
+  segments = segments.map((s, i) => (i === 0 ? { ...s, transition: defaultTransition("none") } : s));
+  const total = timelineDuration({ segments });
   return {
     ...p,
     clicks: (p.clicks ?? []).map((c) => ({ ...c, enabled: c.enabled !== false })),
@@ -38,144 +49,175 @@ export function normalizeProject(p: Project): Project {
     },
     zoom: { ...DEFAULT_ZOOM, ...(p.zoom ?? {}) },
     audioMute: p.audioMute === true,
+    originalVolume: clamp(Number.isFinite(p.originalVolume) ? p.originalVolume : 100, 0, 100),
     music: p.music && typeof p.music.file === "string" && p.music.file
       ? {
           file: p.music.file,
           name: p.music.name || "未命名配乐",
           duration: Number.isFinite(p.music.duration) ? Math.max(0, p.music.duration) : 0,
           volume: clamp(Number.isFinite(p.music.volume) ? p.music.volume : 80, 0, 100),
+          fadeIn: clamp(Number.isFinite(p.music.fadeIn) ? p.music.fadeIn : 0, 0, 5),
+          fadeOut: clamp(Number.isFinite(p.music.fadeOut) ? p.music.fadeOut : 0, 0, 5),
           libraryId: p.music.libraryId || "",
         }
       : null,
   };
 }
 
-/** 在成片时间的播放头处切开片段，返回新的工程副本；无法切分时返回 null。 */
+function defaultSegmentFor(duration: number): Segment {
+  return sanitizeSegment(
+    {
+      id: newId("seg"),
+      start: 0,
+      end: duration,
+      speed: 1,
+      crop: sanitizeCrop(undefined),
+      rotation: 0,
+      enter: defaultAnimation("none"),
+      exit: defaultAnimation("none"),
+      transition: defaultTransition("none"),
+    },
+    duration
+  );
+}
+
+type MarkLoc = { time: number | null; spanStart: number; spanEnd: number; atTrimEdge: boolean };
+
+/** 把旧成片时间映射到新片段集合下的成片时间（按源时间保持字幕 / 标记与画面同步）。 */
+function remapMarks(
+  oldSegments: Segment[],
+  newSegments: Segment[],
+  captions: Caption[],
+  markers: Marker[]
+): { captions: Caption[]; markers: Marker[] } {
+  const newLayout = buildTimelineLayout(newSegments);
+  const spanById = new Map<string, { start: number; end: number; speed: number; seg: Segment }>();
+  for (const sp of newLayout.spans) {
+    spanById.set(newSegments[sp.index].id, {
+      start: sp.start,
+      end: sp.end,
+      speed: sp.speed,
+      seg: newSegments[sp.index],
+    });
+  }
+  const locate = (t: number): MarkLoc => {
+    const { hits } = timelineHits(oldSegments, t);
+    if (!hits.length) return { time: null, spanStart: 0, spanEnd: newLayout.total, atTrimEdge: false };
+    for (let i = hits.length - 1; i >= 0; i--) {
+      const h = hits[i];
+      const target = spanById.get(h.segmentId);
+      if (!target) continue;
+      // 时间点落在已被裁掉的源内容里：视为不可见，由调用方按相邻段的边界截断
+      if (h.sourceT < target.seg.start - 1e-6 || h.sourceT > target.seg.end + 1e-6) {
+        return { time: null, spanStart: target.start, spanEnd: target.end, atTrimEdge: true };
+      }
+      const out = target.start + (h.sourceT - target.seg.start) / clipSpeed(target.seg);
+      const oldSeg = oldSegments[h.index];
+      const mapped = clamp(out, target.start, target.end);
+      const oldT = h.span.start + h.localOut;
+      const atTrimEdge =
+        (target.seg.start > oldSeg.start + 1e-6 && Math.abs(mapped - target.start) < 1e-6 && oldT <= target.start + 1e-6) ||
+        (target.seg.end < oldSeg.end - 1e-6 && Math.abs(mapped - target.end) < 1e-6 && oldT >= target.end - 1e-6);
+      return {
+        time: mapped,
+        spanStart: target.start,
+        spanEnd: target.end,
+        atTrimEdge,
+      };
+    }
+    return { time: null, spanStart: 0, spanEnd: newLayout.total, atTrimEdge: false };
+  };
+  const nextCaptions: Caption[] = [];
+  for (const c of captions) {
+    const ls = locate(c.start);
+    const le = locate(c.end);
+    if (ls.time === null && le.time === null) {
+      // 两个端点都在被删除 / 裁掉的区域里 → 整条丢弃
+      if (ls.spanStart === le.spanStart && ls.spanEnd === le.spanEnd) continue;
+      const at = le.spanEnd;
+      if (at > 0.05) nextCaptions.push({ ...c, start: 0, end: at });
+      continue;
+    }
+    const start = ls.time ?? Math.min(le.spanStart, le.time ?? le.spanStart);
+    const end = le.time ?? ls.spanEnd;
+    const total = newLayout.total;
+    const ns = clamp(start, 0, total);
+    const ne = clamp(end, 0, total);
+    const a = Math.min(ns, ne);
+    const b = Math.max(ns, ne);
+    if (b - a > 0.05) nextCaptions.push({ ...c, start: a, end: b });
+  }
+  const nextMarkers: Marker[] = [];
+  for (const m of markers) {
+    const loc = locate(m.t);
+    if (loc.time !== null && !loc.atTrimEdge) nextMarkers.push({ ...m, t: loc.time });
+  }
+  return { captions: nextCaptions, markers: nextMarkers };
+}
+
+/** 在成片时间的播放头处切开片段，返回新的工程副本；无法切分或正处转场时返回 null。 */
 export function splitProjectAt(project: Project, timelineT: number): Project | null {
-  const hit = timelineToSource(project.segments, timelineT);
-  if (!hit) return null;
+  const { hits, transition } = timelineHits(project.segments, timelineT);
+  if (!hits.length || transition) return null;
+  const hit = hits[0];
   const seg = project.segments[hit.index];
   const margin = 0.08;
   if (hit.sourceT - seg.start < margin || seg.end - hit.sourceT < margin) return null;
-  const left: Segment = { ...seg, end: hit.sourceT };
-  const right: Segment = { id: newId("seg"), start: hit.sourceT, end: seg.end };
+  const left: Segment = { ...seg, end: hit.sourceT, exit: defaultAnimation("none") };
+  const right: Segment = {
+    ...seg,
+    id: newId("seg"),
+    start: hit.sourceT,
+    enter: defaultAnimation("none"),
+    transition: defaultTransition("none"),
+  };
   const segments = [...project.segments.slice(0, hit.index), left, right, ...project.segments.slice(hit.index + 1)];
-  return { ...project, segments };
+  const remapped = remapMarks(project.segments, segments, project.captions, project.markers);
+  return { ...project, segments, captions: remapped.captions, markers: remapped.markers };
 }
 
 /**
- * 删除成片时间轴上的一段区间 [cutStart, cutEnd)，并同步平移 / 裁切字幕与标记。
- * 删除片段与修剪片段共用这套规则，保证画面内容和字幕、标记始终对齐。
+ * 删除片段，并同步重排字幕与标记。
+ * 删除后新的相邻片段之间不继承旧转场；原第二段的转场清空。
  */
-export function removeTimelineRange(
-  project: Pick<Project, "captions" | "markers">,
-  cutStart: number,
-  cutEnd: number
-): { captions: Caption[]; markers: Marker[] } {
-  const len = cutEnd - cutStart;
-  if (len <= 0) return { captions: project.captions, markers: project.markers };
-  const shiftRange = (a: number, b: number): [number, number] | null => {
-    if (b <= cutStart) return [a, b];
-    if (a >= cutEnd) return [a - len, b - len];
-    if (a >= cutStart && b <= cutEnd) return null;
-    if (a < cutStart && b > cutEnd) return [a, b - len];
-    if (a < cutStart) return [a, cutStart];
-    return [cutStart, b - len];
-  };
-  const captions: Caption[] = [];
-  for (const c of project.captions) {
-    const r = shiftRange(c.start, c.end);
-    if (r && r[1] - r[0] > 0.05) captions.push({ ...c, start: r[0], end: r[1] });
-  }
-  const markers: Marker[] = [];
-  for (const m of project.markers) {
-    if (m.t < cutStart) markers.push(m);
-    else if (m.t >= cutEnd) markers.push({ ...m, t: m.t - len });
-    // 落在被裁掉区间 [cutStart, cutEnd) 里的标记随之移除
-  }
-  return { captions, markers };
-}
-
-/** 在成片时间轴 at 处插入一段空白时长（片段向外扩展时），后面的字幕与标记顺延。 */
-export function insertTimelineGap(
-  project: Pick<Project, "captions" | "markers">,
-  at: number,
-  len: number
-): { captions: Caption[]; markers: Marker[] } {
-  if (len <= 0) return { captions: project.captions, markers: project.markers };
-  const captions = project.captions.map((c) => {
-    if (c.end <= at) return c;
-    if (c.start >= at) return { ...c, start: c.start + len, end: c.end + len };
-    return { ...c, end: c.end + len };
-  });
-  const markers = project.markers.map((m) => (m.t >= at ? { ...m, t: m.t + len } : m));
-  return { captions, markers };
-}
-
-/** 删除片段，并同步平移/裁切成片时间上的字幕与标记。 */
 export function deleteSegment(project: Project, segmentId: string): Project {
   if (project.segments.length <= 1) return project;
   const idx = project.segments.findIndex((s) => s.id === segmentId);
   if (idx < 0) return project;
-  let acc = 0;
-  for (let i = 0; i < idx; i++) acc += project.segments[i].end - project.segments[i].start;
-  const removed = project.segments[idx];
-  const len = removed.end - removed.start;
-  const segments = project.segments.filter((_, i) => i !== idx);
-  const shifted = removeTimelineRange(project, acc, acc + len);
-  return { ...project, segments, captions: shifted.captions, markers: shifted.markers };
+  const segments = project.segments
+    .filter((_, i) => i !== idx)
+    .map((s, i) => {
+      if (i === 0) return { ...s, transition: defaultTransition("none") };
+      // 被删除片段的后一段现在与新的前一段相邻，不继承旧转场
+      if (i === idx) return { ...s, transition: defaultTransition("none") };
+      return s;
+    });
+  const remapped = remapMarks(project.segments, segments, project.captions, project.markers);
+  return { ...project, segments, captions: remapped.captions, markers: remapped.markers };
 }
 
 /**
- * 修剪片段边缘到给定的成片时间。
- * 除了新的 segments，还会把字幕与标记一起平移 / 裁切，避免修剪后字幕对不上画面内容。
+ * 修剪片段边缘到给定的成片时间（自动换算变速与转场重叠）。
  */
 export function trimSegmentAt(project: Project, segmentId: string, edge: "left" | "right", timelineT: number): Project {
   const idx = project.segments.findIndex((s) => s.id === segmentId);
   if (idx < 0) return project;
   const seg = project.segments[idx];
-  const oldLen = seg.end - seg.start;
-  let acc = 0;
-  for (let i = 0; i < idx; i++) acc += project.segments[i].end - project.segments[i].start;
+  const layout = buildTimelineLayout(project.segments);
+  const span = layout.spans[idx];
+  const speed = clipSpeed(seg);
+  const sourceDelta = (timelineT - span.start) * speed;
   let newStart = seg.start;
   let newEnd = seg.end;
   if (edge === "left") {
-    // 允许向上游 / 下游扩回：拖到片段起点之前就是把之前修剪掉的开头接回来
-    const local = clamp(timelineT - acc, -seg.start, oldLen - MIN_SEG);
-    newStart = clamp(seg.start + local, 0, seg.end - MIN_SEG);
+    newStart = clamp(seg.start + sourceDelta, 0, seg.end - MIN_SEG);
   } else {
-    const local = clamp(timelineT - acc, MIN_SEG, project.asset.duration - seg.start);
-    newEnd = clamp(seg.start + local, seg.start + MIN_SEG, project.asset.duration);
+    newEnd = clamp(seg.start + sourceDelta, seg.start + MIN_SEG, project.asset.duration);
   }
   if (Math.abs(newStart - seg.start) < 1e-6 && Math.abs(newEnd - seg.end) < 1e-6) return project;
-
   const segments = project.segments.map((s, i) => (i === idx ? { ...s, start: newStart, end: newEnd } : s));
-  let captions = project.captions;
-  let markers = project.markers;
-  if (edge === "left") {
-    if (newStart > seg.start + 1e-6) {
-      const r = removeTimelineRange(project, acc, acc + (newStart - seg.start));
-      captions = r.captions;
-      markers = r.markers;
-    } else if (newStart < seg.start - 1e-6) {
-      const r = insertTimelineGap(project, acc, seg.start - newStart);
-      captions = r.captions;
-      markers = r.markers;
-    }
-  } else {
-    const oldTlEnd = acc + oldLen;
-    const newTlEnd = acc + (newEnd - seg.start);
-    if (newEnd < seg.end - 1e-6) {
-      const r = removeTimelineRange(project, newTlEnd, oldTlEnd);
-      captions = r.captions;
-      markers = r.markers;
-    } else if (newEnd > seg.end + 1e-6) {
-      const r = insertTimelineGap(project, oldTlEnd, newEnd - seg.end);
-      captions = r.captions;
-      markers = r.markers;
-    }
-  }
-  return { ...project, segments, captions, markers };
+  const remapped = remapMarks(project.segments, segments, project.captions, project.markers);
+  return { ...project, segments, captions: remapped.captions, markers: remapped.markers };
 }
 
 export function moveMarker(project: Project, id: string, t: number): Project {
@@ -212,4 +254,49 @@ export function moveCaption(
     ...project,
     captions: project.captions.map((c) => (c.id === id ? { ...c, start, end } : c)),
   };
+}
+
+/** 从成片时间轴移除 [cutStart, cutEnd) 并平移 / 裁切字幕与标记（通用片段级工具）。 */
+export function removeTimelineRange(
+  project: Pick<Project, "captions" | "markers">,
+  cutStart: number,
+  cutEnd: number
+): { captions: Caption[]; markers: Marker[] } {
+  const len = cutEnd - cutStart;
+  if (len <= 0) return { captions: project.captions, markers: project.markers };
+  const shiftRange = (a: number, b: number): [number, number] | null => {
+    if (b <= cutStart) return [a, b];
+    if (a >= cutEnd) return [a - len, b - len];
+    if (a >= cutStart && b <= cutEnd) return null;
+    if (a < cutStart && b > cutEnd) return [a, b - len];
+    if (a < cutStart) return [a, cutStart];
+    return [cutStart, b - len];
+  };
+  const captions: Caption[] = [];
+  for (const c of project.captions) {
+    const r = shiftRange(c.start, c.end);
+    if (r && r[1] - r[0] > 0.05) captions.push({ ...c, start: r[0], end: r[1] });
+  }
+  const markers: Marker[] = [];
+  for (const m of project.markers) {
+    if (m.t < cutStart) markers.push(m);
+    else if (m.t >= cutEnd) markers.push({ ...m, t: m.t - len });
+  }
+  return { captions, markers };
+}
+
+/** 在成片时间轴 at 处插入一段空白时长，后面的字幕与标记顺延。 */
+export function insertTimelineGap(
+  project: Pick<Project, "captions" | "markers">,
+  at: number,
+  len: number
+): { captions: Caption[]; markers: Marker[] } {
+  if (len <= 0) return { captions: project.captions, markers: project.markers };
+  const captions = project.captions.map((c) => {
+    if (c.end <= at) return c;
+    if (c.start >= at) return { ...c, start: c.start + len, end: c.end + len };
+    return { ...c, end: c.end + len };
+  });
+  const markers = project.markers.map((m) => (m.t >= at ? { ...m, t: m.t + len } : m));
+  return { captions, markers };
 }

@@ -7,7 +7,7 @@ import { newId } from "../lib/scene";
 import { useApp } from "./app";
 
 export type LeftTab = "media" | "captions" | "motion" | "scenes" | "assistant" | "library";
-export type InspectorFocus = "canvas" | "motion" | "grade" | "captions";
+export type InspectorFocus = "canvas" | "motion" | "grade" | "captions" | "clip";
 
 interface EditorState {
   project: Project | null;
@@ -283,6 +283,7 @@ export const useEditor = create<EditorState>((set, get) => {
 
     selectSegment(id) {
       selectExclusive({ selectedSegmentId: id });
+      if (id) set({ inspectorFocus: "clip" });
     },
 
     selectMarker(id) {

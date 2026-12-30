@@ -215,12 +215,13 @@ pub async fn import_video(app: AppHandle, src_path: String) -> Result<Project, S
                 has_audio: meta.has_audio,
             },
             clicks: vec![],
-            segments: vec![Segment { id: new_id("seg"), start: 0.0, end: duration }],
+            segments: vec![Segment { id: new_id("seg"), start: 0.0, end: duration, ..Default::default() }],
             captions: vec![],
             markers: vec![],
             scene: Scene::default(),
             zoom: ZoomStyle::default(),
             audio_mute: false,
+            original_volume: 100.0,
             music: None,
         };
         let json = serde_json::to_string_pretty(&project).map_err(|e| e.to_string())?;

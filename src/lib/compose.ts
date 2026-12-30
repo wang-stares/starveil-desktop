@@ -2,7 +2,8 @@ import type { Project } from "./types";
 import type { StageLayout } from "./scene";
 import { computeLayout, hexToRgba } from "./scene";
 import { filterCss } from "./colorGrade";
-import { clamp, smoothstep, timelineDuration, timelineToSource, visibleRect, zoomAt } from "./zoom";
+import { clamp, smoothstep, timelineDuration, timelineToSource, timelineHits, visibleRect, zoomAt } from "./zoom";
+import { animationAt, effectiveSourceRect, rotationCoverScale } from "./timeline";
 
 export type FrameSource = HTMLVideoElement | HTMLImageElement | HTMLCanvasElement | null;
 
@@ -274,7 +275,7 @@ function drawContentEffects(
       if (pat) {
         ctx.save();
         ctx.globalCompositeOperation = "overlay";
-        ctx.globalAlpha = clamp((scene.grain / 100) * 0.5, 0, 1);
+        ctx.globalAlpha = ctx.globalAlpha * clamp((scene.grain / 100) * 0.5, 0, 1);
         const ox = Math.floor(srcT * 1000) % tw;
         ctx.translate(ox, 0);
         ctx.fillStyle = pat;
@@ -290,31 +291,106 @@ export interface RenderOptions {
   hideCaptions?: boolean;
   emptyLabel?: string;
   bgImage?: HTMLImageElement | null;
+  /** 转场期间用上一片段的第二路视频源 */
+  altSource?: FrameSource;
 }
 
-/**
- * 把当前工程画面合成到 canvas 上。
- * 这里的布局、背景、圆角、自动运镜、点击涟漪与字幕，和 Rust 导出器保持同一套几何公式。
- */
-export function renderStage(
+let layerCanvas: HTMLCanvasElement | null = null;
+function getLayerCanvas(W: number, H: number): HTMLCanvasElement | null {
+  if (typeof document === "undefined") return null;
+  if (!layerCanvas) layerCanvas = document.createElement("canvas");
+  if (layerCanvas.width !== W) layerCanvas.width = W;
+  if (layerCanvas.height !== H) layerCanvas.height = H;
+  return layerCanvas;
+}
+
+interface ClipHits {
+  index: number;
+  sourceT: number;
+  localOut: number;
+}
+
+function drawRipples(
+  ctx: CanvasRenderingContext2D,
+  layout: StageLayout,
+  project: Project,
+  hit: ClipHits,
+  eff: { x: number; y: number; w: number; h: number },
+  vx: number,
+  vy: number,
+  vw: number,
+  vh: number,
+  rotation: number,
+  rotScale: number
+) {
+  if (!project.scene.showClicks) return;
+  const { x, y, w, h } = layout.content;
+  const cx = x + w / 2;
+  const cy = y + h / 2;
+  const rad = (rotation * Math.PI) / 180;
+  const cos = Math.cos(rad);
+  const sin = Math.sin(rad);
+  ctx.save();
+  roundRectPath(ctx, x, y, w, h, layout.radius);
+  ctx.clip();
+  for (const c of project.clicks) {
+    if (!c.enabled) continue;
+    const dt = hit.sourceT - c.t;
+    if (dt < 0 || dt > 0.72) continue;
+    const p = clamp(dt / 0.72, 0, 1);
+    const eased = 1 - Math.pow(1 - p, 3);
+    const alpha = Math.pow(1 - p, 1.4);
+    const nx = (c.x - eff.x) / Math.max(0.0001, eff.w);
+    const ny = (c.y - eff.y) / Math.max(0.0001, eff.h);
+    if (nx < -0.04 || nx > 1.04 || ny < -0.04 || ny > 1.04) continue;
+    let px = vx + clamp(nx, 0, 1) * vw;
+    let py = vy + clamp(ny, 0, 1) * vh;
+    const dx = (px - cx) * rotScale;
+    const dy = (py - cy) * rotScale;
+    px = cx + dx * cos - dy * sin;
+    py = cy + dx * sin + dy * cos;
+    const unit = Math.min(vw, vh);
+    const ringR = (0.014 + 0.05 * eased) * unit;
+    ctx.beginPath();
+    ctx.arc(px, py, ringR, 0, Math.PI * 2);
+    ctx.strokeStyle = `rgba(86, 136, 255, ${0.9 * alpha})`;
+    ctx.lineWidth = Math.max(1.5, unit * 0.0075);
+    ctx.stroke();
+    ctx.beginPath();
+    ctx.arc(px, py, unit * 0.011, 0, Math.PI * 2);
+    ctx.fillStyle = `rgba(255, 255, 255, ${0.95 * alpha})`;
+    ctx.fill();
+    ctx.beginPath();
+    ctx.arc(px, py, ringR * 0.55, 0, Math.PI * 2);
+    ctx.fillStyle = `rgba(46, 107, 255, ${0.16 * alpha})`;
+    ctx.fill();
+  }
+  ctx.restore();
+}
+
+/** 画单个片段图层：阴影、外框、裁剪 / 旋转 / 动画后的画面、镜头质感与点击涟漪（不含背景与字幕）。 */
+function drawClipLayer(
   ctx: CanvasRenderingContext2D,
   W: number,
   H: number,
   source: FrameSource,
   project: Project,
+  hit: ClipHits,
   timelineT: number,
-  opts: RenderOptions = {}
+  opts: RenderOptions
 ) {
-  ctx.save();
-  ctx.clearRect(0, 0, W, H);
-  drawBackground(ctx, W, H, project, opts.bgImage);
-
+  const seg = project.segments[hit.index];
   const src = sourceSize(source, project);
-  const srcAspect = src.w / src.h;
+  const srcAspect = src.w / Math.max(1, src.h);
   const layout = computeLayout(W, H, project.scene, srcAspect);
   const { x, y, w, h } = layout.content;
-  const hit = timelineToSource(project.segments, timelineT);
-  const srcT = hit ? hit.sourceT : 0;
+  const anim = animationAt(seg, hit.localOut, W, H);
+  const sample = zoomAt(hit.sourceT, project.clicks, project.zoom, timelineT, timelineDuration(project));
+  const vis = visibleRect(sample);
+  const eff = effectiveSourceRect(seg.crop, vis);
+
+  ctx.save();
+  ctx.globalAlpha = clamp(anim.alpha, 0, 1);
 
   // 阴影（落在样机 / 窗口外框上）
   if (project.scene.shadow > 0) {
@@ -332,42 +408,67 @@ export function renderStage(
   // 样机 / 窗口 / 浏览器外框
   drawFrameBack(ctx, layout, project.scene);
 
-  // 画面
-  const sample = zoomAt(srcT, project.clicks, project.zoom, timelineT, timelineDuration(project));
-  const vis = visibleRect(sample);
+  // 画面内容区
+  const cropPxW = Math.max(1, seg.crop.w * src.w);
+  const cropPxH = Math.max(1, seg.crop.h * src.h);
+  const cropAspect = cropPxW / cropPxH;
+  let vw = w;
+  let vh = w / cropAspect;
+  if (vh > h) {
+    vh = h;
+    vw = h * cropAspect;
+  }
+  const vx = x + (w - vw) / 2;
+  const vy = y + (h - vh) / 2;
+  const cx = x + w / 2;
+  const cy = y + h / 2;
+  const rad = (seg.rotation * Math.PI) / 180;
+  const rotScale = seg.rotation ? rotationCoverScale(seg.rotation, cropAspect) : 1;
+
   ctx.save();
   roundRectPath(ctx, x, y, w, h, layout.radius);
   ctx.clip();
   ctx.fillStyle = "#0B0913";
   ctx.fillRect(x, y, w, h);
+
+  // 入场 / 出场动画：只在内容框内做缩放和位移
+  ctx.save();
+  ctx.translate(cx + anim.dx, cy + anim.dy);
+  ctx.scale(anim.scale, anim.scale);
+  ctx.translate(-cx, -cy);
+
   if (source) {
     try {
       const cssFilter = filterCss(project.scene);
       const flipped = project.scene.flipH || project.scene.flipV;
-      if (flipped) {
-        ctx.save();
-        ctx.translate(x + w / 2, y + h / 2);
-        ctx.scale(project.scene.flipH ? -1 : 1, project.scene.flipV ? -1 : 1);
-        ctx.translate(-(x + w / 2), -(y + h / 2));
+      ctx.save();
+      ctx.translate(cx, cy);
+      if (flipped) ctx.scale(project.scene.flipH ? -1 : 1, project.scene.flipV ? -1 : 1);
+      if (seg.rotation) {
+        ctx.rotate(rad);
+        ctx.scale(rotScale, rotScale);
       }
+      ctx.translate(-cx, -cy);
       ctx.filter = cssFilter;
       ctx.drawImage(
         source,
-        vis.x * src.w,
-        vis.y * src.h,
-        vis.w * src.w,
-        vis.h * src.h,
-        x,
-        y,
-        w,
-        h
+        eff.x * src.w,
+        eff.y * src.h,
+        eff.w * src.w,
+        eff.h * src.h,
+        vx,
+        vy,
+        vw,
+        vh
       );
       ctx.filter = "none";
-      if (flipped) ctx.restore();
+      ctx.restore();
     } catch {
       ctx.filter = "none";
       /* 视频帧尚未就绪 */
     }
+    drawContentEffects(ctx, layout, project.scene, project.clicks, hit.sourceT, eff);
+    drawRipples(ctx, layout, project, hit, eff, vx, vy, vw, vh, seg.rotation, rotScale);
   } else {
     ctx.fillStyle = "rgba(255,255,255,0.04)";
     ctx.fillRect(x, y, w, h);
@@ -377,7 +478,7 @@ export function renderStage(
     ctx.textBaseline = "middle";
     ctx.fillText(opts.emptyLabel ?? "等待画面", W / 2, H / 2);
   }
-  drawContentEffects(ctx, layout, project.scene, project.clicks, srcT, vis);
+  ctx.restore();
   ctx.restore();
 
   // 圆角描边，模拟玻璃边缘
@@ -387,47 +488,89 @@ export function renderStage(
   ctx.lineWidth = Math.max(1, W * 0.0012);
   ctx.stroke();
   ctx.restore();
+  drawFrameFront(ctx, layout);
+  ctx.restore();
+}
 
-  // 点击涟漪与光标星点
-  if (project.scene.showClicks && hit) {
-    ctx.save();
-    roundRectPath(ctx, x, y, w, h, layout.radius);
-    ctx.clip();
-    for (const c of project.clicks) {
-      if (!c.enabled) continue;
-      const dt = srcT - c.t;
-      if (dt < 0 || dt > 0.72) continue;
-      const p = clamp(dt / 0.72, 0, 1);
-      const eased = 1 - Math.pow(1 - p, 3);
-      const alpha = Math.pow(1 - p, 1.4);
-      // 点击点映射到当前取景画面
-      const nx = (c.x - vis.x) / vis.w;
-      const ny = (c.y - vis.y) / vis.h;
-      if (nx < -0.08 || nx > 1.08 || ny < -0.08 || ny > 1.08) continue;
-      // 只显示可见区域内（提前按可见范围判断，避免缩放后偏移到画外）
-      if (c.x < vis.x || c.x > vis.x + vis.w || c.y < vis.y || c.y > vis.y + vis.h) continue;
-      const cx = x + nx * w;
-      const cy = y + ny * h;
-      const unit = w / srcAspect > h ? h : w / srcAspect; // 近似取景短边
-      const ringR = (0.014 + 0.05 * eased) * unit;
-      ctx.beginPath();
-      ctx.arc(cx, cy, ringR, 0, Math.PI * 2);
-      ctx.strokeStyle = `rgba(86, 136, 255, ${0.9 * alpha})`;
-      ctx.lineWidth = Math.max(1.5, unit * 0.0075);
-      ctx.stroke();
-      ctx.beginPath();
-      ctx.arc(cx, cy, unit * 0.011, 0, Math.PI * 2);
-      ctx.fillStyle = `rgba(255, 255, 255, ${0.95 * alpha})`;
-      ctx.fill();
-      ctx.beginPath();
-      ctx.arc(cx, cy, ringR * 0.55, 0, Math.PI * 2);
-      ctx.fillStyle = `rgba(46, 107, 255, ${0.16 * alpha})`;
-      ctx.fill();
+/**
+ * 把当前工程画面合成到 canvas 上。
+ * 这里的布局、背景、圆角、自动运镜、裁剪旋转、转场、点击涟漪与字幕，和 Rust 导出器保持同一套几何公式。
+ */
+export function renderStage(
+  ctx: CanvasRenderingContext2D,
+  W: number,
+  H: number,
+  source: FrameSource,
+  project: Project,
+  timelineT: number,
+  opts: RenderOptions = {}
+) {
+  ctx.save();
+  ctx.clearRect(0, 0, W, H);
+  drawBackground(ctx, W, H, project, opts.bgImage);
+
+  const src = sourceSize(source, project);
+  const layout = computeLayout(W, H, project.scene, src.w / Math.max(1, src.h));
+  const { hits, transition } = timelineHits(project.segments, timelineT);
+
+  if (transition && opts.altSource) {
+    const prev = transition.prev;
+    const next = transition.next;
+    const p = clamp(transition.progress, 0, 1);
+    const drawPrev = () =>
+      drawClipLayer(ctx, W, H, opts.altSource ?? null, project, prev, timelineT, opts);
+    const drawNext = () =>
+      drawClipLayer(ctx, W, H, source, project, next, timelineT, opts);
+    if (transition.type === "dissolve") {
+      drawPrev();
+      const lc = getLayerCanvas(W, H);
+      const lctx = lc?.getContext("2d");
+      if (lc && lctx) {
+        lctx.clearRect(0, 0, W, H);
+        lctx.save();
+        drawClipLayer(lctx, W, H, source, project, next, timelineT, opts);
+        lctx.restore();
+        ctx.save();
+        ctx.globalAlpha = p;
+        ctx.drawImage(lc, 0, 0);
+        ctx.restore();
+      } else {
+        drawNext();
+      }
+    } else if (transition.type === "black" || transition.type === "white") {
+      const color = transition.type === "black" ? "0,0,0" : "255,255,255";
+      if (p < 0.5) {
+        drawPrev();
+        ctx.save();
+        ctx.fillStyle = `rgba(${color},${p * 2})`;
+        ctx.fillRect(0, 0, W, H);
+        ctx.restore();
+      } else {
+        drawNext();
+        ctx.save();
+        ctx.fillStyle = `rgba(${color},${(1 - p) * 2})`;
+        ctx.fillRect(0, 0, W, H);
+        ctx.restore();
+      }
+    } else if (transition.type === "push-left" || transition.type === "push-right") {
+      const dir = transition.type === "push-left" ? 1 : -1;
+      ctx.save();
+      ctx.translate(-dir * p * W, 0);
+      drawPrev();
+      ctx.restore();
+      ctx.save();
+      ctx.translate(dir * (1 - p) * W, 0);
+      drawNext();
+      ctx.restore();
+    } else {
+      drawNext();
     }
-    ctx.restore();
+  } else {
+    const hit = hits.length ? hits[hits.length - 1] : null;
+    if (hit) drawClipLayer(ctx, W, H, source, project, hit, timelineT, opts);
   }
 
-  // 字幕
+  // 字幕（转场期间只画一次，避免重影）
   if (!opts.hideCaptions) {
     for (const cap of project.captions) {
       if (timelineT < cap.start || timelineT > cap.end) continue;
@@ -439,9 +582,7 @@ export function renderStage(
     }
   }
 
-  // 手机灵动岛与 Home 指示条画在最上层
-  drawFrameFront(ctx, layout);
-
+  void layout;
   ctx.restore();
 }
 

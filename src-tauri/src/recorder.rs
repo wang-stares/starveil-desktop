@@ -452,12 +452,14 @@ pub fn stop_recording(app: &AppHandle, mut session: RecordingSession) -> Result<
             id: format!("seg_{}", &uuid::Uuid::new_v4().simple().to_string()[..8]),
             start: 0.0,
             end: duration,
+            ..Default::default()
         }],
         captions: vec![],
         markers,
         scene: Scene::default(),
         zoom: ZoomStyle::default(),
         audio_mute: false,
+        original_volume: 100.0,
         music: None,
     };
 

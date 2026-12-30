@@ -384,12 +384,13 @@ pub async fn create_project_from_library(app: AppHandle, item_id: String) -> Res
                 has_audio: meta.has_audio,
             },
             clicks: vec![],
-            segments: vec![Segment { id: format!("seg_{}", &uuid::Uuid::new_v4().simple().to_string()[..10]), start: 0.0, end: duration }],
+            segments: vec![Segment { id: format!("seg_{}", &uuid::Uuid::new_v4().simple().to_string()[..10]), start: 0.0, end: duration, ..Default::default() }],
             captions: vec![],
             markers: vec![],
             scene: Scene::default(),
             zoom: ZoomStyle::default(),
             audio_mute: false,
+            original_volume: 100.0,
             music: None,
         };
         let json = serde_json::to_string_pretty(&project).map_err(|e| e.to_string())?;
@@ -448,6 +449,8 @@ pub async fn attach_library_music(app: AppHandle, project_id: String, item_id: S
             name: item.name.clone(),
             duration: item.duration,
             volume: 80.0,
+            fade_in: 0.0,
+            fade_out: 0.0,
             library_id: item.id.clone(),
         })
     })

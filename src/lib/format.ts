@@ -1,3 +1,6 @@
+import { buildTimelineLayout, defaultSegment } from "./timeline";
+import type { Segment } from "./types";
+
 export function fmtClock(sec: number) {
   const s = Math.max(0, Math.floor(sec));
   const m = Math.floor(s / 60);
@@ -57,7 +60,10 @@ export function estimateSize(
   project: { asset: { duration: number }; segments: { start: number; end: number }[] },
   opts: { fps: number; height: number; quality: number; format: "mp4" | "m4a"; codec?: "h264" | "hevc" }
 ) {
-  const dur = project.segments.reduce((s, x) => s + (x.end - x.start), 0);
+  const segments: Segment[] = project.segments.map((s, i) =>
+    "id" in s ? (s as Segment) : defaultSegment(`legacy-${i}`, s.start, s.end)
+  );
+  const dur = buildTimelineLayout(segments).total;
   if (opts.format === "m4a") return Math.round((dur * 192000) / 8);
   const baseBitrate = opts.height >= 2160 ? 26000000 : opts.height >= 1080 ? 8200000 : 3800000;
   const q = opts.quality <= 14 ? 1.5 : opts.quality <= 18 ? 1.15 : opts.quality <= 21 ? 0.9 : 0.62;

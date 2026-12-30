@@ -1,4 +1,5 @@
 import type { FrameStyle, Project, Ratio, Scene, ScenePreset, ZoomStyle } from "./types";
+import { defaultSegment } from "./timeline";
 
 export const RATIOS: { id: Ratio; label: string; value: number; w: number; h: number }[] = [
   { id: "16:9", label: "16:9", value: 16 / 9, w: 1920, h: 1080 },
@@ -295,12 +296,13 @@ export function createProject(partial: Partial<Project> & Pick<Project, "asset">
     createdAt: now,
     updatedAt: now,
     clicks: [],
-    segments: [{ id: newId("seg"), start: 0, end: partial.asset.duration }],
+    segments: [defaultSegment(newId("seg"), 0, partial.asset.duration)],
     captions: [],
     markers: [],
     scene: { ...DEFAULT_SCENE },
     zoom: { ...DEFAULT_ZOOM },
     audioMute: false,
+    originalVolume: 100,
     music: null,
     ...partial,
   };

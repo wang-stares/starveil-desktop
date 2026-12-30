@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { buildZoomSessions, sourceToTimeline, timelineDuration, timelineToSource, visibleRect, zoomAt } from "../zoom";
 import { DEFAULT_ZOOM } from "../scene";
+import { defaultSegment } from "../timeline";
 import type { ClickEvent, ZoomStyle } from "../types";
 
 const click = (id: string, t: number, x: number, y: number, enabled = true): ClickEvent => ({ id, t, x, y, button: "left", enabled });
@@ -77,10 +78,7 @@ describe("visibleRect", () => {
 });
 
 describe("timeline <-> source mapping", () => {
-  const segments = [
-    { id: "s1", start: 2, end: 5 },
-    { id: "s2", start: 10, end: 12 },
-  ];
+  const segments = [defaultSegment("s1", 2, 5), defaultSegment("s2", 10, 12)];
 
   it("maps output time to source time across trimmed segments", () => {
     const dur = timelineDuration({ segments });

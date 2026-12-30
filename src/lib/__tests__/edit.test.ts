@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { createProject } from "../scene";
+import { defaultSegment } from "../timeline";
 import {
   deleteSegment,
   insertTimelineGap,
@@ -15,8 +16,8 @@ function project(overrides: Partial<Project> = {}): Project {
   return createProject({
     asset: { file: "demo.mp4", width: 1920, height: 1080, duration: 12, fps: 30, hasAudio: true },
     segments: [
-      { id: "s1", start: 2, end: 5 },
-      { id: "s2", start: 8, end: 10 },
+      defaultSegment("s1", 2, 5),
+      defaultSegment("s2", 8, 10),
     ],
     captions: [
       { id: "c1", start: 0.5, end: 1.5, text: "第一句", text2: "" },
@@ -41,7 +42,7 @@ describe("splitProjectAt", () => {
     // 成片 1.0s → 第一段源时间 3.0s
     const next = splitProjectAt(p, 1)!;
     expect(next.segments).toHaveLength(3);
-    expect(next.segments[0]).toMatchObject({ id: "s1", start: 2, end: 3 });
+    expect(next.segments[0]).toMatchObject(defaultSegment("s1", 2, 3));
     expect(next.segments[1]).toMatchObject({ start: 3, end: 5 });
     expect(next.segments[2].id).toBe("s2");
     expect(next.segments.reduce((sum, s) => sum + s.end - s.start, 0)).toBe(5);
@@ -71,7 +72,7 @@ describe("deleteSegment", () => {
   });
 
   it("keeps at least one segment", () => {
-    const p = project({ segments: [{ id: "only", start: 0, end: 2 }] });
+    const p = project({ segments: [defaultSegment("only", 0, 2)] });
     expect(deleteSegment(p, "only")).toBe(p);
   });
 });
@@ -116,7 +117,7 @@ describe("trimSegmentAt ripples timeline items", () => {
 
   it("truncates a caption that straddles the new tail boundary", () => {
     const p = project({
-      segments: [{ id: "s1", start: 0, end: 5 }],
+      segments: [defaultSegment("s1", 0, 5)],
       captions: [{ id: "x", start: 4.0, end: 4.8, text: "跨尾", text2: "" }],
       markers: [],
     });
@@ -128,7 +129,7 @@ describe("trimSegmentAt ripples timeline items", () => {
 
   it("drops a caption fully inside the trimmed tail", () => {
     const p = project({
-      segments: [{ id: "s1", start: 0, end: 5 }],
+      segments: [defaultSegment("s1", 0, 5)],
       captions: [{ id: "gone", start: 4.2, end: 4.8, text: "被切", text2: "" }],
       markers: [{ id: "mg", t: 4.6, label: "" }],
     });

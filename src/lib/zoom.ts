@@ -138,50 +138,12 @@ export function visibleRect(sample: ZoomSample): VisibleRect {
   return { x, y, w, h };
 }
 
-export function timelineDuration(project: Pick<Project, "segments">) {
-  return project.segments.reduce((sum, s) => sum + Math.max(0, s.end - s.start), 0);
-}
-
-export interface TimelineHit {
-  index: number;
-  sourceT: number;
-  localT: number;
-  segmentId: string;
-}
-
-/** 成片时间 → 源时间。落在空档时返回 null。 */
-export function timelineToSource(segments: Project["segments"], t: number): TimelineHit | null {
-  let acc = 0;
-  const tt = clamp(t, 0, segments.reduce((s, x) => s + Math.max(0, x.end - x.start), 0));
-  for (let i = 0; i < segments.length; i++) {
-    const seg = segments[i];
-    const len = Math.max(0, seg.end - seg.start);
-    if (tt <= acc + len || i === segments.length - 1) {
-      const local = clamp(tt - acc, 0, len);
-      return {
-        index: i,
-        localT: local,
-        sourceT: clamp(seg.start + local, seg.start, seg.end),
-        segmentId: seg.id,
-      };
-    }
-    acc += len;
-  }
-  return null;
-}
-
-/** 源时间 → 成片时间（第一个包含该时间的片段）。 */
-export function sourceToTimeline(project: Pick<Project, "segments">, sourceT: number): number | null {
-  let acc = 0;
-  for (const seg of project.segments) {
-    const len = Math.max(0, seg.end - seg.start);
-    if (sourceT >= seg.start && sourceT <= seg.end) return acc + (sourceT - seg.start);
-    acc += len;
-  }
-  return null;
-}
-
-export function timelineToSourceAlways(segments: Project["segments"], t: number): number {
-  const hit = timelineToSource(segments, t);
-  return hit ? hit.sourceT : 0;
-}
+export {
+  timelineDuration,
+  timelineToSource,
+  sourceToTimeline,
+  timelineToSourceAlways,
+  timelineHits,
+  buildTimelineLayout,
+} from "./timeline";
+export type { TimelineHit, TimelineSpan, TransitionState } from "./timeline";
