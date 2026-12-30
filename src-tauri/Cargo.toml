@@ -1,10 +1,10 @@
 [package]
 name = "starveil"
-version = "0.3.0"
+version = "0.3.1"
 description = "星幕 StarVeil — Windows 自动运镜录屏与剪辑工作室"
 authors = ["wang-stares"]
 edition = "2021"
-license = "MIT"
+license = "MIT-0"
 repository = "https://github.com/wang-stares/starveil-desktop"
 
 [lib]

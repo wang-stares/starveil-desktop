@@ -8,7 +8,7 @@
 
 > 灵感来自开源项目 [DogSC](https://github.com/laogou717/dogsc)（MIT，© 2026 神烦老狗）。StarVeil 是独立的 Windows 实现，不是官方移植，也不包含 DogSC 的代码或美术资源。详见 [CREDITS.md](CREDITS.md)。
 
-[![License: MIT](https://img.shields.io/badge/license-MIT-2e6bff.svg)](LICENSE)
+[![License: MIT-0](https://img.shields.io/badge/license-MIT--0-2e6bff.svg)](LICENSE)
 ![Platform](https://img.shields.io/badge/platform-Windows%2010%20%7C%2011%20x64-6f8cff)
 ![Tauri](https://img.shields.io/badge/Tauri-2.x-24c8db)
 ![React](https://img.shields.io/badge/React-18-61dafb)
@@ -151,7 +151,7 @@ Remove-Item ffmpeg.zip, ffmpeg-dist -Recurse -Force
 
 # 2. 构建 NSIS 安装包
 npm run tauri build
-# 产物：src-tauri/target/release/bundle/nsis/StarVeil_0.3.0_x64-setup.exe
+# 产物：src-tauri/target/release/bundle/nsis/StarVeil_0.3.1_x64-setup.exe
 ```
 
 也可以直接借助 CI：推送到 `main` 或手动触发 **Actions → Build Windows Installer**，构建完成后在 Artifacts 下载；打 `v*` 标签时会自动创建 GitHub Release 并附加安装包。
@@ -203,6 +203,7 @@ starveil-desktop/
 
 ## 更新记录
 
+- **v0.3.1 · 开源协议调整**：项目协议由 MIT 改为 **MIT No Attribution（MIT-0）**——去掉「必须保留版权与许可声明」那条附加条款，其余授权与免责条款不变；关于弹窗、README 与包元数据同步更新。
 - **v0.3.0 · 交互与成片质量大修**：
   - **时间线能直接改**：字幕条按住拖动、拖两端手柄改起止（最短 0.2 s，8 px 吸附播放头并显示毫秒提示，整段手势一步撤销）；片段修剪支持向外扩回，修剪 / 扩回自动同步字幕与标记；拆段后自动选中新右段；放大后播放头自动跟随。
   - **预览拾取焦点**：点一下画面即可在当前时刻落一个运镜焦点，按 `Esc` 退出。
@@ -242,7 +243,7 @@ starveil-desktop/
 ## 致谢与许可
 
 - 灵感与产品起点：[DogSC](https://github.com/laogou717/dogsc)（MIT，© 2026 神烦老狗）
-- StarVeil 前端、Rust 引擎、图标与设计系统：© 2026 wang-stares，以 [MIT License](LICENSE) 发布
+- StarVeil 前端、Rust 引擎、图标与设计系统：© 2026 wang-stares，以 [MIT No Attribution（MIT-0）](LICENSE) 发布
 - 完整第三方致谢见 [CREDITS.md](CREDITS.md)
 
 星幕不是 DogSC 的官方 Windows 版本，与 DogSC 项目方没有隶属或背书关系。
