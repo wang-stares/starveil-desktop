@@ -7,7 +7,8 @@ import { estimateSize, fmtBytes, fmtClock, fmtTimecode, safeFileName } from "../
 import { timelineDuration } from "../lib/zoom";
 import { ratioInfo } from "../lib/scene";
 import type { ExportOptions } from "../lib/types";
-import { Modal, ModalHeader, Segmented } from "./ui";
+import { FpsPicker, Modal, ModalHeader, Segmented } from "./ui";
+import { clampFps, fpsFromAsset } from "../lib/fps";
 
 type Stage = "setup" | "exporting" | "done" | "error";
 const PREFS_KEY = "starveil.exportPrefs";
@@ -42,7 +43,7 @@ export function ExportDialog({ open, onClose }: { open: boolean; onClose: () => 
   const toast = useApp((s) => s.toast);
   const [format, setFormat] = useState<"mp4" | "m4a">("mp4");
   const [height, setHeight] = useState(1080);
-  const [fps, setFps] = useState(project.asset.fps >= 60 ? 60 : 30);
+  const [fps, setFps] = useState(() => fpsFromAsset(project.asset.fps));
   const [quality, setQuality] = useState(18);
   const [stage, setStage] = useState<Stage>("setup");
   const [progress, setProgress] = useState({ percent: 0, stage: "" });
@@ -63,7 +64,7 @@ export function ExportDialog({ open, onClose }: { open: boolean; onClose: () => 
       const prefs = loadPrefs();
       setFormat(prefs.format === "m4a" ? "m4a" : "mp4");
       setHeight(prefs.height === 720 || prefs.height === 1080 || prefs.height === 2160 ? prefs.height : 1080);
-      setFps(prefs.fps === 60 || prefs.fps === 30 ? prefs.fps : project.asset.fps >= 60 ? 60 : 30);
+      setFps(typeof prefs.fps === "number" ? clampFps(prefs.fps, fpsFromAsset(project.asset.fps)) : fpsFromAsset(project.asset.fps));
       setQuality([14, 18, 22, 26].includes(prefs.quality ?? -1) ? (prefs.quality as number) : 18);
     }
   }, [open]);
@@ -243,18 +244,7 @@ export function ExportDialog({ open, onClose }: { open: boolean; onClose: () => 
                   />
                 </div>
                 <div className="export-field">
-                  <div className="export-label">
-                    <span>帧率</span>
-                  </div>
-                  <Segmented
-                    full
-                    value={String(fps)}
-                    onChange={(v) => setFps(Number(v))}
-                    options={[
-                      { value: "30", label: "30 fps" },
-                      { value: "60", label: "60 fps" },
-                    ]}
-                  />
+                  <FpsPicker value={fps} onChange={setFps} caption="帧率 · 15–60 帧无级调节" />
                 </div>
                 <div className="export-field">
                   <div className="export-label">

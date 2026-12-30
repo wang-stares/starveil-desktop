@@ -9,7 +9,7 @@
 │                                   Inspector · ExportDialog                     │
 │         Zustand store: app / editor(撤销重做) / media                          │
 │         lib: scene compose zoom srt edit presets color thumbs version …        │
-│         lib/__tests__: vitest 单测（55 项）                                      │
+│         lib/__tests__: vitest 单测（60 项）                                      │
 └───────────────────────────────┬─────────────────────────────────────────────────┘
                    invoke / event │ tauri.ts（同时提供浏览器演示模式）
 ┌───────────────────────────────┴─────────────────────────────────────────────────┐
@@ -133,7 +133,8 @@ WGC (windows-capture 2.0.1, 自由线程)
 5. **圆角与阴影**：导出用圆角矩形有向距离场（SDF）做抗锯齿裁剪；阴影 = 偏移后的同形状 SDF，`smoothstep` 衰减范围 `1.75·blur`。预览对应 CSS `box-shadow` / canvas 阴影。
 6. **玻璃描边**：沿内容边界 1px 内描 `rgba(255,255,255,0.10)`，线宽 `max(1, 0.0012·W)`。
 7. **点击涟漪**（`srcT` 基准，显示在内容框内并随圆角裁剪）：`dt = srcT − c.t ∈ [0, 0.72]`，`p = dt/0.72`，`ringR = (0.014 + 0.05·(1−(1−p)³))·unit`（`unit = w/srcAspect > h ? h : w/srcAspect`）；外环 `rgba(232,220,255, 0.85·(1−p)^1.4)`，线宽 `max(1.5, unit·0.0075)`；内圈柔光半径 `0.55·ringR`，`rgba(190,168,255, 0.14·alpha)`；中心星点半径 `0.011·unit`，`rgba(255,250,240, 0.95·alpha)`。点击坐标须落在当前可见矩形内。
-8. **字幕**（时间线时间基准）：进入 `smoothstep(start, start+0.18, T)`，退出 `1 − smoothstep(end−0.16, end, T)`，`offsetY = (1−enter)·0.012·H`；`fs = round(H·captionSize/100)`，副行 `0.68·fs`；`padX=0.55fs, padY=0.30fs, lineH1=1.22fs, lineH2=1.35fs`；底框宽 `min(0.92W, max(w1,w2)+2padX)`、高 `2padY+lineH1(+0.92·lineH2)`，圆角 `0.26fs`，底色 `rgba(9,7,18, captionBg/100)`，描边 `rgba(255,255,255,0.08)`；副行透明度 ×0.82；超宽时按比例缩小字号。
+8. **帧率**：录制（`recorder.rs`「`req.fps.clamp(15, 60)`」）、导出（`exporter.rs::clamp_out_fps`）与前端滑杆统一 15–60 fps 整数步进；前端 `fps.ts` 负责夹取与按素材帧率取默认，Rust 两端对越界值兜底。
+9. **字幕**（时间线时间基准）：进入 `smoothstep(start, start+0.18, T)`，退出 `1 − smoothstep(end−0.16, end, T)`，`offsetY = (1−enter)·0.012·H`；`fs = round(H·captionSize/100)`，副行 `0.68·fs`；`padX=0.55fs, padY=0.30fs, lineH1=1.22fs, lineH2=1.35fs`；底框宽 `min(0.92W, max(w1,w2)+2padX)`、高 `2padY+lineH1(+0.92·lineH2)`，圆角 `0.26fs`，底色 `rgba(9,7,18, captionBg/100)`，描边 `rgba(255,255,255,0.08)`；副行透明度 ×0.82；超宽时按比例缩小字号。
 
 **音轨**：每个 segment 用 `atrim=start:end,asetpts=PTS-STARTPTS,apad=whole_dur=<该段成片时长>` 后 `concat=n=N:v=0:a=1` 得到 `[aout]`，与视频共用 `-shortest`。`apad` 补齐解码尾帧可能少出的几毫秒，避免多段拼接时音画逐渐漂移；M4A 导出走同一组滤镜，因此也可取消。
 
@@ -197,8 +198,8 @@ export_project(options)
 
 | 位置 | 内容 | 数量 |
 | --- | --- | --- |
-| `src/lib/__tests__/*.test.ts`（Vitest） | `color`（HEX/HSV 往返、亮度）、`edit`（修剪/扩回/删区间/移动字幕的涟漪语义）、`zoom`（会话、连续模式 panBoost）、`srt`（解析/序列化往返）、`format`（毫秒取整、`safeFileName`）、`presets`（校验、重名序号、容量上限）、`scene`（画布基准表、布局） | 55 项 |
-| `src-tauri/src/exporter.rs` `#[cfg(test)]` | `zoom_at`（恒等/单次/连续 boost）、`visible_rect`、`canvas_size` 基准表、`compute_layout`、`hex_rgb`、`build_audio_filter`（含 `apad`）、`timeline_offsets`（剪片头/多段）、段帧数取整 | 随 `cargo test --lib` |
+| `src/lib/__tests__/*.test.ts`（Vitest） | `color`（HEX/HSV 往返、亮度）、`edit`（修剪/扩回/删区间/移动字幕的涟漪语义）、`zoom`（会话、连续模式 panBoost）、`srt`（解析/序列化往返）、`format`（毫秒取整、`safeFileName`）、`presets`（校验、重名序号、容量上限）、`scene`（画布基准表、布局）、`fps`（15–60 夹取、素材帧率取默认、常用预设） | 60 项 |
+| `src-tauri/src/exporter.rs` `#[cfg(test)]` | `zoom_at`（恒等/单次/连续 boost）、`visible_rect`、`canvas_size` 基准表、`compute_layout`、`hex_rgb`、`build_audio_filter`（含 `apad`）、`timeline_offsets`（剪片头/多段）、段帧数取整、导出帧率夹取 15–60 | 随 `cargo test --lib`（共 16 项） |
 | `src-tauri/src/ffmpeg.rs` `#[cfg(test)]` | 探测输出解析（普通 / NTSC 分数帧率 / 无音频 / 错误与 NaN 时长 / 帧率范围校验） | 随 `cargo test --lib` |
 
 GitHub Actions `.github/workflows/build.yml` 在 `windows-latest` 上依次执行：`npm ci` → `npm test`（Vitest）→ `npm run build` → `cargo test --lib` → `npm run tauri build` → 上传 `starveil-desktop-windows-x64`（NSIS 安装包）。推 `v*` 标签时自动创建 Release 并附加安装包。

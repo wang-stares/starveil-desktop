@@ -4685,3 +4685,172 @@ body {
 /* 标尺：标记胶囊在上、刻度文字在下，互相不压住 */
 .tl-marker { top: 2px; }
 .tl-tick-label { bottom: 3px; }
+
+/* ============================================================
+   v0.3.2 · 修复 Miuix 浅色表面（分段器 / 输入框）＋ 帧率无级调节
+   ============================================================ */
+
+/* 分段选择器：浅灰轨道 + 蓝色胶囊，不再压在 30% 黑的灰底上 */
+.seg {
+  background: #eef0f4;
+  border: 1px solid rgba(24, 24, 22, 0.05);
+  border-radius: 999px;
+  box-shadow: inset 0 1px 2px rgba(24, 24, 22, 0.04);
+}
+.seg-item {
+  color: #606472;
+  border-radius: 999px;
+  font-weight: 500;
+}
+.seg-item:hover {
+  background: rgba(24, 24, 22, 0.045);
+  color: #161614;
+}
+.seg-item.is-active,
+.seg-item.is-active:hover {
+  background: #2e6bff;
+  color: #ffffff;
+  font-weight: 600;
+  box-shadow: 0 2px 8px rgba(46, 107, 255, 0.28);
+}
+
+/* 输入与卡片表面统一回浅色 */
+.field {
+  background: #f5f6f8;
+  border-color: rgba(24, 24, 22, 0.07);
+}
+.field:focus {
+  background: #ffffff;
+  border-color: rgba(46, 107, 255, 0.55);
+  box-shadow: 0 0 0 3px rgba(46, 107, 255, 0.12);
+}
+.monitor-screen {
+  background: linear-gradient(180deg, #f4f6fa, #edf0f5);
+  border-color: rgba(24, 24, 22, 0.05);
+}
+.source-check {
+  background: #ffffff;
+  border: 1.5px solid rgba(24, 24, 22, 0.18);
+  box-shadow: 0 1px 2px rgba(24, 24, 22, 0.06);
+}
+.is-active .source-check {
+  background: #2e6bff;
+  border-color: #2e6bff;
+  color: #ffffff;
+  box-shadow: none;
+}
+.et-name-input {
+  background: #ffffff;
+  border-color: rgba(46, 107, 255, 0.55);
+  box-shadow: 0 0 0 3px rgba(46, 107, 255, 0.1);
+}
+.color-field,
+.cap-time-field input {
+  background: #f5f6f8;
+  border-color: rgba(24, 24, 22, 0.07);
+}
+.cap-time-field input:focus {
+  background: #ffffff;
+  border-color: rgba(46, 107, 255, 0.55);
+  box-shadow: 0 0 0 2px rgba(46, 107, 255, 0.12);
+}
+.export-preview-wrap {
+  background: #f5f6f8;
+  border-color: rgba(24, 24, 22, 0.06);
+}
+.done-path {
+  background: #f5f6f8;
+}
+.settings-code {
+  background: #eef3ff;
+  border-color: rgba(46, 107, 255, 0.16);
+}
+.live-sep {
+  background: rgba(24, 24, 22, 0.12);
+}
+
+/* 帧率无级调节 */
+.option-row-stack {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 10px;
+}
+.fps-picker {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  width: 100%;
+  min-width: 0;
+}
+.fps-picker-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+.fps-picker-caption {
+  font-size: 11px;
+  color: var(--muted);
+  line-height: 1.4;
+}
+.fps-picker-value {
+  font-size: 12.5px;
+  font-weight: 700;
+  color: #2454c7;
+  white-space: nowrap;
+}
+.fps-picker .fps-range {
+  height: 20px;
+}
+.fps-picker .fps-range::-webkit-slider-thumb {
+  width: 15px;
+  height: 15px;
+  margin-top: -5.5px;
+  background: #ffffff;
+  border: 2px solid #2e6bff;
+  box-shadow: 0 2px 6px rgba(46, 107, 255, 0.32);
+}
+.fps-picker-foot {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 1px;
+}
+.fps-picker-hint {
+  font-size: 10.5px;
+  color: var(--muted);
+}
+.fps-presets {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.fps-preset {
+  height: 24px;
+  min-width: 36px;
+  padding: 0 9px;
+  border-radius: 999px;
+  border: 1px solid rgba(24, 24, 22, 0.07);
+  background: #f5f6f8;
+  color: #5f626e;
+  font-size: 11px;
+  font-weight: 600;
+  font-family: var(--font-mono);
+  cursor: pointer;
+  transition: background 0.15s, color 0.15s, border-color 0.15s;
+}
+.fps-preset:hover {
+  background: #e9edf6;
+  color: #161614;
+}
+.fps-preset.is-active {
+  background: rgba(46, 107, 255, 0.12);
+  border-color: rgba(46, 107, 255, 0.3);
+  color: #2454c7;
+}
+.fps-picker-range {
+  margin-left: auto;
+  font-size: 10px;
+  color: var(--muted);
+  white-space: nowrap;
+}

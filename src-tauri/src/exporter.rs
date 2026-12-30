@@ -136,6 +136,11 @@ fn canvas_size(ratio: &str, height: u32) -> (u32, u32) {
 }
 
 /// 某一段画面在成片里占多少帧（四舍五入到整帧）。
+/// 输出帧率与录制端、前端滑杆保持一致：15–60 fps 无级调节
+fn clamp_out_fps(fps: u32) -> u32 {
+    fps.clamp(15, 60)
+}
+
 fn seg_out_frames(len: f64, fps: f64) -> u64 {
     (len.max(0.0) * fps).round() as u64
 }
@@ -893,7 +898,7 @@ pub fn export_project(
     // ---------- 视频导出 ----------
     #[allow(non_snake_case)]
     let (W, H) = canvas_size(&project.scene.ratio, options.height);
-    let out_fps = options.fps.clamp(1, 120);
+    let out_fps = clamp_out_fps(options.fps);
     let src_fps = if project.asset.fps > 0.5 { project.asset.fps } else { 30.0 };
     let (sw, sh) = if project.asset.width > 0 && project.asset.height > 0 {
         (project.asset.width, project.asset.height)
@@ -1181,6 +1186,17 @@ mod tests {
         assert!((off[1] - 2.0).abs() < 1e-9, "second segment starts at 2s in the output, got {}", off[1]);
         let frames: u64 = segs.iter().map(|s| seg_out_frames(s.end - s.start, 30.0)).sum();
         assert_eq!(frames, 105);
+    }
+
+    #[test]
+    fn export_fps_is_clamped_to_continuous_range() {
+        assert_eq!(clamp_out_fps(0), 15);
+        assert_eq!(clamp_out_fps(14), 15);
+        assert_eq!(clamp_out_fps(30), 30);
+        assert_eq!(clamp_out_fps(47), 47);
+        assert_eq!(clamp_out_fps(60), 60);
+        assert_eq!(clamp_out_fps(61), 60);
+        assert_eq!(clamp_out_fps(240), 60);
     }
 
     #[test]

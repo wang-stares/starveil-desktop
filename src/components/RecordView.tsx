@@ -21,7 +21,7 @@ import { api, IS_TAURI } from "../lib/tauri";
 import type { SourceList } from "../lib/types";
 import { useApp } from "../store/app";
 import { fmtClock } from "../lib/format";
-import { Segmented, Toggle } from "./ui";
+import { FpsPicker, Segmented, Toggle } from "./ui";
 
 type Phase = "setup" | "countdown" | "recording";
 
@@ -410,23 +410,15 @@ export function RecordView() {
             </div>
           </div>
 
-          <div className="option-row">
+          <div className="option-row option-row-stack">
             <div className="option-label">
               <Gauge size={15} />
               <div>
                 <span>帧率</span>
-                <small>讲解 30 帧足够，快速操作选 60 帧</small>
+                <small>越高越顺滑，文件也会更大</small>
               </div>
             </div>
-            <Segmented
-              size="sm"
-              value={String(fps)}
-              onChange={(v) => setFps(Number(v))}
-              options={[
-                { value: "30", label: "30 fps" },
-                { value: "60", label: "60 fps" },
-              ]}
-            />
+            <FpsPicker value={fps} onChange={setFps} />
           </div>
 
           <div className="option-row">

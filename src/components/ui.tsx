@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState } from "react";
 import { X } from "lucide-react";
+import { clampFps, FPS_MAX, FPS_MIN, FPS_PRESETS } from "../lib/fps";
 
 export function Segmented<T extends string>({
   options,
@@ -104,6 +105,58 @@ export function Slider({
           if (defaultValue !== undefined) onChange(defaultValue);
         }}
       />
+    </div>
+  );
+}
+
+/** 帧率无级调节：15–60 fps 连续滑杆 + 常用帧率快捷键 */
+export function FpsPicker({
+  value,
+  onChange,
+  caption,
+}: {
+  value: number;
+  onChange: (v: number) => void;
+  caption?: string;
+}) {
+  const v = clampFps(value);
+  const pct = ((v - FPS_MIN) / (FPS_MAX - FPS_MIN)) * 100;
+  return (
+    <div className="fps-picker">
+      <div className="fps-picker-head">
+        <span className="fps-picker-caption">{caption ?? "15–60 帧无级调节"}</span>
+        <span className="fps-picker-value mono">{v} fps</span>
+      </div>
+      <input
+        type="range"
+        className="slider fps-range"
+        aria-label="帧率"
+        min={FPS_MIN}
+        max={FPS_MAX}
+        step={1}
+        value={v}
+        style={{ ["--fill" as string]: `${pct}%` }}
+        onChange={(e) => onChange(clampFps(Number(e.target.value)))}
+      />
+      <div className="fps-picker-foot">
+        <span className="fps-picker-hint">常用</span>
+        <div className="fps-presets">
+          {FPS_PRESETS.map((n) => (
+            <button
+              key={n}
+              type="button"
+              className={`fps-preset ${v === n ? "is-active" : ""}`}
+              aria-pressed={v === n}
+              onClick={() => onChange(n)}
+            >
+              {n}
+            </button>
+          ))}
+        </div>
+        <span className="fps-picker-range mono">
+          {FPS_MIN}–{FPS_MAX}
+        </span>
+      </div>
     </div>
   );
 }
