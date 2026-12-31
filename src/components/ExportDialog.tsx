@@ -274,7 +274,7 @@ export function ExportDialog({ open, onClose }: { open: boolean; onClose: () => 
                   />
                 </div>
                 <div className="export-field">
-                  <FpsPicker value={fps} onChange={setFps} caption="帧率 · 15–60 帧无级调节" />
+                  <FpsPicker value={fps} onChange={setFps} caption="帧率 · 15–240 帧无级调节" />
                 </div>
                 <div className="export-field">
                   <div className="export-label">

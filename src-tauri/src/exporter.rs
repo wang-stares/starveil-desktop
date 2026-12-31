@@ -155,9 +155,20 @@ fn canvas_size(ratio: &str, height: u32) -> (u32, u32) {
 }
 
 /// 某一段画面在成片里占多少帧（四舍五入到整帧）。
-/// 输出帧率与录制端、前端滑杆保持一致：15–60 fps 无级调节
+/// 输出帧率与录制端、前端滑杆保持一致：15–240 fps 无级调节
 fn clamp_out_fps(fps: u32) -> u32 {
-    fps.clamp(15, 60)
+    fps.clamp(15, 240)
+}
+
+/// 高帧率下逐帧合成已是瓶颈，编码预设按帧率自动加快，避免 120/240 fps 导出被 x264 medium 拖住
+fn x264_preset_for_fps(fps: u32) -> &'static str {
+    if fps >= 180 {
+        "ultrafast"
+    } else if fps >= 100 {
+        "superfast"
+    } else {
+        "medium"
+    }
 }
 
 fn seg_out_frames(len: f64, fps: f64) -> u64 {
@@ -1972,7 +1983,7 @@ pub fn export_project(
         ]);
     } else {
         enc.args([
-            "-c:v", "libx264", "-preset", "medium", "-crf", &crf, "-pix_fmt", "yuv420p",
+            "-c:v", "libx264", "-preset", x264_preset_for_fps(out_fps), "-crf", &crf, "-pix_fmt", "yuv420p",
             "-movflags", "+faststart",
         ]);
     }
@@ -2275,14 +2286,30 @@ mod tests {
     }
 
     #[test]
+    fn high_fps_export_uses_faster_x264_preset() {
+        assert_eq!(x264_preset_for_fps(30), "medium");
+        assert_eq!(x264_preset_for_fps(60), "medium");
+        assert_eq!(x264_preset_for_fps(99), "medium");
+        assert_eq!(x264_preset_for_fps(100), "superfast");
+        assert_eq!(x264_preset_for_fps(165), "superfast");
+        assert_eq!(x264_preset_for_fps(180), "ultrafast");
+        assert_eq!(x264_preset_for_fps(240), "ultrafast");
+    }
+
+    #[test]
     fn export_fps_is_clamped_to_continuous_range() {
         assert_eq!(clamp_out_fps(0), 15);
         assert_eq!(clamp_out_fps(14), 15);
         assert_eq!(clamp_out_fps(30), 30);
         assert_eq!(clamp_out_fps(47), 47);
         assert_eq!(clamp_out_fps(60), 60);
-        assert_eq!(clamp_out_fps(61), 60);
-        assert_eq!(clamp_out_fps(240), 60);
+        assert_eq!(clamp_out_fps(61), 61);
+        assert_eq!(clamp_out_fps(120), 120);
+        assert_eq!(clamp_out_fps(165), 165);
+        assert_eq!(clamp_out_fps(185), 185);
+        assert_eq!(clamp_out_fps(240), 240);
+        assert_eq!(clamp_out_fps(241), 240);
+        assert_eq!(clamp_out_fps(480), 240);
     }
 
     #[test]

@@ -134,7 +134,7 @@ WGC (windows-capture 2.0.1, 自由线程)
 5. **圆角与阴影**：导出用圆角矩形有向距离场（SDF）做抗锯齿裁剪；阴影 = 偏移后的同形状 SDF，`smoothstep` 衰减范围 `1.75·blur`。预览对应 CSS `box-shadow` / canvas 阴影。
 6. **玻璃描边**：沿内容边界 1px 内描 `rgba(255,255,255,0.10)`，线宽 `max(1, 0.0012·W)`。
 7. **点击涟漪**（`srcT` 基准，显示在内容框内并随圆角裁剪）：`dt = srcT − c.t ∈ [0, 0.72]`，`p = dt/0.72`，`ringR = (0.014 + 0.05·(1−(1−p)³))·unit`（`unit = w/srcAspect > h ? h : w/srcAspect`）；外环 `rgba(232,220,255, 0.85·(1−p)^1.4)`，线宽 `max(1.5, unit·0.0075)`；内圈柔光半径 `0.55·ringR`，`rgba(190,168,255, 0.14·alpha)`；中心星点半径 `0.011·unit`，`rgba(255,250,240, 0.95·alpha)`。点击坐标须落在当前可见矩形内。
-8. **帧率**：录制（`recorder.rs`「`req.fps.clamp(15, 60)`」）、导出（`exporter.rs::clamp_out_fps`）与前端滑杆统一 15–60 fps 整数步进；前端 `fps.ts` 负责夹取与按素材帧率取默认，Rust 两端对越界值兜底。
+8. **帧率**：录制（`recorder.rs`「`req.fps.clamp(15, 240)`」）、导出（`exporter.rs::clamp_out_fps`）与前端滑杆统一 15–240 fps 整数步进；前端 `fps.ts` 负责夹取与按素材帧率取默认（常用 24 / 30 / 50 / 60 / 90 / 120 / 144 / 165 / 180 / 185 / 240），Rust 两端对越界值兜底，`ffmpeg.rs::parse_fps_token` 接受 1–240 fps 的探针结果。
 9. **字幕**（时间线时间基准）：进入 `smoothstep(start, start+0.18, T)`，退出 `1 − smoothstep(end−0.16, end, T)`，`offsetY = (1−enter)·0.012·H`；`fs = round(H·captionSize/100)`，副行 `0.68·fs`；`padX=0.55fs, padY=0.30fs, lineH1=1.22fs, lineH2=1.35fs`；底框宽 `min(0.92W, max(w1,w2)+2padX)`、高 `2padY+lineH1(+0.92·lineH2)`，圆角 `0.26fs`，底色 `rgba(9,7,18, captionBg/100)`，描边 `rgba(255,255,255,0.08)`；副行透明度 ×0.82；超宽时按比例缩小字号。
 
 **音轨**：每个 segment 用 `atrim=start:end,asetpts=PTS-STARTPTS,apad=whole_dur=<该段成片时长>` 后 `concat=n=N:v=0:a=1` 得到 `[aout]`，与视频共用 `-shortest`。`apad` 补齐解码尾帧可能少出的几毫秒，避免多段拼接时音画逐渐漂移；M4A 导出走同一组滤镜，因此也可取消。
@@ -199,8 +199,8 @@ export_project(options)
 
 | 位置 | 内容 | 数量 |
 | --- | --- | --- |
-| `src/lib/__tests__/*.test.ts`（Vitest） | `color`（HEX/HSV 往返、亮度）、`edit`（修剪/扩回/删区间/移动字幕的涟漪语义）、`zoom`（会话、连续模式 panBoost）、`srt`（解析/序列化往返）、`format`（毫秒取整、`safeFileName`）、`presets`（校验、重名序号、容量上限）、`scene`（画布基准表、布局）、`fps`（15–60 夹取、素材帧率取默认、常用预设）、`update`（字节/速度格式化、发布说明清理、进度百分比）、`preview`（预览引擎 seek 单飞 / 缓冲等待 / 切镜 / 转场 / 变速 / 播放拒绝 / 片尾 / 时间线签名）、`version`（开发阶段 0.x 版本约束） | 99 项（全套前端单测） |
-| `src-tauri/src/exporter.rs` `#[cfg(test)]` | `zoom_at`（恒等/单次/连续 boost）、`visible_rect`、`canvas_size` 基准表、`compute_layout`、`hex_rgb`、`build_audio_filter`（含 `apad`）、`timeline_offsets`（剪片头/多段）、段帧数取整、导出帧率夹取 15–60、`updater`（SemVer 比较与 1.0.0 上限、Release JSON / Releases 列表解析与 1.x/预发布过滤、下载源 URL 白名单、SHA-256 digest 解析、安装包名校验、防缓存接口地址） | 随 `cargo test --lib` |
+| `src/lib/__tests__/*.test.ts`（Vitest） | `color`（HEX/HSV 往返、亮度）、`edit`（修剪/扩回/删区间/移动字幕的涟漪语义）、`zoom`（会话、连续模式 panBoost）、`srt`（解析/序列化往返）、`format`（毫秒取整、`safeFileName`）、`presets`（校验、重名序号、容量上限）、`scene`（画布基准表、布局）、`fps`（15–240 夹取、素材帧率取默认、120 / 165 / 185 / 240 常用预设）、`update`（字节/速度格式化、发布说明清理、进度百分比）、`preview`（预览引擎 seek 单飞 / 缓冲等待 / 切镜 / 转场 / 变速 / 播放拒绝 / 片尾 / 时间线签名）、`version`（开发阶段 0.x 版本约束） | 99 项（全套前端单测） |
+| `src-tauri/src/exporter.rs` `#[cfg(test)]` | `zoom_at`（恒等/单次/连续 boost）、`visible_rect`、`canvas_size` 基准表、`compute_layout`、`hex_rgb`、`build_audio_filter`（含 `apad`）、`timeline_offsets`（剪片头/多段）、段帧数取整、导出帧率夹取 15–240、高帧率 x264 预设选择、`updater`（SemVer 比较与 1.0.0 上限、Release JSON / Releases 列表解析与 1.x/预发布过滤、下载源 URL 白名单、SHA-256 digest 解析、安装包名校验、防缓存接口地址） | 随 `cargo test --lib` |
 | `src-tauri/src/ffmpeg.rs` `#[cfg(test)]` | 探测输出解析（普通 / NTSC 分数帧率 / 无音频 / 错误与 NaN 时长 / 帧率范围校验）、编码与像素格式解析、WebView 预览兼容方案（可直放 / 重封装 / 转码） | 随 `cargo test --lib` |
 
 GitHub Actions `.github/workflows/build.yml` 在 `windows-latest` 上依次执行：`npm ci` → `npm test`（Vitest）→ `npm run build` → `cargo test --lib` → `npm run tauri build` → 上传 `starveil-desktop-windows-x64`（NSIS 安装包）。推 `v*` 标签时自动创建 Release 并附加安装包。
@@ -225,3 +225,11 @@ GitHub Actions `.github/workflows/build.yml` 在 `windows-latest` 上依次执�
 - **不刷「等待画面」**：`Monitor.tsx` 在视频 `readyState < 2` 或首帧尚未解码时保留上一帧画布，加载 / 缓冲 / 定位用浮层提示；`play()` 被拒绝、文件缺失或编码无法解码时展示错误面板与「重新加载」。
 - **兼容预览链路**：`src-tauri/src/commands.rs` 的 `ensure_project_preview` 与 `preview_file` 负责确认预览文件。`ffmpeg.rs` 的 `preview_plan` 判定：MP4 / M4V 内 H.264 8-bit `yuv420p` + AAC / MP3（或无声）直接播放；MOV 中满足条件的流用 `-c copy` 重封装为 `preview.mp4`；HEVC、10-bit、MKV / WebM / AVI 等转为 H.264 8-bit + AAC 的 `preview.mp4`（`-preset veryfast -crf 19 -g 30`，关键帧间隔 1 秒便于拖动定位）。原素材保持不动，导出仍用原素材；`preview.mp4` 放在工程目录，删除工程时一并清理。
 - **测试**：前端新增 `src/lib/__tests__/preview.test.ts` 9 项时序测试；Rust 新增编码 / 像素格式解析与 `preview_plan` 单测。CI 在 `windows-latest` 上运行全部前端与 Rust 单测。
+
+## 14. 高帧率录制与导出（v0.11.0）
+
+- **统一区间**：`src/lib/fps.ts`、`src-tauri/src/recorder.rs`、`src-tauri/src/exporter.rs` 三处帧率上下限统一为 15–240 fps；`FPS_PRESETS` 为 24 / 30 / 50 / 60 / 90 / 120 / 144 / 165 / 180 / 185 / 240，滑杆仍为 1 fps 步进的整数帧率，导出默认帧率沿用 `fpsFromAsset`（300 fps 以上夹到 240）。
+- **定速写帧精度**：录制时 `starveil-pacer` 按 `1.0 / fps` 安排下一次写帧时刻；Windows 上通过 `winmm::timeBeginPeriod(1)` 把定时器精度降到 1 ms（`RecordingSession` 持有 RAII 守卫，结束或取消录制自动恢复），`wait_until` 在最后 500 μs 自旋对齐，避免 120 / 240 fps 被 15.6 ms 默认睡眠粒度拖慢。
+- **WGC 捕获间隔**：`MinimumUpdateIntervalSettings::Custom` 采用 `max(1 ms, 500 / fps)`（240 fps → 2 ms，120 fps → 4 ms），替代原先的 6 ms 下限，避免高刷屏捕获被压到约 166 fps 以下。
+- **编码预设自适应**：录制端与导出端都按帧率选择 x264 预设——低于 100 fps 维持原预设（录制 veryfast / 导出 medium），100–179 fps 用 superfast，180–240 fps 用 ultrafast；CRF 与画质参数不变。高帧率下渲染与编码吞吐不足时，仍以实际写帧数为准计算成片时长。
+- **UI**：`FpsPicker` 预设按钮所在行改为可换行（前端 CSS `flex-wrap`），窄面板不会溢出；素材帧率元数据解析保持接受 1–240 fps。

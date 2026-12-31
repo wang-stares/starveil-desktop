@@ -5063,8 +5063,9 @@ body {
 }
 .fps-picker-foot {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 8px;
+  gap: 6px 8px;
   margin-top: 1px;
 }
 .fps-picker-hint {
@@ -5073,8 +5074,10 @@ body {
 }
 .fps-presets {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 6px;
+  min-width: 0;
 }
 .fps-preset {
   height: 24px;

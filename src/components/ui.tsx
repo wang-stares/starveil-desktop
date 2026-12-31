@@ -109,7 +109,7 @@ export function Slider({
   );
 }
 
-/** 帧率无级调节：15–60 fps 连续滑杆 + 常用帧率快捷键 */
+/** 帧率无级调节：15–240 fps 连续滑杆 + 常用帧率快捷键 */
 export function FpsPicker({
   value,
   onChange,
@@ -124,7 +124,7 @@ export function FpsPicker({
   return (
     <div className="fps-picker">
       <div className="fps-picker-head">
-        <span className="fps-picker-caption">{caption ?? "15–60 帧无级调节"}</span>
+        <span className="fps-picker-caption">{caption ?? `15–${FPS_MAX} 帧无级调节`}</span>
         <span className="fps-picker-value mono">{v} fps</span>
       </div>
       <input

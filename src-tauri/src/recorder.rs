@@ -30,6 +30,51 @@ use windows_capture::settings::{
 #[cfg(windows)]
 use windows_capture::window::Window;
 
+#[cfg(windows)]
+mod win_timer {
+    #[link(name = "winmm")]
+    extern "system" {
+        fn timeBeginPeriod(period: u32) -> u32;
+        fn timeEndPeriod(period: u32) -> u32;
+    }
+
+    /// 录制期间把 Windows 定时器精度降到 1ms，让 120/240 fps 的定速线程不被默认 15.6ms 粒度拖慢。
+    pub struct TimerResolution;
+
+    impl TimerResolution {
+        pub fn begin() -> Self {
+            unsafe {
+                timeBeginPeriod(1);
+            }
+            Self
+        }
+    }
+
+    impl Drop for TimerResolution {
+        fn drop(&mut self) {
+            unsafe {
+                timeEndPeriod(1);
+            }
+        }
+    }
+}
+
+/// 等到下一个写帧时刻：先粗睡，最后不到 0.5ms 用自旋对齐，避免高帧率下 sleep 过冲丢节奏。
+fn wait_until(deadline: Instant) {
+    loop {
+        let now = Instant::now();
+        if now >= deadline {
+            break;
+        }
+        let remain = deadline - now;
+        if remain > Duration::from_micros(500) {
+            thread::sleep(remain - Duration::from_micros(500));
+        } else {
+            std::hint::spin_loop();
+        }
+    }
+}
+
 pub struct FrameData {
     pub w: u32,
     pub h: u32,
@@ -113,6 +158,8 @@ pub struct RecordingSession {
     sink: Arc<FrameSink>,
     pacer: Option<JoinHandle<()>>,
     capture: Option<CaptureHandle>,
+    #[cfg(windows)]
+    _timer: win_timer::TimerResolution,
     hook: Option<HookHandle>,
     data: Arc<Mutex<HookData>>,
     audio: Option<AudioSession>,
@@ -127,11 +174,20 @@ fn project_dir(app: &AppHandle, id: &str) -> Result<PathBuf, String> {
 /// 启动一次录制：WGC 抓帧 → 定速写入 FFmpeg → raw.mp4；同时录制音频、安装鼠标钩子。
 pub fn start_recording(app: &AppHandle, req: &RecordRequest) -> Result<RecordingSession, String> {
     let ffmpeg = ffmpeg_or_err(app)?;
+    #[cfg(windows)]
+    let timer = win_timer::TimerResolution::begin();
     let id = format!("prj_{}", &uuid::Uuid::new_v4().simple().to_string()[..10]);
     let dir = project_dir(app, &id)?;
     std::fs::create_dir_all(&dir).map_err(|e| format!("无法创建工程目录: {e}"))?;
 
-    let fps = req.fps.clamp(15, 60);
+    let fps = req.fps.clamp(15, 240);
+    let x264_preset = if fps >= 180 {
+        "ultrafast"
+    } else if fps >= 100 {
+        "superfast"
+    } else {
+        "veryfast"
+    };
     let crf = req.crf.clamp(10, 32);
 
     // 计算捕获区域（物理像素）
@@ -191,7 +247,7 @@ pub fn start_recording(app: &AppHandle, req: &RecordRequest) -> Result<Recording
                             cmd.args([
                                 "-y", "-hide_banner", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt",
                                 "rgba", "-s", &format!("{}x{}", f.w, f.h), "-r", &fps.to_string(), "-i",
-                                "pipe:0", "-an", "-c:v", "libx264", "-preset", "veryfast", "-crf",
+                                "pipe:0", "-an", "-c:v", "libx264", "-preset", x264_preset, "-crf",
                                 &crf.to_string(), "-pix_fmt", "yuv420p", "-movflags", "+faststart",
                             ])
                             .arg(&raw_path)
@@ -219,7 +275,7 @@ pub fn start_recording(app: &AppHandle, req: &RecordRequest) -> Result<Recording
                     next_tick += interval;
                     let now = Instant::now();
                     if next_tick > now {
-                        thread::sleep(next_tick - now);
+                        wait_until(next_tick);
                     } else if now.saturating_duration_since(next_tick) > Duration::from_millis(400) {
                         next_tick = now;
                     }
@@ -235,7 +291,8 @@ pub fn start_recording(app: &AppHandle, req: &RecordRequest) -> Result<Recording
     // 启动 WGC 捕获
     #[cfg(windows)]
     let capture = {
-        let interval = Duration::from_millis(((1000 / fps.max(1)) / 2).max(6) as u64);
+        // 捕获更新间隔按半帧设置并至少 1ms；240 fps 时为 2ms，不会被旧的 6ms 下限压回约 166 fps。
+        let interval = Duration::from_millis(((500 / fps.max(1)) as u64).max(1));
         let res: Result<CaptureHandle, String> = if let Some(mon) = monitor_item.take() {
             let settings = Settings::new(
                 mon,
@@ -317,6 +374,8 @@ pub fn start_recording(app: &AppHandle, req: &RecordRequest) -> Result<Recording
         sink,
         pacer: Some(pacer),
         capture,
+        #[cfg(windows)]
+        _timer: timer,
         hook,
         data,
         audio,

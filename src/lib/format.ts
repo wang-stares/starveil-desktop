@@ -67,7 +67,7 @@ export function estimateSize(
   if (opts.format === "m4a") return Math.round((dur * 192000) / 8);
   const baseBitrate = opts.height >= 2160 ? 26000000 : opts.height >= 1080 ? 8200000 : 3800000;
   const q = opts.quality <= 14 ? 1.5 : opts.quality <= 18 ? 1.15 : opts.quality <= 21 ? 0.9 : 0.62;
-  const fpsScale = opts.fps > 30 ? 1.35 : 1;
+  const fpsScale = Math.max(0.65, opts.fps / 30);
   const codecScale = opts.codec === "hevc" ? 0.62 : 1;
   return Math.round(((baseBitrate * q * fpsScale * codecScale) / 8) * dur);
 }
