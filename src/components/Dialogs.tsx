@@ -303,9 +303,6 @@ export function SettingsDialog({ open, onClose }: { open: boolean; onClose: () =
                   <p className="about-p">
                     星幕是一款 Windows 端的自动运镜录屏与剪辑工作室：录下屏幕操作，点击自动生成推近与运镜，在时间线上精剪、加字幕与场景，再导出成片。
                   </p>
-                  <p className="about-p">
-                    灵感与功能对标来自开源项目 <strong>DogSC</strong>（神烦老狗，MIT）。星幕是独立实现的 Windows 版本，界面、品牌与代码均为原创，与原作者没有隶属关系。
-                  </p>
                 </div>
               </section>
 
@@ -342,10 +339,6 @@ export function SettingsDialog({ open, onClose }: { open: boolean; onClose: () =
               <section className="settings-group">
                 <h3 className="settings-group-title">链接与致谢</h3>
                 <div className="settings-card settings-links-card">
-                  <button type="button" className="settings-link-row" onClick={() => void api.openExternal("https://github.com/laogou717/dogsc")}>
-                    <span>DogSC 原项目</span>
-                    <ArrowUpRight size={14} />
-                  </button>
                   <button type="button" className="settings-link-row" onClick={() => void api.openExternal("https://github.com/wang-stares/starveil-desktop")}>
                     <span>星幕 GitHub 仓库</span>
                     <ArrowUpRight size={14} />
