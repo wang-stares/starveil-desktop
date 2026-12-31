@@ -443,6 +443,12 @@ pub struct RecordRequest {
     pub clicks: bool,
     #[serde(default)]
     pub title: String,
+    /// 录制目标显示名（如「显示器 1」或窗口标题），供录制悬浮岛展示。
+    #[serde(default)]
+    pub target_label: String,
+    /// 录制分辨率显示文本（如「1920×1080」）。
+    #[serde(default)]
+    pub res_label: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -502,6 +508,22 @@ pub struct RecordingEvent {
     pub message: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub paused: Option<bool>,
+}
+
+/// 录制悬浮岛轮询的当前录制状态快照。
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RecordingSnapshot {
+    pub elapsed: f64,
+    pub paused: bool,
+    pub clicks: usize,
+    pub markers: usize,
+    pub title: String,
+    pub target_label: String,
+    pub res_label: String,
+    pub fps: u32,
+    pub mic: bool,
+    pub system_audio: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]

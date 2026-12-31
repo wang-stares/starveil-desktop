@@ -1,6 +1,7 @@
 use crate::exporter;
 use crate::ffmpeg::{command, ffmpeg_or_err, ffmpeg_status, preview_plan, probe_video, PreviewPlan};
 use crate::model::*;
+use crate::presenter;
 use crate::recorder::{self, RecordingSession};
 use crate::sources;
 use parking_lot::Mutex;
@@ -8,7 +9,7 @@ use serde::Serialize;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use tauri::{AppHandle, Manager, State};
+use tauri::{AppHandle, Emitter, Manager, State};
 
 pub struct AppState {
     pub cancel_export: Arc<AtomicBool>,
@@ -500,29 +501,63 @@ pub fn add_recording_marker(app: AppHandle, state: State<'_, AppState>) -> Resul
 }
 
 #[tauri::command]
+pub fn recording_status(state: State<'_, AppState>) -> Option<RecordingSnapshot> {
+    let guard = state.recording.lock();
+    guard.as_ref().map(recorder::snapshot)
+}
+
+#[tauri::command]
 pub async fn stop_recording(app: AppHandle) -> Result<Project, String> {
-    tauri::async_runtime::spawn_blocking(move || {
-        let state = app.state::<AppState>();
+    let app_task = app.clone();
+    let result = tauri::async_runtime::spawn_blocking(move || {
+        let state = app_task.state::<AppState>();
         let session = state.recording.lock().take();
-        let session = session.ok_or_else(|| "当前没有进行中的录制".to_string())?;
-        recorder::stop_recording(&app, session)
+        let session = match session {
+            Some(s) => s,
+            None => return Err("当前没有进行中的录制".to_string()),
+        };
+        recorder::stop_recording(&app_task, session)
     })
     .await
-    .map_err(|e| format!("录制收尾失败: {e}"))?
+    .map_err(|e| format!("录制收尾失败: {e}"))?;
+    // 无论成功还是失败，都把主窗口唤回来并收起悬浮岛；成功时再把工程广播给主窗口打开。
+    presenter::restore_main_window(&app);
+    match result {
+        Ok(project) => {
+            let _ = app.emit("recording:finished", &project);
+            Ok(project)
+        }
+        Err(err) => {
+            let _ = app.emit(
+                "recording:event",
+                RecordingEvent {
+                    kind: "error".into(),
+                    count: None,
+                    t: None,
+                    message: Some(err.clone()),
+                    paused: None,
+                },
+            );
+            Err(err)
+        }
+    }
 }
 
 #[tauri::command]
 pub async fn cancel_recording(app: AppHandle) -> Result<(), String> {
-    tauri::async_runtime::spawn_blocking(move || {
-        let state = app.state::<AppState>();
+    let app_task = app.clone();
+    let result = tauri::async_runtime::spawn_blocking(move || {
+        let state = app_task.state::<AppState>();
         let session = state.recording.lock().take();
         if let Some(s) = session {
             recorder::cancel_recording(s);
         }
-        Ok(())
     })
     .await
-    .map_err(|e| format!("取消录制失败: {e}"))?
+    .map_err(|e| format!("取消录制失败: {e}"))?;
+    presenter::restore_main_window(&app);
+    let _ = app.emit("recording:cancelled", ());
+    Ok(result)
 }
 
 /* ============================ 导出 ============================ */

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AppWindow,
   ArrowLeft,
@@ -10,6 +10,8 @@ import {
   Mic,
   Monitor,
   MousePointer2,
+  Move,
+  PanelTop,
   Pause,
   Play,
   ShieldCheck,
@@ -18,10 +20,18 @@ import {
   Volume2,
 } from "lucide-react";
 import { api, IS_TAURI } from "../lib/tauri";
-import type { SourceList } from "../lib/types";
+import type { Project, SourceList } from "../lib/types";
 import { useApp } from "../store/app";
 import { fmtClock } from "../lib/format";
+import {
+  ISLAND_POSITION_OPTIONS,
+  loadRecordingPrefs,
+  saveRecordingPrefs,
+  type IslandPosition,
+  type RecordingPrefs,
+} from "../lib/recordingIsland";
 import { FpsPicker, Segmented, Toggle } from "./ui";
+import { RecordingIsland } from "./RecordingIsland";
 
 type Phase = "setup" | "countdown" | "recording";
 
@@ -52,6 +62,25 @@ export function RecordView() {
   const [stopping, setStopping] = useState(false);
   const [starting, setStarting] = useState(false);
   const startedAt = useRef(0);
+  const finishHandledRef = useRef(false);
+
+  // 录制呈现方式：开始后是否收起主窗口、悬浮岛放在屏幕哪里（本机记忆）
+  const [prefs, setPrefs] = useState<RecordingPrefs>(() => loadRecordingPrefs());
+  const updatePrefs = (patch: Partial<RecordingPrefs>) => {
+    setPrefs((prev) => {
+      const next = { ...prev, ...patch };
+      saveRecordingPrefs(next);
+      return next;
+    });
+  };
+  const [demoExpanded, setDemoExpanded] = useState(false);
+
+  const finishRecording = useCallback((project: Project) => {
+    if (finishHandledRef.current) return;
+    finishHandledRef.current = true;
+    upsertAndOpen(project);
+    useApp.getState().toast("录制完成，已生成工程", "ok");
+  }, [upsertAndOpen]);
 
   useEffect(() => {
     let alive = true;
@@ -77,6 +106,7 @@ export function RecordView() {
     void api.onRecordingEvent((ev) => {
       if (ev.kind === "click") setClicksCount(ev.count ?? 0);
       if (ev.kind === "marker") setMarkerCount((n) => n + 1);
+      if (ev.kind === "paused" && ev.paused !== undefined) setPaused(ev.paused);
       if (ev.kind === "error") {
         toast(ev.message ?? "录制中断", "warn");
         setPhase("setup");
@@ -87,6 +117,36 @@ export function RecordView() {
     });
     return () => un?.();
   }, [toast]);
+
+  // 由悬浮岛或主窗口结束时，后端广播工程 / 取消事件，主窗口统一接收
+  useEffect(() => {
+    let alive = true;
+    let unFinished: (() => void) | undefined;
+    let unCancelled: (() => void) | undefined;
+    void api.onRecordingFinished((project) => {
+      if (alive) finishRecording(project);
+    }).then((fn) => {
+      if (alive) unFinished = fn;
+      else fn();
+    });
+    void api.onRecordingCancelled(() => {
+      if (!alive) return;
+      finishHandledRef.current = false;
+      setPhase("setup");
+      setPaused(false);
+      setElapsed(0);
+      setStopping(false);
+      setDemoExpanded(false);
+    }).then((fn) => {
+      if (alive) unCancelled = fn;
+      else fn();
+    });
+    return () => {
+      alive = false;
+      unFinished?.();
+      unCancelled?.();
+    };
+  }, [finishRecording]);
 
   // 倒计时
   useEffect(() => {
@@ -162,6 +222,10 @@ export function RecordView() {
         stamp.getHours()
       ).padStart(2, "0")}:${String(stamp.getMinutes()).padStart(2, "0")}`;
       const target = kind === "monitor" ? selectedMonitor?.name ?? "屏幕" : selectedWindow?.title ?? "窗口";
+      const resLabel =
+        kind === "monitor"
+          ? `${selectedMonitor?.width ?? "?"}×${selectedMonitor?.height ?? "?"}`
+          : `${selectedWindow?.width ?? "?"}×${selectedWindow?.height ?? "?"}`;
       const req = {
         kind,
         monitorIndex: kind === "monitor" ? selectedMonitor?.index ?? 1 : selectedMonitor?.index ?? 1,
@@ -172,14 +236,32 @@ export function RecordView() {
         systemAudio,
         clicks: true,
         title: `录制 · ${target} · ${dateLabel}`.slice(0, 60),
+        targetLabel: target,
+        resLabel,
       };
       await api.startRecording(req);
+      finishHandledRef.current = false;
       setElapsed(0);
       setClicksCount(0);
       setMarkerCount(0);
       setPaused(false);
+      setDemoExpanded(false);
       startedAt.current = performance.now();
       setPhase("recording");
+      if (prefs.autoCollapse && IS_TAURI) {
+        const mon = selectedMonitor;
+        try {
+          await api.beginRecordingPresentation({
+            monitorX: mon?.x ?? 0,
+            monitorY: mon?.y ?? 0,
+            monitorWidth: mon?.width ?? 1920,
+            monitorHeight: mon?.height ?? 1080,
+            position: prefs.islandPosition,
+          });
+        } catch (err) {
+          toast(`悬浮岛不可用，已保留当前录制面板：${String(err)}`, "warn");
+        }
+      }
     } catch (err) {
       toast(`无法开始录制：${String(err)}`, "warn");
       setPhase("setup");
@@ -213,8 +295,7 @@ export function RecordView() {
     setStopping(true);
     try {
       const project = await api.stopRecording();
-      upsertAndOpen(project);
-      useApp.getState().toast("录制完成，已生成工程", "ok");
+      finishRecording(project);
     } catch (err) {
       toast(`结束录制失败：${String(err)}`, "warn");
       setStopping(false);
@@ -227,9 +308,12 @@ export function RecordView() {
     } catch {
       /* noop */
     }
+    finishHandledRef.current = false;
     setPhase("setup");
     setPaused(false);
     setElapsed(0);
+    setStopping(false);
+    setDemoExpanded(false);
   };
 
   const cancelCountdown = () => {
@@ -243,6 +327,39 @@ export function RecordView() {
       kind === "monitor"
         ? `${selectedMonitor?.width ?? "?"}×${selectedMonitor?.height ?? "?"}`
         : `${selectedWindow?.width ?? "?"}×${selectedWindow?.height ?? "?"}`;
+    const title = `录制 · ${targetLabel}`;
+    // 浏览器演示模式没有第二个原生窗口：用页面内悬浮岛模拟真实录制时的收起效果
+    if (!IS_TAURI && prefs.autoCollapse) {
+      return (
+        <div className={`island-demo-layer pos-${prefs.islandPosition}`}>
+          <div className={`island-demo-frame ${demoExpanded ? "is-expanded" : ""}`}>
+            <RecordingIsland
+              snap={{
+                elapsed,
+                paused,
+                clicks: clicksCount,
+                markers: markerCount,
+                title,
+                targetLabel,
+                resLabel,
+                fps,
+                mic,
+                systemAudio,
+              }}
+              expanded={demoExpanded}
+              onExpandedChange={setDemoExpanded}
+              onTogglePause={() => void togglePause()}
+              onMarker={() => void addMarker()}
+              onStop={() => void stop()}
+              onCancel={() => void cancelRecording()}
+              stopping={stopping}
+              busy={stopping}
+            />
+          </div>
+          <div className="island-demo-note">浏览器演示模式 · 真实客户端此时主窗口已收起，屏幕上只保留这条录制悬浮岛</div>
+        </div>
+      );
+    }
     return (
       <div className="record-view record-live-view">
         <div className="record-live-card">
@@ -285,7 +402,7 @@ export function RecordView() {
           </div>
           <div className="live-hint">
             <Sparkles size={13} />
-            录制期间每次点击都会自动生成推近与回落，按 <kbd className="kbd">M</kbd> 可留下标记；可以最小化星幕继续操作。
+            录制期间每次点击都会自动生成推近与回落，按 <kbd className="kbd">M</kbd> 可留下标记；开启「录制时收起星幕」后，主窗口会变成顶部小悬浮岛。
           </div>
           <button type="button" className="live-cancel" onClick={() => void cancelRecording()}>
             放弃本次录制
@@ -396,9 +513,44 @@ export function RecordView() {
             <MousePointer2 size={14} />
             <span>
               {kind === "monitor"
-                ? "整屏录制会连同星幕窗口一起录进去；想要更干净的教程画面，可以选「窗口」并录制你正在演示的应用。"
+                ? "整屏录制会把屏幕内容（包括那条小小的录制悬浮岛）一起录进去；开始后星幕主窗口会自动收起，不再挡住要录的画面。"
                 : "窗口录制只采集该窗口的内容，被其他窗口遮挡的部分不会出现在成片里。"}
             </span>
+          </div>
+
+          <div className="record-present">
+            <div className="record-present-head">
+              <div className="option-label">
+                <PanelTop size={15} />
+                <div>
+                  <span>录制时收起星幕</span>
+                  <small>开始后主窗口自动隐藏，只在屏幕上留一条小巧的录制悬浮岛，不再占屏幕</small>
+                </div>
+              </div>
+              <Toggle
+                checked={prefs.autoCollapse}
+                onChange={(v) => updatePrefs({ autoCollapse: v })}
+                label="录制时收起星幕"
+              />
+            </div>
+            {prefs.autoCollapse && (
+              <div className="record-present-pos">
+                <div className="option-label">
+                  <Move size={15} />
+                  <div>
+                    <span>悬浮岛位置</span>
+                    <small>放在录制屏幕的哪里；录制中也可以按住悬浮岛左侧直接拖动</small>
+                  </div>
+                </div>
+                <Segmented
+                  full
+                  size="sm"
+                  value={prefs.islandPosition}
+                  onChange={(v) => updatePrefs({ islandPosition: v as IslandPosition })}
+                  options={ISLAND_POSITION_OPTIONS}
+                />
+              </div>
+            )}
           </div>
         </section>
 

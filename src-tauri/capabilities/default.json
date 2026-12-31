@@ -1,8 +1,11 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
-  "description": "星幕主窗口能力",
-  "windows": ["main"],
+  "description": "星幕主窗口与录制悬浮岛能力",
+  "windows": [
+    "main",
+    "island"
+  ],
   "permissions": [
     "core:default",
     "core:window:allow-minimize",
@@ -11,6 +14,7 @@
     "core:window:allow-close",
     "core:window:allow-start-dragging",
     "dialog:default",
-    "opener:default"
+    "opener:default",
+    "core:window:allow-set-size"
   ]
 }

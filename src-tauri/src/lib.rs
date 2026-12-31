@@ -5,6 +5,7 @@ mod library;
 pub mod ffmpeg;
 pub mod input_hook;
 pub mod model;
+pub mod presenter;
 pub mod recorder;
 pub mod sources;
 mod tray;
@@ -63,6 +64,9 @@ pub fn run() {
             library::create_project_from_library,
             library::attach_library_music,
             commands::start_recording,
+            presenter::begin_recording_presentation,
+            presenter::exit_recording_presentation,
+            commands::recording_status,
             commands::pause_recording,
             commands::add_recording_marker,
             commands::stop_recording,

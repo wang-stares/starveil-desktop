@@ -12,6 +12,8 @@ import type {
   MusicTrack,
   Project,
   RecordRequest,
+  RecordingPresentationOptions,
+  RecordingSnapshot,
   ScanCandidate,
   SourceList,
   UpdateInfo,
@@ -239,9 +241,34 @@ export const api = {
     await invoke("cancel_recording");
   },
 
+  async recordingStatus(): Promise<RecordingSnapshot | null> {
+    if (!IS_TAURI) return null;
+    return invoke<RecordingSnapshot | null>("recording_status");
+  },
+
+  async beginRecordingPresentation(opts: RecordingPresentationOptions): Promise<void> {
+    if (!IS_TAURI) return;
+    await invoke("begin_recording_presentation", { ...opts });
+  },
+
+  async exitRecordingPresentation(): Promise<void> {
+    if (!IS_TAURI) return;
+    await invoke("exit_recording_presentation");
+  },
+
   async onRecordingEvent(cb: (ev: RecordingEvent) => void): Promise<UnlistenFn> {
     if (!IS_TAURI) return () => {};
     return listen<RecordingEvent>("recording:event", (e) => cb(e.payload));
+  },
+
+  async onRecordingFinished(cb: (project: Project) => void): Promise<UnlistenFn> {
+    if (!IS_TAURI) return () => {};
+    return listen<Project>("recording:finished", (e) => cb(normalizeProject(e.payload)));
+  },
+
+  async onRecordingCancelled(cb: () => void): Promise<UnlistenFn> {
+    if (!IS_TAURI) return () => {};
+    return listen("recording:cancelled", () => cb());
   },
 
   async exportProject(project: Project, options: ExportOptions, onProgress: (p: ExportProgress) => void): Promise<ExportResult> {

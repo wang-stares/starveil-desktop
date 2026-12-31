@@ -104,8 +104,11 @@ WGC (windows-capture 2.0.1, 自由线程)
 | `start_recording` | `{ req: RecordRequest }` | `{ projectId }` |
 | `pause_recording` | `{ paused }` | `()` |
 | `add_recording_marker` | — | `()` |
-| `stop_recording` | — | `Project` |
-| `cancel_recording` | — | `()` |
+| `stop_recording` | — | `Project`（同时隐藏悬浮岛、唤回主窗口并广播 `recording:finished`） |
+| `cancel_recording` | — | `()`（同时隐藏悬浮岛、唤回主窗口并广播 `recording:cancelled`） |
+| `recording_status` | — | `RecordingSnapshot \| null`（悬浮岛轮询当前计时 / 暂停 / 点击 / 标记数） |
+| `begin_recording_presentation` | `{ monitorX, monitorY, monitorWidth, monitorHeight, position }` | 显示录制悬浮岛并隐藏主窗口 |
+| `exit_recording_presentation` | — | 隐藏悬浮岛并恢复主窗口 |
 | `export_project` | `{ project, options }` | `{ ok, path }` |
 | `cancel_export` | — | `()` |
 | `read_text_file` / `write_text_file` | `{ path[, content] }` | `string` / `()` |
@@ -115,6 +118,9 @@ WGC (windows-capture 2.0.1, 自由线程)
 | 事件 | 负载 |
 | --- | --- |
 | `recording:event` | `{ kind: "click" \| "marker" \| "error" \| "state" \| "paused", count?, t?, message?, paused? }` |
+| `recording:finished` | `Project`（主窗口收到后打开新工程） |
+| `recording:cancelled` | `()`（主窗口收到后回到录制设置页） |
+| `recording:island-shown` / `recording:island-hidden` | `()`（悬浮岛据此重置 / 开始或停止轮询） |
 | `export:progress` | `{ percent: 0–100, stage, message? }` |
 
 ## 5. 合成规范（预览与导出逐项对齐）

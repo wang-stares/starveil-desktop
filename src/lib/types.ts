@@ -242,6 +242,31 @@ export interface RecordRequest {
   systemAudio: boolean;
   clicks: boolean;
   title: string;
+  /** 录制目标显示名，供录制悬浮岛展示 */
+  targetLabel?: string;
+  /** 录制分辨率显示文本，如 1920×1080 */
+  resLabel?: string;
+}
+
+export interface RecordingSnapshot {
+  elapsed: number;
+  paused: boolean;
+  clicks: number;
+  markers: number;
+  title: string;
+  targetLabel: string;
+  resLabel: string;
+  fps: number;
+  mic: boolean;
+  systemAudio: boolean;
+}
+
+export interface RecordingPresentationOptions {
+  monitorX: number;
+  monitorY: number;
+  monitorWidth: number;
+  monitorHeight: number;
+  position: string;
 }
 
 export interface RecordResult {

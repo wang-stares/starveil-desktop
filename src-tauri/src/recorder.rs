@@ -152,7 +152,11 @@ pub struct RecordingSession {
     pub project_id: String,
     pub dir: PathBuf,
     pub title: String,
+    pub target_label: String,
+    pub res_label: String,
     pub fps: u32,
+    pub mic: bool,
+    pub system_audio: bool,
     pub crf: u32,
     pub paused: Arc<AtomicBool>,
     sink: Arc<FrameSink>,
@@ -368,7 +372,11 @@ pub fn start_recording(app: &AppHandle, req: &RecordRequest) -> Result<Recording
         project_id: id,
         dir,
         title: req.title.clone(),
+        target_label: req.target_label.clone(),
+        res_label: req.res_label.clone(),
         fps,
+        mic: req.mic,
+        system_audio: req.system_audio,
         crf,
         paused,
         sink,
@@ -381,6 +389,23 @@ pub fn start_recording(app: &AppHandle, req: &RecordRequest) -> Result<Recording
         audio,
         ffmpeg,
     })
+}
+
+/// 当前录制状态快照：以录制线程与点击钩子的真实数据为准，供悬浮岛轮询。
+pub fn snapshot(session: &RecordingSession) -> RecordingSnapshot {
+    let d = session.data.lock();
+    RecordingSnapshot {
+        elapsed: d.active_t().max(0.0),
+        paused: session.paused.load(Ordering::Relaxed),
+        clicks: d.clicks.len(),
+        markers: d.markers.len(),
+        title: session.title.clone(),
+        target_label: session.target_label.clone(),
+        res_label: session.res_label.clone(),
+        fps: session.fps,
+        mic: session.mic,
+        system_audio: session.system_audio,
+    }
 }
 
 pub fn pause_recording(app: &AppHandle, session: &RecordingSession, paused: bool) {
