@@ -1,9 +1,10 @@
 use crate::exporter;
-use crate::ffmpeg::{ffmpeg_or_err, ffmpeg_status, probe_video};
+use crate::ffmpeg::{command, ffmpeg_or_err, ffmpeg_status, preview_plan, probe_video, PreviewPlan};
 use crate::model::*;
 use crate::recorder::{self, RecordingSession};
 use crate::sources;
 use parking_lot::Mutex;
+use serde::Serialize;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -116,6 +117,120 @@ pub async fn delete_project(app: AppHandle, id: String) -> Result<(), String> {
     })
     .await
     .map_err(|e| format!("删除工程失败: {e}"))?
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PreviewPrep {
+    pub file: String,
+    pub transcoded: bool,
+}
+
+fn read_project(dir: &std::path::Path) -> Result<Project, String> {
+    let text = std::fs::read_to_string(dir.join("project.json")).map_err(|e| format!("无法读取工程文件: {e}"))?;
+    serde_json::from_str::<Project>(&text).map_err(|e| format!("工程文件格式有误: {e}"))
+}
+
+fn has_compat_preview(dir: &std::path::Path) -> bool {
+    let p = dir.join("preview.mp4");
+    std::fs::metadata(&p).map(|m| m.is_file() && m.len() > 1024).unwrap_or(false)
+}
+
+/// 读取工程当前应该用于预览的文件名：存在兼容预览文件就用它，否则返回原始素材。
+/// 只做文件系统检查，不启动 FFmpeg；首页封面、缩略图等热路径都用它。
+#[tauri::command]
+pub async fn preview_file(app: AppHandle, project_id: String) -> Result<String, String> {
+    if !valid_id(&project_id) {
+        return Err("工程 ID 不合法".into());
+    }
+    tauri::async_runtime::spawn_blocking(move || {
+        let dir = projects_root(&app)?.join(&project_id);
+        if has_compat_preview(&dir) {
+            return Ok("preview.mp4".to_string());
+        }
+        let project = read_project(&dir)?;
+        Ok(project.asset.file)
+    })
+    .await
+    .map_err(|e| format!("读取预览文件失败: {e}"))?
+}
+
+/// 确保工程有一个 WebView 能顺畅解码、拖动时间线的预览文件。
+/// 原素材保持不变，导出仍然使用原素材；只有编码 / 容器不适合 WebView 时才在工程目录生成 preview.mp4。
+#[tauri::command]
+pub async fn ensure_project_preview(app: AppHandle, project_id: String) -> Result<PreviewPrep, String> {
+    if !valid_id(&project_id) {
+        return Err("工程 ID 不合法".into());
+    }
+    tauri::async_runtime::spawn_blocking(move || {
+        let dir = projects_root(&app)?.join(&project_id);
+        if !dir.is_dir() {
+            return Err("工程不存在".into());
+        }
+        let project = read_project(&dir)?;
+        if project.asset.file == "preview.mp4" {
+            return Ok(PreviewPrep { file: "preview.mp4".into(), transcoded: false });
+        }
+        if has_compat_preview(&dir) {
+            return Ok(PreviewPrep { file: "preview.mp4".into(), transcoded: false });
+        }
+        let src = dir.join(&project.asset.file);
+        if !src.is_file() {
+            return Err("工程视频文件丢失，无法载入预览".into());
+        }
+        let ffmpeg = ffmpeg_or_err(&app)?;
+        let meta = probe_video(&ffmpeg, &src)?;
+        let ext = src.extension().and_then(|e| e.to_str()).unwrap_or("").to_lowercase();
+        let plan = preview_plan(&ext, &meta);
+        if plan == PreviewPlan::Playable {
+            return Ok(PreviewPrep { file: project.asset.file, transcoded: false });
+        }
+        let tmp = dir.join("preview.tmp.mp4");
+        let out = dir.join("preview.mp4");
+        let _ = std::fs::remove_file(&tmp);
+        let mut cmd = command(&ffmpeg);
+        cmd.args(["-y", "-hide_banner", "-loglevel", "error", "-i"]).arg(&src);
+        match plan {
+            PreviewPlan::Remux => {
+                cmd.args(["-map", "0:v:0", "-map", "0:a:0?", "-c", "copy", "-movflags", "+faststart"]);
+            }
+            PreviewPlan::Transcode | PreviewPlan::Playable => {
+                cmd.args([
+                    "-map", "0:v:0", "-map", "0:a:0?",
+                    "-vf", "scale=trunc(iw/2)*2:trunc(ih/2)*2",
+                    "-c:v", "libx264", "-preset", "veryfast", "-crf", "19", "-pix_fmt", "yuv420p",
+                    // 关键帧密一点，WebView 拖动播放头时不用从很久以前的关键帧重新解码。
+                    "-g", "30", "-keyint_min", "30",
+                    "-c:a", "aac", "-b:a", "160k",
+                    "-movflags", "+faststart",
+                ]);
+            }
+        }
+        cmd.arg(&tmp);
+        let output = cmd.output().map_err(|e| format!("无法启动 FFmpeg 生成兼容预览: {e}"))?;
+        let ok = output.status.success()
+            && std::fs::metadata(&tmp).map(|m| m.is_file() && m.len() > 1024).unwrap_or(false);
+        if !ok {
+            let _ = std::fs::remove_file(&tmp);
+            let err = String::from_utf8_lossy(&output.stderr);
+            let tail: String = err.trim().lines().rev().take(2).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join(" ");
+            return Err(if tail.is_empty() {
+                "无法为这个视频生成兼容预览".into()
+            } else {
+                format!("无法为这个视频生成兼容预览：{tail}")
+            });
+        }
+        if out.is_file() {
+            let _ = std::fs::remove_file(&out);
+        }
+        std::fs::rename(&tmp, &out).map_err(|e| {
+            let _ = std::fs::remove_file(&tmp);
+            format!("保存兼容预览失败: {e}")
+        })?;
+        Ok(PreviewPrep { file: "preview.mp4".into(), transcoded: true })
+    })
+    .await
+    .map_err(|e| format!("准备预览失败: {e}"))?
 }
 
 /// 把用户选择的背景图片（JPG / PNG）复制到工程目录，返回 project.json 里保存的相对文件名。

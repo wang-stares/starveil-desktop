@@ -51,6 +51,8 @@ pub fn run() {
             commands::list_projects,
             commands::save_project,
             commands::delete_project,
+            commands::preview_file,
+            commands::ensure_project_preview,
             commands::import_video,
             commands::import_background_image,
             library::list_library,

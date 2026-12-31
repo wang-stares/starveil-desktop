@@ -1,5 +1,17 @@
 import { useEffect, useRef, useState } from "react";
-import { Crosshair, Maximize2, Pause, Play, Repeat, SkipBack, SkipForward, Volume2, VolumeX } from "lucide-react";
+import {
+  AlertTriangle,
+  Crosshair,
+  Maximize2,
+  Pause,
+  Play,
+  RefreshCw,
+  Repeat,
+  SkipBack,
+  SkipForward,
+  Volume2,
+  VolumeX,
+} from "lucide-react";
 import { useEditor } from "../store/editor";
 import { useMedia } from "../store/media";
 import { api } from "../lib/tauri";
@@ -9,9 +21,18 @@ import { clamp, sourceToTimeline, timelineDuration, timelineHits, timelineToSour
 import { generateThumbs, getCachedThumbs } from "../lib/thumbs";
 import { fmtTimecode } from "../lib/format";
 import { useApp } from "../store/app";
+import {
+  PreviewEngine,
+  mediaErrorMessage,
+  playbackErrorMessage,
+  timelineSignature,
+  type PreviewParams,
+} from "../lib/preview";
 import type { Project } from "../lib/types";
 
 const SPEEDS = [0.5, 1, 1.5, 2];
+
+type MediaPhase = "preparing" | "loading" | "ready" | "error";
 
 function musicGain(music: Project["music"], t: number, total: number): number {
   if (!music) return 1;
@@ -38,7 +59,7 @@ export function Monitor() {
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const areaRef = useRef<HTMLDivElement>(null);
   const internal = useRef(false);
-  const syncRef = useRef<(p: Project, tNow: number, isPlaying: boolean, previewSpeed: number, vol: number, mutedNow: boolean) => void>(() => {});
+  const hasFrame = useRef(false);
   const [size, setSize] = useState({ w: 640, h: 360 });
   const [muted, setMuted] = useState(false);
   const [volume, setVolume] = useState(0.9);
@@ -46,90 +67,125 @@ export function Monitor() {
   const [fullscreen, setFullscreen] = useState(false);
   const [bgImage, setBgImage] = useState<HTMLImageElement | null>(null);
   const [musicUrl, setMusicUrl] = useState<string | null>(null);
+  const [phase, setPhase] = useState<MediaPhase>("preparing");
+  const [phaseError, setPhaseError] = useState<string>("");
+  const [retryTick, setRetryTick] = useState(0);
+  const [waiting, setWaiting] = useState(false);
+  const waitingRef = useRef(false);
+  const volumeRef = useRef(volume);
+  const mutedRef = useRef(muted);
+  const loopRef = useRef(loop);
+  const prepErrorRef = useRef<string | null>(null);
+  volumeRef.current = volume;
+  mutedRef.current = muted;
+  loopRef.current = loop;
+
   const ratio = ratioInfo(project.scene.ratio);
   const total = timelineDuration(project);
 
-  const syncVideos = (
-    p: Project,
-    tNow: number,
-    isPlaying: boolean,
-    previewSpeed: number,
-    vol: number,
-    mutedNow: boolean
-  ) => {
-    const main = videoRef.current;
-    const alt = altVideoRef.current;
-    if (!main) return;
-    const { hits, transition } = timelineHits(p.segments, tNow);
-    const mainHit = hits.length ? hits[hits.length - 1] : null;
-    const prevHit = transition ? transition.prev : null;
-    const baseGain = clamp((p.originalVolume ?? 100) / 100, 0, 1);
-    const apply = (el: HTMLVideoElement | null, hit: typeof mainHit, gain: number) => {
-      if (!el) return;
-      if (!hit) {
-        el.pause();
-        return;
-      }
-      const wantGain = gain * baseGain;
-      el.muted = mutedNow || p.audioMute || wantGain <= 0.001;
-      el.volume = clamp(vol * wantGain, 0, 1);
-      try {
-        el.playbackRate = clamp(previewSpeed * hit.span.speed, 0.0625, 16);
-        // 变速预览保持原音高（Chromium / WebView 默认开启，这里显式固定）
-        (el as HTMLVideoElement & { preservesPitch?: boolean }).preservesPitch = true;
-      } catch {
-        /* noop */
-      }
-      const want = clamp(hit.sourceT, 0, Math.max(0, p.asset.duration));
-      if (!isPlaying) {
-        try {
-          if (Math.abs(el.currentTime - want) > 0.015) el.currentTime = want;
-        } catch {
-          /* noop */
-        }
-        el.pause();
-        return;
-      }
-      const drift = Math.abs(el.currentTime - want);
-      if (drift > 0.12) {
-        try {
-          el.currentTime = want;
-        } catch {
-          /* noop */
-        }
-      }
-      if (el.paused) void el.play().catch(() => {});
-    };
-    apply(main, mainHit, transition ? transition.progress : 1);
-    if (alt) apply(alt, prevHit, transition ? 1 - transition.progress : 0);
-  };
-  syncRef.current = syncVideos;
+  const engineRef = useRef<PreviewEngine | null>(null);
+  if (!engineRef.current) {
+    engineRef.current = new PreviewEngine({
+      onTime: (nt) => {
+        internal.current = true;
+        const s = useEditor.getState();
+        useEditor.setState({ t: nt, revision: s.revision + 1 });
+        internal.current = false;
+      },
+      onStop: () => useEditor.getState().setPlaying(false),
+      onPlayError: (err) => {
+        useEditor.getState().setPlaying(false);
+        useApp.getState().toast(`预览播放失败：${playbackErrorMessage(err)}`, "warn");
+      },
+      onBuffering: (b) => {
+        if (waitingRef.current === b) return;
+        waitingRef.current = b;
+        setWaiting(b);
+      },
+    });
+  }
 
-  // 载入视频 URL 与缩略图
+  const currentParams = (): PreviewParams | null => {
+    const st = useEditor.getState();
+    if (!st.project) return null;
+    return {
+      project: st.project,
+      t: st.t,
+      speed: st.speed,
+      muted: mutedRef.current,
+      volume: volumeRef.current,
+      loop: loopRef.current,
+    };
+  };
+  const currentParamsRef = useRef(currentParams);
+  currentParamsRef.current = currentParams;
+
+  // 绑定两路视频元素
+  useEffect(() => {
+    const engine = engineRef.current!;
+    if (videoRef.current && altVideoRef.current) engine.bind([videoRef.current, altVideoRef.current]);
+    return () => engine.unbind();
+  }, []);
+
+  // 载入兼容预览 URL 与缩略图
   useEffect(() => {
     let alive = true;
+    const engine = engineRef.current!;
+    engine.reset();
+    hasFrame.current = false;
+    // 切工程时先把画布清掉，避免短暂残留上一个工程的最后一帧。
+    const cv = canvasRef.current;
+    if (cv) {
+      const ctx = cv.getContext("2d");
+      ctx?.clearRect(0, 0, cv.width, cv.height);
+    }
+    prepErrorRef.current = null;
     useMedia.getState().reset(project.id);
     useEditor.getState().setPlaying(false);
+    setPhase("preparing");
+    setPhaseError("");
+    setWaiting(false);
+    waitingRef.current = false;
     void (async () => {
+      let file: string | null = null;
       try {
-        const u = await api.projectVideoUrl(project);
+        const prep = await api.ensureProjectPreview(project.id);
+        if (!alive) return;
+        file = prep.file;
+      } catch (err) {
+        // 预览预处理失败时仍尝试直接加载原视频；若播放也失败，错误面板会带上原因
+        prepErrorRef.current = String(err);
+      }
+      if (!alive) return;
+      setPhase("loading");
+      try {
+        const u = file
+          ? await api.projectPreviewUrl(project.id, file)
+          : await api.projectVideoUrl(project);
         if (!alive) return;
         useMedia.getState().setUrl(u);
         const cached = getCachedThumbs(u, project.asset.duration, 12);
         if (cached) {
           useMedia.getState().setThumbs(cached);
         } else {
-          const thumbs = await generateThumbs(u, project.asset.duration, 12);
-          if (alive) useMedia.getState().setThumbs(thumbs);
+          void generateThumbs(u, project.asset.duration, 12)
+            .then((thumbs) => {
+              if (alive) useMedia.getState().setThumbs(thumbs);
+            })
+            .catch(() => {
+              /* 缩略图失败不影响预览 */
+            });
         }
-      } catch {
-        /* 无法加载视频时仍展示背景 */
+      } catch (err) {
+        if (!alive) return;
+        setPhase("error");
+        setPhaseError(prepErrorRef.current || String(err));
       }
     })();
     return () => {
       alive = false;
     };
-  }, [project.id, project.asset.file, project.asset.duration]);
+  }, [project.id, project.asset.file, project.asset.duration, retryTick]);
 
   // 自定义背景图片：从工程目录加载，加载完成后重绘预览
   useEffect(() => {
@@ -178,19 +234,46 @@ export function Monitor() {
     };
   }, [project.id, project.music?.file]);
 
-  // 预览音量 / 播放状态变化时立即同步双路视频与配乐
+  // 播放 / 暂停切换：视频控制交给 PreviewEngine，配乐跟着起停
+  const isError = phase === "error";
+  useEffect(() => {
+    const engine = engineRef.current!;
+    if (!url || isError) return;
+    const params = currentParamsRef.current();
+    if (!params) return;
+    if (playing) engine.start(params);
+    else engine.setPausedView(params);
+  }, [playing, url, isError]);
+
+  useEffect(() => {
+    const m = musicRef.current;
+    if (!m || !musicUrl) return;
+    if (!playing) {
+      m.pause();
+      return;
+    }
+    const st = useEditor.getState();
+    try {
+      const md = m.duration;
+      m.currentTime = md > 0 && Number.isFinite(md) ? st.t % md : 0;
+    } catch {
+      /* noop */
+    }
+    m.playbackRate = st.speed;
+    void m.play().catch(() => {});
+  }, [playing, musicUrl, url]);
+
+  // 预览音量 / 配乐音量 / 预览倍速变化时即时生效
   useEffect(() => {
     const st = useEditor.getState();
     const p = st.project;
-    if (!p) return;
-    syncRef.current(p, st.t, st.playing, st.speed, volume, muted);
     const m = musicRef.current;
-    if (!m) return;
+    if (!p || !m) return;
     const dur = timelineDuration(p);
     m.volume = clamp(((p.music?.volume ?? 80) / 100) * volume * musicGain(p.music, st.t, dur), 0, 1);
     m.muted = muted;
     m.playbackRate = st.speed;
-  }, [project, volume, muted, url, speed, musicUrl]);
+  }, [volume, muted, speed, project.music?.volume, project.id]);
 
   // 适配舞台尺寸
   useEffect(() => {
@@ -215,65 +298,52 @@ export function Monitor() {
     return () => ro.disconnect();
   }, [ratio.value, fullscreen]);
 
-  // 播放 / 暂停
+  // 外部拖动播放头 / 改剪辑结构 / 改预览倍速时，同步给 PreviewEngine
   useEffect(() => {
-    const st = useEditor.getState();
-    const p = st.project;
-    if (!p) return;
-    if (playing) {
-      const dur = timelineDuration(p);
-      if (dur > 0 && st.t >= dur - 0.03) st.setT(0);
-    }
-    const cur = useEditor.getState();
-    syncRef.current(p, cur.t, playing, cur.speed, volume, muted);
-    const m = musicRef.current;
-    if (!m || !musicUrl) return;
-    if (!playing) {
-      m.pause();
-      return;
-    }
-    try {
-      const md = m.duration;
-      m.currentTime = md > 0 && Number.isFinite(md) ? cur.t % md : 0;
-    } catch {
-      /* noop */
-    }
-    m.playbackRate = cur.speed;
-    void m.play().catch(() => {});
-  }, [playing, url, musicUrl]);
-
-  // 外部拖动播放头时，双路视频与配乐立即跟随
-  useEffect(() => {
+    const engine = engineRef.current!;
+    let lastSig = timelineSignature(useEditor.getState().project ?? project);
     const unsub = useEditor.subscribe((state, prev) => {
       if (internal.current) return;
-      const projectChanged = state.project !== prev.project;
-      if (state.t === prev.t && !projectChanged && state.playing === prev.playing && state.speed === prev.speed) return;
       const p = state.project;
       if (!p) return;
-      syncRef.current(p, state.t, state.playing, state.speed, volume, muted);
-      const m = musicRef.current;
-      if (m && m.readyState >= 1 && Number.isFinite(m.duration) && m.duration > 0) {
-        try {
-          m.currentTime = ((state.t % m.duration) + m.duration) % m.duration;
-          m.playbackRate = state.speed;
-          if (state.playing && m.paused) void m.play().catch(() => {});
-        } catch {
-          /* noop */
+      const sig = timelineSignature(p);
+      const projectChanged = state.project !== prev.project;
+      const timelineChanged = projectChanged && sig !== lastSig;
+      if (timelineChanged) lastSig = sig;
+      const tChanged = state.t !== prev.t;
+      const speedChanged = state.speed !== prev.speed;
+      const params = currentParamsRef.current();
+      if (!params) return;
+      if (!state.playing) {
+        if (tChanged || timelineChanged) engine.setPausedView(params);
+        else if (speedChanged) engine.refreshSettings(params);
+      } else {
+        if (tChanged || timelineChanged) engine.start(params);
+        else if (speedChanged || projectChanged) engine.refreshSettings(params);
+      }
+      if (tChanged && state.playing) {
+        const m = musicRef.current;
+        if (m && m.readyState >= 1 && Number.isFinite(m.duration) && m.duration > 0) {
+          try {
+            m.currentTime = ((state.t % m.duration) + m.duration) % m.duration;
+            m.playbackRate = state.speed;
+          } catch {
+            /* noop */
+          }
         }
       }
     });
     return unsub;
-  }, [volume, muted]);
+  }, []);
 
-  // 合成循环：成片时钟按真实时间推进（含预览倍速），双路视频各自同步到当前片段源时间
+  // 合成循环：PreviewEngine 从主轨真实时间推进并处理切镜 / 转场；这里只负责画布与配乐
   useEffect(() => {
     let raf = 0;
     let lastKey = "";
-    let lastWall = performance.now();
     const loopFn = (now: number) => {
       raf = requestAnimationFrame(loopFn);
       const st = useEditor.getState();
-      let p = st.project;
+      const p = st.project;
       const cv = canvasRef.current;
       if (!p || !cv) return;
       const ctx = cv.getContext("2d");
@@ -288,47 +358,22 @@ export function Monitor() {
         lastKey = "";
       }
 
-      if (st.playing) {
-        const totalDur = timelineDuration(p);
-        const dt = Math.min(0.25, Math.max(0, (now - lastWall) / 1000)) * st.speed;
-        lastWall = now;
-        if (totalDur > 0) {
-          let nt = st.t + dt;
-          let stop = false;
-          if (nt >= totalDur) {
-            if (loop) nt = 0;
-            else {
-              nt = totalDur;
-              stop = true;
-            }
-          }
-          internal.current = true;
-          useEditor.setState({ t: nt, revision: st.revision + 1 });
-          internal.current = false;
-          syncRef.current(p, nt, !stop, st.speed, volume, muted);
-          if (stop) {
-            st.setPlaying(false);
-            const v = videoRef.current;
-            const av = altVideoRef.current;
-            v?.pause();
-            av?.pause();
-          }
-        }
-        lastWall = now;
-      } else {
-        lastWall = now;
-      }
+      const engine = engineRef.current!;
+      engine.tick(
+        { project: p, t: st.t, speed: st.speed, muted, volume, loop },
+        now
+      );
 
       const nowSt = useEditor.getState();
-      p = nowSt.project!;
+      const p2 = nowSt.project!;
       const nowT = nowSt.t;
 
       // 配乐：循环对齐 + 淡入淡出 + 音量 + 预览倍速
       const m = musicRef.current;
       const musicDur = m && Number.isFinite(m.duration) ? m.duration : 0;
       if (m && musicUrl) {
-        const totalDur = timelineDuration(p);
-        m.volume = clamp(((p.music?.volume ?? 80) / 100) * volume * musicGain(p.music, nowT, totalDur), 0, 1);
+        const totalDur = timelineDuration(p2);
+        m.volume = clamp(((p2.music?.volume ?? 80) / 100) * volume * musicGain(p2.music, nowT, totalDur), 0, 1);
         m.muted = muted;
         m.playbackRate = nowSt.speed;
         if (nowSt.playing && musicDur > 0.1) {
@@ -348,20 +393,43 @@ export function Monitor() {
         }
       }
 
-      const v = videoRef.current;
-      const av = altVideoRef.current;
-      const key = `${nowSt.revision}|${nowT.toFixed(4)}|${v?.currentTime.toFixed(4)}|${v?.readyState}|${av?.currentTime.toFixed(4)}|${av?.readyState}|${cw}`;
+      const waitingNow = !!url && !isError && (engine.isBuffering() || engine.hasPendingSeek()) && (nowSt.playing || engine.hasPendingSeek());
+      if (waitingRef.current !== waitingNow) {
+        waitingRef.current = waitingNow;
+        setWaiting(waitingNow);
+      }
+
+      if (!url || isError) return;
+      const roles = engine.getRoles();
+      const els: [HTMLVideoElement | null, HTMLVideoElement | null] = [videoRef.current, altVideoRef.current];
+      const leadEl = els[roles.leadDeck];
+      const prevEl = roles.prevDeck !== null ? els[roles.prevDeck] : null;
+
+      const info = timelineHits(p2.segments, nowT);
+      const hit = info.hits.length ? info.hits[info.hits.length - 1] : null;
+      if (!hit) return;
+      const hasTransition = !!info.transition;
+
+      const leadReady = !!leadEl && leadEl.readyState >= 2 && leadEl.videoWidth > 0;
+      const prevReady = !hasTransition || (roles.prevDeck !== null && !!prevEl && prevEl.readyState >= 2 && prevEl.videoWidth > 0);
+      // 视频还在定位 / 缓冲时保留上一帧画面，绝不把预览刷成黑底“等待画面”。
+      if (!leadReady || !prevReady) return;
+
+      if (phase === "loading") setPhase("ready");
+
+      const key = `${nowSt.revision}|${nowT.toFixed(4)}|${roles.leadDeck}|${roles.prevDeck}|${leadEl!.currentTime.toFixed(4)}|${leadEl!.readyState}|${prevEl?.currentTime.toFixed(4) ?? ""}|${prevEl?.readyState ?? ""}|${cw}|${ch}`;
       if (key === lastKey) return;
       lastKey = key;
-      renderStage(ctx, cw, ch, v && v.readyState >= 2 ? v : null, p, nowT, {
+      renderStage(ctx, cw, ch, leadEl, p2, nowT, {
         selectedCaptionId: nowSt.selectedCaptionId,
         bgImage,
-        altSource: av && av.readyState >= 2 ? av : null,
+        altSource: hasTransition && prevEl ? prevEl : undefined,
       });
+      hasFrame.current = true;
     };
     raf = requestAnimationFrame(loopFn);
     return () => cancelAnimationFrame(raf);
-  }, [size.w, size.h, loop, bgImage, volume, muted, musicUrl]);
+  }, [size.w, size.h, loop, bgImage, volume, muted, musicUrl, url, isError, phase]);
 
   /** 拾取焦点模式：在画面上点一下，按当前取景换算回源坐标，在当前时刻落一个聚焦点。 */
   const pickFocus = (e: React.MouseEvent<HTMLCanvasElement>) => {
@@ -403,6 +471,10 @@ export function Monitor() {
   };
 
   const togglePlay = () => {
+    if (phase !== "ready") {
+      toast(phase === "error" ? "预览还没加载成功，先点画面里的重试" : "预览还在准备中，稍等一下", "info");
+      return;
+    }
     const st = useEditor.getState();
     if (!st.playing && st.t >= total - 0.03) st.setT(0);
     st.setPlaying(!st.playing);
@@ -426,6 +498,25 @@ export function Monitor() {
     useEditor.getState().setSpeed(next);
   };
 
+  const retryMedia = () => setRetryTick((n) => n + 1);
+
+  const onVideoReady = () => {
+    useEditor.getState().bumpRevision();
+    setPhase((prev) => (prev === "error" ? prev : "ready"));
+  };
+
+  const onVideoError = (e: React.SyntheticEvent<HTMLVideoElement>) => {
+    const el = e.currentTarget;
+    const mediaErr = el.error;
+    const msg = mediaErrorMessage(mediaErr?.code, mediaErr?.message);
+    setPhase("error");
+    setPhaseError(prepErrorRef.current ? `${msg}；兼容预览生成失败：${prepErrorRef.current}` : msg);
+    useEditor.getState().setPlaying(false);
+    engineRef.current?.reset();
+  };
+
+  const loadingText = phase === "preparing" ? "正在准备预览（不兼容格式会自动转换一次）…" : "正在载入视频…";
+
   return (
     <div className={`monitor ${fullscreen ? "is-fullscreen" : ""}`}>
       <div className="monitor-area" ref={areaRef}>
@@ -440,6 +531,35 @@ export function Monitor() {
             onClick={picking ? pickFocus : undefined}
           />
         </div>
+        {phase !== "ready" && (
+          <div className="stage-status">
+            <div className={`stage-status-card ${phase === "error" ? "is-error" : ""}`}>
+              {phase === "error" ? (
+                <>
+                  <div className="stage-error-title">
+                    <AlertTriangle size={16} />
+                    预览加载失败
+                  </div>
+                  <p className="stage-error-detail">{phaseError || "视频无法在预览中播放"}</p>
+                  <button type="button" className="mini-btn stage-retry" onClick={retryMedia}>
+                    <RefreshCw size={12} /> 重新加载
+                  </button>
+                </>
+              ) : (
+                <>
+                  <span className="stage-spinner" />
+                  <span>{loadingText}</span>
+                </>
+              )}
+            </div>
+          </div>
+        )}
+        {phase === "ready" && waiting && (
+          <div className="stage-waiting">
+            <span className="stage-spinner" />
+            {playing ? "缓冲中…" : "正在定位…"}
+          </div>
+        )}
         {picking && (
           <div className="stage-pick-hint">
             <Crosshair size={13} /> 拾取焦点：在画面上点一下 · Esc 退出
@@ -536,17 +656,10 @@ export function Monitor() {
         className="hidden-media"
         playsInline
         preload="auto"
-        onLoadedMetadata={(e) => {
-          const v = e.currentTarget;
-          try {
-            v.currentTime = 0;
-          } catch {
-            /* noop */
-          }
-          useEditor.getState().bumpRevision();
-        }}
-        onLoadedData={() => useEditor.getState().bumpRevision()}
+        onLoadedMetadata={() => useEditor.getState().bumpRevision()}
+        onLoadedData={onVideoReady}
         onSeeked={() => useEditor.getState().bumpRevision()}
+        onError={onVideoError}
       />
       <video
         ref={altVideoRef}
@@ -554,8 +667,9 @@ export function Monitor() {
         className="hidden-media"
         playsInline
         preload="auto"
-        onLoadedData={() => useEditor.getState().bumpRevision()}
+        onLoadedData={onVideoReady}
         onSeeked={() => useEditor.getState().bumpRevision()}
+        onError={onVideoError}
       />
     </div>
   );

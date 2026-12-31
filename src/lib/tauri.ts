@@ -143,9 +143,29 @@ export const api = {
 
   async projectVideoUrl(project: Project): Promise<string> {
     if (!IS_TAURI) return `/demo/${project.asset.file}`;
+    // 优先用已生成的兼容预览文件（preview.mp4），它比原始素材更适合 WebView 解码与拖动。
+    let file = project.asset.file;
+    try {
+      file = await invoke<string>("preview_file", { projectId: project.id });
+    } catch {
+      /* 工程还没准备好时退回原始文件名 */
+    }
+    return api.projectPreviewUrl(project.id, file);
+  },
+
+  async projectPreviewUrl(projectId: string, file: string): Promise<string> {
+    if (!IS_TAURI) return `/demo/${file}`;
     const dir = await dataDir();
-    const path = `${dir}/projects/${project.id}/${project.asset.file}`.replace(/\\/g, "/");
+    const path = `${dir}/projects/${projectId}/${file}`.replace(/\\/g, "/");
     return convertFileSrc(path);
+  },
+
+  /** 确保工程有一个 WebView 能顺畅解码 / 拖动的预览文件；原素材保持不动，导出仍用原素材。 */
+  async ensureProjectPreview(projectId: string): Promise<{ file: string; transcoded: boolean }> {
+    if (!IS_TAURI) {
+      return { file: DEMO_PROJECT.asset.file, transcoded: false };
+    }
+    return invoke<{ file: string; transcoded: boolean }>("ensure_project_preview", { projectId });
   },
 
   /** 工程文件夹里 project.json 的绝对路径；浏览器演示模式返回 null。 */
