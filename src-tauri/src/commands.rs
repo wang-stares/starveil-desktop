@@ -6,7 +6,8 @@ use crate::recorder::{self, RecordingSession};
 use crate::sources;
 use parking_lot::Mutex;
 use serde::Serialize;
-use std::path::PathBuf;
+use sha2::{Digest, Sha256};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use tauri::{AppHandle, Emitter, Manager, State};
@@ -236,6 +237,180 @@ pub async fn ensure_project_preview(app: AppHandle, project_id: String) -> Resul
     })
     .await
     .map_err(|e| format!("准备预览失败: {e}"))?
+}
+
+/* ============================ 视频预览封面 ============================ */
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImportVideoCandidate {
+    pub path: String,
+    pub name: String,
+    pub width: u32,
+    pub height: u32,
+    pub duration: f64,
+    pub fps: f64,
+    pub has_audio: bool,
+    pub thumb_path: Option<String>,
+    pub error: Option<String>,
+}
+
+fn previews_root(app: &AppHandle) -> Result<PathBuf, String> {
+    let base = app.path().app_data_dir().map_err(|e| format!("无法定位数据目录: {e}"))?;
+    let dir = base.join("video-previews");
+    std::fs::create_dir_all(&dir).map_err(|e| format!("无法创建预览缓存目录: {e}"))?;
+    Ok(dir)
+}
+
+/// 路径 + 文件大小 + 修改时间生成缓存键，文件更新后封面自动重取。
+fn preview_key(src: &Path) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(src.to_string_lossy().as_bytes());
+    if let Ok(meta) = std::fs::metadata(src) {
+        hasher.update(meta.len().to_le_bytes());
+        if let Ok(modified) = meta.modified() {
+            if let Ok(d) = modified.duration_since(std::time::UNIX_EPOCH) {
+                hasher.update(d.as_secs().to_le_bytes());
+                hasher.update(d.subsec_nanos().to_le_bytes());
+            }
+        }
+    }
+    let digest = hasher.finalize();
+    let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+    hex[..20].to_string()
+}
+
+fn has_thumb(path: &Path) -> bool {
+    std::fs::metadata(path).map(|m| m.is_file() && m.len() > 200).unwrap_or(false)
+}
+
+/// 用 FFmpeg 抽一帧生成 JPG 封面；先写临时文件再原子改名，避免并发读到半张图。
+fn extract_video_thumb(ffmpeg: &Path, src: &Path, out: &Path, duration: f64) -> Result<(), String> {
+    if has_thumb(out) {
+        return Ok(());
+    }
+    let dur = if duration.is_finite() && duration > 0.0 { duration } else { 1.0 };
+    let offset = (dur * 0.1).clamp(0.05, 1.2).min((dur - 0.05).max(0.0));
+    let tmp = out.with_extension("tmp.jpg");
+    let _ = std::fs::remove_file(&tmp);
+    let mut cmd = command(ffmpeg);
+    cmd.args(["-y", "-hide_banner", "-loglevel", "error"]);
+    if offset > 0.0 {
+        cmd.arg("-ss").arg(format!("{offset:.3}"));
+    }
+    cmd.arg("-i").arg(src);
+    cmd.args([
+        "-an",
+        "-frames:v", "1",
+        "-vf", "scale=480:480:force_original_aspect_ratio=decrease",
+        "-q:v", "3",
+    ])
+    .arg(&tmp);
+    let output = cmd.output().map_err(|e| format!("无法启动 FFmpeg 生成视频封面: {e}"))?;
+    if !output.status.success() || !has_thumb(&tmp) {
+        let _ = std::fs::remove_file(&tmp);
+        let err = String::from_utf8_lossy(&output.stderr);
+        let tail = err.trim().lines().rev().take(2).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join(" ");
+        return Err(if tail.is_empty() { "无法生成视频封面".into() } else { format!("无法生成视频封面：{tail}") });
+    }
+    if out.is_file() {
+        let _ = std::fs::remove_file(out);
+    }
+    std::fs::rename(&tmp, out).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        format!("保存视频封面失败: {e}")
+    })
+}
+
+/// 读取待导入视频的时长、分辨率与封面，供选择弹窗预览；同时临时放行这些文件的本地播放。
+#[tauri::command]
+pub async fn inspect_import_videos(app: AppHandle, paths: Vec<String>) -> Result<Vec<ImportVideoCandidate>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let ffmpeg = ffmpeg_or_err(&app)?;
+        let cache = previews_root(&app)?;
+        let mut out = Vec::with_capacity(paths.len());
+        for raw in paths {
+            let src = PathBuf::from(&raw);
+            let name = src
+                .file_name()
+                .and_then(|s| s.to_str())
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| "未知视频".into());
+            let fail = |message: String| ImportVideoCandidate {
+                path: raw.clone(),
+                name: name.clone(),
+                width: 0,
+                height: 0,
+                duration: 0.0,
+                fps: 0.0,
+                has_audio: false,
+                thumb_path: None,
+                error: Some(message),
+            };
+            if !src.is_file() {
+                out.push(fail("找不到这个视频文件".into()));
+                continue;
+            }
+            let meta = match probe_video(&ffmpeg, &src) {
+                Ok(m) if m.width > 0 && m.height > 0 && m.duration > 0.01 => m,
+                Ok(_) => {
+                    out.push(fail("无法识别该文件的视频画面".into()));
+                    continue;
+                }
+                Err(e) => {
+                    out.push(fail(format!("无法读取视频信息：{e}")));
+                    continue;
+                }
+            };
+            let _ = app.asset_protocol_scope().allow_file(&src);
+            let out_path = cache.join(format!("import-{}.jpg", preview_key(&src)));
+            let thumb_path = match extract_video_thumb(&ffmpeg, &src, &out_path, meta.duration) {
+                Ok(()) => Some(out_path.to_string_lossy().to_string()),
+                Err(_) => None,
+            };
+            out.push(ImportVideoCandidate {
+                path: raw,
+                name,
+                width: meta.width,
+                height: meta.height,
+                duration: (meta.duration * 1000.0).round() / 1000.0,
+                fps: if meta.fps > 0.5 { (meta.fps * 100.0).round() / 100.0 } else { 30.0 },
+                has_audio: meta.has_audio,
+                thumb_path,
+                error: None,
+            });
+        }
+        Ok(out)
+    })
+    .await
+    .map_err(|e| format!("读取导入视频预览失败: {e}"))?
+}
+
+/// 为工程内已有素材生成 / 读取 FFmpeg 封面，供素材列表在 WebView 无法解码该编码时兜底显示。
+#[tauri::command]
+pub async fn asset_poster(app: AppHandle, project_id: String, asset_index: usize) -> Result<String, String> {
+    if !valid_id(&project_id) {
+        return Err("工程 ID 不合法".into());
+    }
+    tauri::async_runtime::spawn_blocking(move || {
+        let dir = projects_root(&app)?.join(&project_id);
+        if !dir.is_dir() {
+            return Err("工程不存在".into());
+        }
+        let project = read_project(&dir)?;
+        let asset = project.asset_at(asset_index);
+        let src = dir.join(&asset.file);
+        if !src.is_file() {
+            return Err("素材文件不存在".into());
+        }
+        let ffmpeg = ffmpeg_or_err(&app)?;
+        let cache = previews_root(&app)?;
+        let out = cache.join(format!("asset-{}.jpg", preview_key(&src)));
+        extract_video_thumb(&ffmpeg, &src, &out, asset.duration)?;
+        Ok(out.to_string_lossy().to_string())
+    })
+    .await
+    .map_err(|e| format!("读取素材封面失败: {e}"))?
 }
 
 /// 把新视频转码对齐到当前工程主素材的画幅与帧率，保存为工程目录内的新素材文件，返回素材信息。

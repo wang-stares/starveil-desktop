@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import {
   Bookmark,
   Captions as CaptionsIcon,
@@ -27,14 +27,15 @@ import { useApp } from "../store/app";
 import { api } from "../lib/tauri";
 import { buildZoomSessions, clamp, sourceToTimeline, timelineDuration, timelineToSource } from "../lib/zoom";
 import { buildTimelineLayout, defaultSegment } from "../lib/timeline";
-import { appendAssetToProject, assetHasAudio, clickAssetIndex, clampAssetIndex, projectAssets, segmentAsset } from "../lib/assets";
+import { appendAssetToProject, assetHasAudio, clickAssetIndex, clampAssetIndex, projectAssets, segmentAsset, segmentAssetIndex } from "../lib/assets";
 import { fmtClock, fmtDuration, fmtTimecode, safeFileName } from "../lib/format";
 import { ratioInfo, BACKGROUNDS, newId } from "../lib/scene";
 import { allPresets, isBuiltinPreset, loadUserPresets, makeUserPreset, MAX_USER_PRESETS, saveUserPresets } from "../lib/presets";
 import { parseSrt, toSrt } from "../lib/srt";
 import { Toggle } from "./ui";
 import { LibraryBrowser } from "./LibraryBrowser";
-import type { Asset, ScenePreset } from "../lib/types";
+import type { Asset, ImportVideoCandidate, ScenePreset } from "../lib/types";
+import { ImportPreviewDialog } from "./ImportPreviewDialog";
 
 const ZOOM_QUICK = [
   { name: "讲解型", desc: "1.8× · 停留 3.2s · 柔和", scale: 1.8, dwell: 3.2, easing: "gentle" as const },
@@ -48,16 +49,41 @@ function MediaPanel() {
   const thumbsByAsset = useMedia((s) => s.thumbsByAsset);
   const toast = useApp((s) => s.toast);
   const [adding, setAdding] = useState<{ done: number; total: number } | null>(null);
+  const [previewOpen, setPreviewOpen] = useState(false);
+  const [inspecting, setInspecting] = useState(false);
+  const [importCandidates, setImportCandidates] = useState<ImportVideoCandidate[]>([]);
+  const [posters, setPosters] = useState<Record<string, string>>({});
 
   const assets = projectAssets(project);
   const selectedSeg = project.segments.find((s) => s.id === selectedSegmentId) ?? project.segments[0];
   const selectedAssetIndex = selectedSeg ? clampAssetIndex(selectedSeg.assetIndex ?? 0, assets) : 0;
-  const selectedAsset = assets[selectedAssetIndex] ?? project.asset;
-  const thumbs = thumbsByAsset[selectedAssetIndex] ?? [];
+  const assetsKey = assets.map((a) => a.file).join("|");
+
+  useEffect(() => {
+    let alive = true;
+    const pid = project.id;
+    for (let i = 0; i < assets.length; i += 1) {
+      const file = assets[i].file;
+      const key = `${pid}:${file}`;
+      void api.assetPosterUrl(pid, i).then((url) => {
+        if (!alive || !url) return;
+        setPosters((prev) => (prev[key] === url ? prev : { ...prev, [key]: url }));
+      });
+    }
+    return () => {
+      alive = false;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [project.id, assetsKey]);
+
+  const closeImportPreview = () => {
+    if (inspecting) return;
+    setPreviewOpen(false);
+    setImportCandidates([]);
+  };
 
   const onAddVideos = async () => {
-    if (adding) return;
-    const pid = project.id;
+    if (adding || inspecting) return;
     let paths: string[] = [];
     try {
       paths = await api.pickVideoFiles();
@@ -66,6 +92,25 @@ function MediaPanel() {
       return;
     }
     if (!paths.length) return;
+    setImportCandidates([]);
+    setPreviewOpen(true);
+    setInspecting(true);
+    try {
+      setImportCandidates(await api.inspectImportVideos(paths));
+    } catch (err) {
+      setPreviewOpen(false);
+      toast(`读取视频预览失败：${String(err)}`, "warn");
+    } finally {
+      setInspecting(false);
+    }
+  };
+
+  const confirmAddVideos = async (paths: string[]) => {
+    if (!paths.length) return;
+    setPreviewOpen(false);
+    setImportCandidates([]);
+    if (adding) return;
+    const pid = project.id;
     setAdding({ done: 0, total: paths.length });
     const added: Asset[] = [];
     const failed: string[] = [];
@@ -116,6 +161,14 @@ function MediaPanel() {
     setAdding(null);
   };
 
+  const selectAsset = (assetIndex: number) => {
+    const seg = project.segments.find((s) => segmentAssetIndex(s, assets) === assetIndex);
+    if (!seg) return;
+    const span = buildTimelineLayout(project.segments).spans.find((sp) => project.segments[sp.index]?.id === seg.id);
+    useEditor.getState().selectSegment(seg.id);
+    if (span) useEditor.getState().setT(span.start + 0.02, false);
+  };
+
   const addManualClick = () => {
     const first = project.segments[0];
     const ai = first ? clampAssetIndex(first.assetIndex ?? 0, assets) : 0;
@@ -144,6 +197,7 @@ function MediaPanel() {
     .sort((a, b) => (a.tl ?? a.click.t) - (b.tl ?? b.click.t));
 
   return (
+    <>
     <div className="panel-scroll">
       <div className="panel-head">
         <h3>素材</h3>
@@ -154,31 +208,53 @@ function MediaPanel() {
         <button
           type="button"
           className="btn btn-primary btn-block media-import-btn"
-          disabled={!!adding}
+          disabled={!!adding || inspecting}
           onClick={() => void onAddVideos()}
         >
-          {adding ? <span className="stage-spinner" /> : <Upload size={14} />}
-          {adding ? `正在导入 ${Math.min(adding.done + 1, adding.total)}/${adding.total}…` : "继续导入视频"}
+          {adding || inspecting ? <span className="stage-spinner" /> : <Upload size={14} />}
+          {adding
+            ? `正在导入 ${Math.min(adding.done + 1, adding.total)}/${adding.total}…`
+            : inspecting
+              ? "正在读取视频预览…"
+              : "继续导入视频"}
         </button>
         <p className="media-import-hint">可一次多选，新视频会按顺序接在时间线末尾，原工程不用重开。</p>
       </div>
 
-      <div className="asset-card">
-        <div className="asset-thumb">
-          {thumbs[0] ? <img src={thumbs[0]} alt="" draggable={false} /> : <Sparkles size={22} />}
-          <span className="asset-dur mono">{fmtClock(selectedAsset.duration)}</span>
-        </div>
-        <div className="asset-info">
-          <div className="asset-name">{selectedAsset.name || (selectedAssetIndex === 0 ? project.name : `素材 ${selectedAssetIndex + 1}`)}</div>
-          <div className="asset-meta mono">
-            {selectedAsset.width}×{selectedAsset.height} · {selectedAsset.fps} fps · 素材 {selectedAssetIndex + 1}/{assets.length}
-          </div>
-          <div className="asset-tags">
-            <span className="mini-tag">{project.scene.ratio}</span>
-            <span className="mini-tag">{assetHasAudio(project) ? "含原声" : "无原声"}</span>
-            <span className="mini-tag">{project.segments.length} 段画面</span>
-          </div>
-        </div>
+      <div className="asset-list" aria-label="工程素材列表">
+        {assets.map((asset, i) => {
+          const key = `${project.id}:${asset.file}`;
+          const thumb = thumbsByAsset[i]?.[0] ?? posters[key];
+          const segCount = project.segments.filter((seg) => segmentAssetIndex(seg, assets) === i).length;
+          const active = i === selectedAssetIndex;
+          return (
+            <button
+              type="button"
+              key={`${asset.file}-${i}`}
+              className={`asset-card asset-card-btn ${active ? "is-active" : ""}`}
+              onClick={() => selectAsset(i)}
+              title={`预览并定位到素材 ${i + 1}：${asset.name || project.name}`}
+            >
+              <div className="asset-thumb">
+                {thumb ? <img src={thumb} alt="" draggable={false} /> : <Sparkles size={22} />}
+                {assets.length > 1 && <span className="asset-order mono">{i + 1}</span>}
+                <span className="asset-dur mono">{fmtClock(asset.duration)}</span>
+              </div>
+              <div className="asset-info">
+                <div className="asset-name">{asset.name || (i === 0 ? project.name : `素材 ${i + 1}`)}</div>
+                <div className="asset-meta mono">
+                  {asset.width}×{asset.height} · {Number(asset.fps.toFixed(2))} fps
+                </div>
+                <div className="asset-tags">
+                  <span className="mini-tag">{project.scene.ratio}</span>
+                  <span className="mini-tag">{asset.hasAudio ? "含原声" : "无原声"}</span>
+                  <span className="mini-tag">{segCount} 段画面</span>
+                  {assets.length > 1 && <span className="mini-tag asset-index-tag">素材 {i + 1}/{assets.length}</span>}
+                </div>
+              </div>
+            </button>
+          );
+        })}
       </div>
 
       {assetHasAudio(project) && (
@@ -286,6 +362,14 @@ function MediaPanel() {
         <span>也可以直接点右侧「拾取焦点」在画面上点一下，或在时间线上拖动片段两端微调。</span>
       </div>
     </div>
+    <ImportPreviewDialog
+      open={previewOpen}
+      loading={inspecting}
+      candidates={importCandidates}
+      onClose={closeImportPreview}
+      onConfirm={(paths) => void confirmAddVideos(paths)}
+    />
+    </>
   );
 }
 

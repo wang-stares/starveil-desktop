@@ -101,6 +101,8 @@ WGC (windows-capture 2.0.1, 自由线程)
 | `delete_project` | `{ id }` | `()` |
 | `import_video` | `{ srcPath }` | `Project`（复制到工程目录并探测元数据） |
 | `add_video_asset` | `{ projectId, srcPath }` | `Asset`（追加素材：转码统一到工程画幅与帧率，存为 `source_N.mp4`，不改 `project.json`，由前端追加并保存） |
+| `inspect_import_videos` | `{ paths }` | `ImportVideoCandidate[]`（探测待导入视频的元数据，用 FFmpeg 抽帧生成封面缓存并暂放行本地预览） |
+| `asset_poster` | `{ projectId, assetIndex }` | `string`（工程素材的 FFmpeg 封面缓存路径，供素材列表在 WebView 无法解码时兜底显示） |
 | `start_recording` | `{ req: RecordRequest }` | `{ projectId }` |
 | `pause_recording` | `{ paused }` | `()` |
 | `add_recording_marker` | — | `()` |

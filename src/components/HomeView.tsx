@@ -12,7 +12,7 @@ import {
   Video,
 } from "lucide-react";
 import { useApp } from "../store/app";
-import type { Project } from "../lib/types";
+import type { ImportVideoCandidate, Project } from "../lib/types";
 import { appendAssetToProject } from "../lib/assets";
 import { api } from "../lib/tauri";
 import { DEMO_PROJECT } from "../lib/demo";
@@ -22,6 +22,7 @@ import { timelineDuration } from "../lib/zoom";
 import { BrandMark } from "./Logo";
 import { ConfirmDialog, Modal, ModalHeader } from "./ui";
 import { SettingsDialog } from "./Dialogs";
+import { ImportPreviewDialog } from "./ImportPreviewDialog";
 import { useUpdate } from "../store/update";
 
 export function usePoster(project: Project) {
@@ -145,6 +146,9 @@ export function HomeView() {
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [importing, setImporting] = useState(false);
   const [importProgress, setImportProgress] = useState<{ done: number; total: number } | null>(null);
+  const [previewOpen, setPreviewOpen] = useState(false);
+  const [inspecting, setInspecting] = useState(false);
+  const [importCandidates, setImportCandidates] = useState<ImportVideoCandidate[]>([]);
   const [renaming, setRenaming] = useState<Project | null>(null);
   const [renameDraft, setRenameDraft] = useState("");
   const [deleting, setDeleting] = useState<Project | null>(null);
@@ -161,15 +165,46 @@ export function HomeView() {
     updatePhase === "error";
   const ffmpegWarn = !!ffmpeg && !ffmpeg.ok;
 
+  const closeImportPreview = () => {
+    if (inspecting) return;
+    setPreviewOpen(false);
+    setImportCandidates([]);
+  };
+
   const onImport = async () => {
+    if (importing || inspecting) return;
+    let paths: string[] = [];
     try {
-      const paths = await api.pickVideoFiles();
-      if (!paths.length) return;
-      setImporting(true);
-      setImportProgress({ done: 0, total: paths.length });
-      let project: Project | null = null;
-      let importedCount = 0;
-      const failed: string[] = [];
+      paths = await api.pickVideoFiles();
+    } catch (err) {
+      toast(`打开文件选择失败：${String(err)}`, "warn");
+      return;
+    }
+    if (!paths.length) return;
+    setImportCandidates([]);
+    setPreviewOpen(true);
+    setInspecting(true);
+    try {
+      const candidates = await api.inspectImportVideos(paths);
+      setImportCandidates(candidates);
+    } catch (err) {
+      setPreviewOpen(false);
+      toast(`读取视频预览失败：${String(err)}`, "warn");
+    } finally {
+      setInspecting(false);
+    }
+  };
+
+  const confirmImport = async (paths: string[]) => {
+    if (!paths.length) return;
+    setPreviewOpen(false);
+    setImportCandidates([]);
+    setImporting(true);
+    setImportProgress({ done: 0, total: paths.length });
+    let project: Project | null = null;
+    let importedCount = 0;
+    const failed: string[] = [];
+    try {
       for (let i = 0; i < paths.length; i += 1) {
         setImportProgress({ done: i, total: paths.length });
         try {
@@ -262,7 +297,7 @@ export function HomeView() {
                 type="button"
                 className="btn btn-ghost home-action"
                 onClick={() => void onImport()}
-                disabled={importing}
+                disabled={importing || inspecting}
                 title="支持一次选择多个视频，按选择顺序接入同一时间线"
               >
                 <Upload size={16} />
@@ -340,7 +375,7 @@ export function HomeView() {
                     type="button"
                     className="home-start-card"
                     onClick={() => void onImport()}
-                    disabled={importing}
+                    disabled={importing || inspecting}
                   >
                     <span className="home-start-icon">
                       <Upload size={20} />
@@ -393,6 +428,14 @@ export function HomeView() {
       </div>
 
       <SettingsDialog open={settingsOpen} onClose={() => setSettingsOpen(false)} />
+
+      <ImportPreviewDialog
+        open={previewOpen}
+        loading={inspecting}
+        candidates={importCandidates}
+        onClose={closeImportPreview}
+        onConfirm={(paths) => void confirmImport(paths)}
+      />
 
       <Modal open={!!renaming} onClose={() => setRenaming(null)} width={430}>
         <ModalHeader title="重命名项目" sub="只改显示名称，不影响画面、字幕与素材文件" onClose={() => setRenaming(null)} />

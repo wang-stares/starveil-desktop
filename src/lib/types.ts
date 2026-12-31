@@ -327,3 +327,17 @@ export interface DownloadUpdateRequest {
   sha256: string | null;
   sources: UpdateSource[];
 }
+
+/* ---------- 导入预览 ---------- */
+
+export interface ImportVideoCandidate {
+  path: string;
+  name: string;
+  width: number;
+  height: number;
+  duration: number;
+  fps: number;
+  hasAudio: boolean;
+  thumbPath: string | null;
+  error: string | null;
+}

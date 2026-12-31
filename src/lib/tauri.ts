@@ -7,6 +7,7 @@ import type {
   ExportOptions,
   ExportResult,
   FfmpegStatus,
+  ImportVideoCandidate,
   LibraryItem,
   LibraryKind,
   MusicTrack,
@@ -151,6 +152,46 @@ export const api = {
   },
 
   /** 把新视频转码对齐到当前工程画幅 / 帧率后放进工程目录，返回新素材信息（不改 project.json）。 */
+  /** 读取待导入视频的元数据与 FFmpeg 封面，供导入前预览选择。 */
+  async inspectImportVideos(paths: string[]): Promise<ImportVideoCandidate[]> {
+    if (!IS_TAURI) {
+      return paths.map((path, idx) => ({
+        path,
+        name: path.split(/[\\/]/).pop() || `导入视频 ${idx + 1}`,
+        width: 1920,
+        height: 1080,
+        duration: idx === 0 ? 12 : 18,
+        fps: 30,
+        hasAudio: true,
+        thumbPath: "/demo/demo-poster.jpg",
+        error: null,
+      }));
+    }
+    return invoke<ImportVideoCandidate[]>("inspect_import_videos", { paths });
+  },
+
+  importPreviewSrc(candidate: ImportVideoCandidate): string {
+    if (!IS_TAURI) return "/demo/demo.webm";
+    return convertFileSrc(candidate.path);
+  },
+
+  importThumbSrc(candidate: ImportVideoCandidate): string | null {
+    if (!candidate.thumbPath) return null;
+    if (!IS_TAURI) return candidate.thumbPath;
+    return convertFileSrc(candidate.thumbPath);
+  },
+
+  /** 工程素材封面：FFmpeg 抽帧生成并缓存，返回可给 <img> 使用的 URL；失败返回 null。 */
+  async assetPosterUrl(projectId: string, assetIndex: number): Promise<string | null> {
+    if (!IS_TAURI) return "/demo/demo-poster.jpg";
+    try {
+      const path = await invoke<string>("asset_poster", { projectId, assetIndex });
+      return convertFileSrc(path);
+    } catch {
+      return null;
+    }
+  },
+
   async addVideoAsset(projectId: string, srcPath: string): Promise<Asset> {
     if (!IS_TAURI) {
       const stem = srcPath.split(/[\\/]/).pop()?.replace(/\.[^.]+$/, "") || "导入视频";
