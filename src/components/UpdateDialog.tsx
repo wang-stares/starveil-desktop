@@ -9,7 +9,7 @@ import {
   Sparkles,
 } from "lucide-react";
 import { api } from "../lib/tauri";
-import { APP_VERSION } from "../lib/version";
+import { APP_VERSION, IS_DEV_VERSION } from "../lib/version";
 import {
   cleanReleaseNotes,
   formatBytes,
@@ -83,7 +83,11 @@ export function UpdateDialog() {
 
   return (
     <Modal open={dialogOpen} onClose={closeDialog} width={620} className="update-dialog">
-      <ModalHeader title="版本更新" sub="自动识别新版本 · 断点续传 · 线路自动切换" onClose={closeDialog} />
+      <ModalHeader
+        title="版本更新"
+        sub={`${IS_DEV_VERSION ? "开发阶段 0.x · " : ""}自动识别新版本 · 断点续传 · 线路自动切换`}
+        onClose={closeDialog}
+      />
       <div className="update-body">
         <div className={`update-hero ${available ? "is-new" : ""} ${phase === "ready" ? "is-ready" : ""}`}>
           <div className="update-hero-main">
@@ -111,7 +115,7 @@ export function UpdateDialog() {
           </div>
           <div className="update-hero-sub">
             {phase === "checking" && "正在检查最新版本…"}
-            {phase === "upToDate" && "当前已是最新版本，星幕会在启动时按设置自动检查更新。"}
+            {phase === "upToDate" && "当前已是最新版本（开发阶段只接收低于 1.0.0 的版本），星幕会在启动时按设置自动检查更新。"}
             {phase === "idle" && "点击「检查更新」识别最新版本，也可以开启自动更新。"}
             {phase === "ready" && latest && (
               <>

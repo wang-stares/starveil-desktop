@@ -7,7 +7,7 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -18,7 +18,10 @@ use crate::winhttp;
 
 const REPO: &str = "wang-stares/starveil-desktop";
 const LATEST_API_URL: &str = "https://api.github.com/repos/wang-stares/starveil-desktop/releases/latest";
+const RELEASES_LIST_URL: &str = "https://api.github.com/repos/wang-stares/starveil-desktop/releases?per_page=30";
 const API_FALLBACK_PREFIXES: &[&str] = &["https://gh-proxy.com/", "https://gh-proxy.org/"];
+/// 开发阶段版本号硬上限：只允许 0.x，1.0.0 及以上既不会被更新器选择，也不允许发布。
+pub const DEV_VERSION_MAJOR_EXCLUSIVE: u64 = 1;
 const RELEASE_DOWNLOAD_PREFIX: &str = "https://github.com/wang-stares/starveil-desktop/releases/download/";
 /// 每个分块 2 MiB：既能让单连接不必从头传完，也方便失败时按块续传。
 const CHUNK_BYTES: u64 = 2 * 1024 * 1024;
@@ -39,11 +42,31 @@ const MIRRORS: &[(&str, &str, &str)] = &[
     ("ghproxy-net", "ghproxy.net 加速线路", "https://ghproxy.net/"),
 ];
 
+fn append_cache_buster(url: &str, nonce: u128) -> String {
+    let sep = if url.contains('?') { '&' } else { '?' };
+    format!("{url}{sep}_={nonce}")
+}
+
 /// 检查更新接口的候选地址：GitHub 直连失败时改走加速线路读取同一份 Release JSON。
 pub fn update_api_urls() -> Vec<String> {
     let mut urls = vec![LATEST_API_URL.to_string()];
     for prefix in API_FALLBACK_PREFIXES {
         urls.push(format!("{prefix}{LATEST_API_URL}"));
+    }
+    urls
+}
+
+/// 带时间戳的 latest 接口地址，避免 CDN / 加速线路 / 系统缓存返回旧版本。
+pub fn latest_api_urls(nonce: u128) -> Vec<String> {
+    update_api_urls().into_iter().map(|u| append_cache_buster(&u, nonce)).collect()
+}
+
+/// Release 列表接口的候选地址。列表比 `releases/latest` 更及时，也能过滤掉误发布的 1.x / 预发布版本。
+pub fn release_list_api_urls(nonce: u128) -> Vec<String> {
+    let base = append_cache_buster(RELEASES_LIST_URL, nonce);
+    let mut urls = vec![base.clone()];
+    for prefix in API_FALLBACK_PREFIXES {
+        urls.push(format!("{prefix}{base}"));
     }
     urls
 }
@@ -153,6 +176,10 @@ struct GhRelease {
     #[serde(default)]
     html_url: Option<String>,
     #[serde(default)]
+    draft: bool,
+    #[serde(default)]
+    prerelease: bool,
+    #[serde(default)]
     assets: Vec<GhAsset>,
 }
 
@@ -197,10 +224,22 @@ fn compare_semver(a: &(u64, u64, u64, Option<String>), b: &(u64, u64, u64, Optio
     }
 }
 
-/// 判断 latest 是否比 current 更新；任意一侧无法解析时返回 false。
+/// 当前开发阶段是否允许该版本号：只允许 0.x（严格低于 1.0.0）。
+pub fn is_development_version(raw: &str) -> bool {
+    match parse_semver(raw) {
+        Some((major, _, _, _)) => major < DEV_VERSION_MAJOR_EXCLUSIVE,
+        None => false,
+    }
+}
+
+/// 判断 latest 是否比 current 更新；任意一侧无法解析、或任一版本号达到 1.0.0 时返回 false。
 pub fn is_newer_version(latest: &str, current: &str) -> bool {
     match (parse_semver(latest), parse_semver(current)) {
-        (Some(a), Some(b)) => compare_semver(&a, &b) == Ordering::Greater,
+        (Some(a), Some(b))
+            if a.0 < DEV_VERSION_MAJOR_EXCLUSIVE && b.0 < DEV_VERSION_MAJOR_EXCLUSIVE =>
+        {
+            compare_semver(&a, &b) == Ordering::Greater
+        }
         _ => false,
     }
 }
@@ -334,14 +373,16 @@ fn api_error_message(body: &[u8]) -> Option<String> {
     })
 }
 
-/// 解析 GitHub Release JSON，返回包含可用下载源与资源信息的 UpdateInfo。
-pub fn parse_release_json(body: &[u8], current: &str) -> Result<UpdateInfo, String> {
-    if let Some(err) = api_error_message(body) {
-        return Err(err);
-    }
-    let release: GhRelease = serde_json::from_slice(body).map_err(|e| format!("解析更新信息失败：{e}"))?;
+fn update_info_from_release(release: GhRelease, current: &str) -> Result<UpdateInfo, String> {
     if release.tag_name.trim().is_empty() {
         return Err("最新版本信息缺少版本号".into());
+    }
+    let parsed = parse_semver(&release.tag_name).ok_or_else(|| "无法解析最新版本号".to_string())?;
+    if parsed.0 >= DEV_VERSION_MAJOR_EXCLUSIVE {
+        return Err(format!(
+            "版本号 {} 超过开发阶段上限，只允许低于 1.0.0 的版本",
+            release.tag_name
+        ));
     }
     let latest_core = normalize_version(&release.tag_name).ok_or_else(|| "无法解析最新版本号".to_string())?;
     let available = is_newer_version(&release.tag_name, current);
@@ -382,6 +423,70 @@ pub fn parse_release_json(body: &[u8], current: &str) -> Result<UpdateInfo, Stri
         sources,
         downloaded_path: None,
     })
+}
+
+/// 解析单个 GitHub Release JSON（`releases/latest`），返回包含可用下载源与资源信息的 UpdateInfo。
+pub fn parse_release_json(body: &[u8], current: &str) -> Result<UpdateInfo, String> {
+    if let Some(err) = api_error_message(body) {
+        return Err(err);
+    }
+    let release: GhRelease = serde_json::from_slice(body).map_err(|e| format!("解析更新信息失败：{e}"))?;
+    if release.draft || release.prerelease {
+        return Err("最新版本不是正式版".into());
+    }
+    update_info_from_release(release, current)
+}
+
+/// 解析 GitHub Releases 列表 JSON，挑出当前最高的 0.x 正式版本。
+/// 忽略 draft / 预发布 / 1.0.0 及以上的版本；比单查 `releases/latest` 更不容易受缓存延迟影响。
+pub fn parse_releases_json(body: &[u8], current: &str) -> Result<UpdateInfo, String> {
+    if let Some(err) = api_error_message(body) {
+        return Err(err);
+    }
+    let releases: Vec<GhRelease> =
+        serde_json::from_slice(body).map_err(|e| format!("解析版本列表失败：{e}"))?;
+    let mut best: Option<((u64, u64, u64, Option<String>), GhRelease)> = None;
+    for release in releases {
+        if release.draft || release.prerelease {
+            continue;
+        }
+        let Some(version) = parse_semver(&release.tag_name) else { continue };
+        if version.0 >= DEV_VERSION_MAJOR_EXCLUSIVE || version.3.is_some() {
+            continue;
+        }
+        let better = match &best {
+            None => true,
+            Some((best_version, _)) => compare_semver(&version, best_version) == Ordering::Greater,
+        };
+        if better {
+            best = Some((version, release));
+        }
+    }
+    let (_, release) = best.ok_or_else(|| "没有找到低于 1.0.0 的正式版本".to_string())?;
+    update_info_from_release(release, current)
+}
+
+/// 合并多个接口的结果，保留版本号更高的那一份；同版本优先保留带可用安装包/可用更新的结果。
+fn prefer_newer_info(current: Option<UpdateInfo>, candidate: UpdateInfo) -> UpdateInfo {
+    let Some(cur) = current else { return candidate };
+    let cur_ver = parse_semver(&cur.latest_version);
+    let cand_ver = parse_semver(&candidate.latest_version);
+    match (cur_ver, cand_ver) {
+        (Some(a), Some(b)) => match compare_semver(&b, &a) {
+            Ordering::Greater => candidate,
+            Ordering::Equal => {
+                if (candidate.available && !cur.available)
+                    || (candidate.asset.is_some() && cur.asset.is_none())
+                {
+                    candidate
+                } else {
+                    cur
+                }
+            }
+            Ordering::Less => cur,
+        },
+        _ => cur,
+    }
 }
 
 /* ============================ 文件路径与校验 ============================ */
@@ -524,43 +629,72 @@ fn validate_download_request(req: &DownloadRequest) -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(windows)]
+fn fetch_update_info(api_url: &str, current: &str, list: bool) -> Result<UpdateInfo, String> {
+    let headers = [
+        ("Accept", "application/vnd.github+json"),
+        ("X-GitHub-Api-Version", "2022-11-28"),
+        ("Cache-Control", "no-cache"),
+        ("Pragma", "no-cache"),
+    ];
+    let resp = winhttp::get(api_url, &headers, CONNECT_TIMEOUT_MS, READ_TIMEOUT_MS)
+        .map_err(|e| e.to_string())?;
+    if is_html_content_type(resp.content_type().as_deref()) {
+        return Err("线路返回了网页而不是版本信息".into());
+    }
+    let status = resp.status();
+    let body = resp
+        .read_all_limited(2 * 1024 * 1024)
+        .map_err(|e| format!("读取更新信息失败：{e}"))?;
+    if status != 200 {
+        if let Some(msg) = api_error_message(&body) {
+            return Err(msg);
+        }
+        return Err(format!("HTTP {status}"));
+    }
+    if list {
+        parse_releases_json(&body, current)
+    } else {
+        parse_release_json(&body, current)
+    }
+}
+
 fn check_update_blocking(app: &AppHandle) -> Result<UpdateInfo, String> {
     #[cfg(windows)]
     {
-        let headers = [
-            ("Accept", "application/vnd.github+json"),
-            ("X-GitHub-Api-Version", "2022-11-28"),
-        ];
+        let current = env!("CARGO_PKG_VERSION");
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0);
         let mut last_error = String::from("未知错误");
-        let mut info_opt: Option<UpdateInfo> = None;
-        for api_url in update_api_urls() {
-            let attempt = (|| -> Result<UpdateInfo, String> {
-                let resp = winhttp::get(&api_url, &headers, CONNECT_TIMEOUT_MS, READ_TIMEOUT_MS)
-                    .map_err(|e| e.to_string())?;
-                if is_html_content_type(resp.content_type().as_deref()) {
-                    return Err("线路返回了网页而不是版本信息".into());
-                }
-                let status = resp.status();
-                let body = resp
-                    .read_all_limited(2 * 1024 * 1024)
-                    .map_err(|e| format!("读取更新信息失败：{e}"))?;
-                if status != 200 {
-                    if let Some(msg) = api_error_message(&body) {
-                        return Err(msg);
-                    }
-                    return Err(format!("HTTP {status}"));
-                }
-                parse_release_json(&body, env!("CARGO_PKG_VERSION"))
-            })();
-            match attempt {
+        let mut best: Option<UpdateInfo> = None;
+
+        // 先查 Releases 列表：列表比 releases/latest 更新更及时，并且能过滤掉误发布的 1.x / 预发布。
+        for api_url in release_list_api_urls(nonce) {
+            match fetch_update_info(&api_url, current, true) {
                 Ok(info) => {
-                    info_opt = Some(info);
+                    best = Some(prefer_newer_info(best, info));
+                    // 列表显示已是最新时，后面还会用 latest 接口交叉验证一次，防止任一线路缓存滞后造成漏检。
                     break;
                 }
                 Err(err) => last_error = err,
             }
         }
-        let mut info = info_opt.ok_or_else(|| format!("检查更新失败，请检查网络后重试（{last_error}）"))?;
+
+        if !best.as_ref().map(|i| i.available).unwrap_or(false) {
+            for api_url in latest_api_urls(nonce) {
+                match fetch_update_info(&api_url, current, false) {
+                    Ok(candidate) => {
+                        best = Some(prefer_newer_info(best, candidate));
+                        break;
+                    }
+                    Err(err) => last_error = err,
+                }
+            }
+        }
+
+        let mut info = best.ok_or_else(|| format!("检查更新失败，请检查网络后重试（{last_error}）"))?;
         if info.available {
             if let Some(asset) = &info.asset {
                 if let Ok(dir) = version_dir(app, &info.latest_version) {
@@ -944,6 +1078,48 @@ mod tests {
         assert!(!is_newer_version("0.4.0-beta.1", "0.4.0"));
         assert!(is_newer_version("0.4.0", "0.4.0-beta.1"));
         assert!(!is_newer_version("bad", "0.3.2"));
+        assert!(is_newer_version("v0.10.4", "0.10.3"));
+        assert!(is_newer_version("v0.10.3", "0.10.2"));
+        // 开发阶段：1.0.0 及以上不允许参与更新比较
+        assert!(!is_newer_version("v1.0.0", "0.10.3"));
+        assert!(!is_newer_version("v1.2.0", "0.10.3"));
+        assert!(is_development_version("v0.99.99"));
+        assert!(!is_development_version("v1.0.0"));
+        assert!(is_development_version(env!("CARGO_PKG_VERSION")));
+    }
+
+    fn list_item(tag: &str, draft: bool, prerelease: bool, with_asset: bool) -> String {
+        let asset = if with_asset {
+            format!(r#", "assets": [{{ "name": "StarVeil_{}_x64-setup.exe", "browser_download_url": "https://github.com/wang-stares/starveil-desktop/releases/download/{tag}/StarVeil_{}_x64-setup.exe", "size": 56000000, "digest": "sha256:{}" }}]"#, tag.trim_start_matches('v'), tag.trim_start_matches('v'), "a".repeat(64))
+        } else {
+            String::new()
+        };
+        format!(r#"{{ "tag_name": "{tag}", "name": "星幕 {tag}", "body": "notes", "published_at": "2026-12-31T00:00:00Z", "html_url": "https://github.com/wang-stares/starveil-desktop/releases/tag/{tag}", "draft": {draft}, "prerelease": {prerelease}{asset} }}"#)
+    }
+
+    #[test]
+    fn parses_release_list_and_skips_unsupported_versions() {
+        let body = format!(
+            "[{}, {}, {}, {}, {}, {}]",
+            list_item("v1.2.0", false, false, true),
+            list_item("v1.0.0", false, false, true),
+            list_item("v0.12.0-beta.1", false, true, true),
+            list_item("v0.11.0", true, false, true),
+            list_item("v0.10.5-beta.1", false, false, true),
+            list_item("v0.10.4", false, false, true),
+        );
+        let info = parse_releases_json(body.as_bytes(), "0.10.3").unwrap();
+        assert!(info.available);
+        assert_eq!(info.latest_version, "0.10.4");
+        assert_eq!(info.asset.expect("asset").name, "StarVeil_0.10.4_x64-setup.exe");
+
+        let same = parse_releases_json(body.as_bytes(), "0.10.4").unwrap();
+        assert!(!same.available);
+        assert_eq!(same.latest_version, "0.10.4");
+
+        let big = SAMPLE.replace("v0.4.0", "v1.0.0");
+        let err = parse_release_json(big.as_bytes(), "0.10.3").unwrap_err();
+        assert!(err.contains("1.0.0"), "unexpected error: {err}");
     }
 
     #[test]
@@ -1016,6 +1192,16 @@ mod tests {
         assert!(urls[0].starts_with("https://api.github.com/"));
         assert!(urls[1].starts_with("https://gh-proxy.com/https://api.github.com/"));
         assert!(urls[2].starts_with("https://gh-proxy.org/https://api.github.com/"));
+
+        let list = release_list_api_urls(12345);
+        assert_eq!(list.len(), 3);
+        assert!(list[0].contains("/releases?per_page=30&_=12345"));
+        assert!(list[1].starts_with("https://gh-proxy.com/https://api.github.com/"));
+        assert!(list[2].starts_with("https://gh-proxy.org/https://api.github.com/"));
+
+        let latest = latest_api_urls(12345);
+        assert_eq!(latest.len(), 3);
+        assert!(latest.iter().all(|u| u.ends_with("/releases/latest?_=12345")));
     }
 
     #[test]

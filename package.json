@@ -1,7 +1,7 @@
 {
   "name": "starveil-desktop",
   "private": true,
-  "version": "0.10.3",
+  "version": "0.10.4",
   "license": "MIT-0",
   "description": "星幕 StarVeil — 为 Windows 打造的自动运镜录屏与剪辑工作室",
   "type": "module",
@@ -11,7 +11,8 @@
     "preview": "vite preview",
     "tauri": "tauri",
     "check:rust": "cargo check --manifest-path src-tauri/Cargo.toml --target x86_64-pc-windows-msvc",
-    "test": "vitest run"
+    "test": "vitest run",
+    "check:version": "node scripts/check-version.mjs"
   },
   "dependencies": {
     "@tauri-apps/api": "^2.13.0",

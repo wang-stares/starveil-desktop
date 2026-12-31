@@ -199,8 +199,8 @@ export_project(options)
 
 | 位置 | 内容 | 数量 |
 | --- | --- | --- |
-| `src/lib/__tests__/*.test.ts`（Vitest） | `color`（HEX/HSV 往返、亮度）、`edit`（修剪/扩回/删区间/移动字幕的涟漪语义）、`zoom`（会话、连续模式 panBoost）、`srt`（解析/序列化往返）、`format`（毫秒取整、`safeFileName`）、`presets`（校验、重名序号、容量上限）、`scene`（画布基准表、布局）、`fps`（15–60 夹取、素材帧率取默认、常用预设）、`update`（字节/速度格式化、发布说明清理、进度百分比）、`preview`（预览引擎 seek 单飞 / 缓冲等待 / 切镜 / 转场 / 变速 / 播放拒绝 / 片尾 / 时间线签名） | 97 项（全套前端单测） |
-| `src-tauri/src/exporter.rs` `#[cfg(test)]` | `zoom_at`（恒等/单次/连续 boost）、`visible_rect`、`canvas_size` 基准表、`compute_layout`、`hex_rgb`、`build_audio_filter`（含 `apad`）、`timeline_offsets`（剪片头/多段）、段帧数取整、导出帧率夹取 15–60、`updater`（SemVer 比较、Release JSON 解析、下载源 URL 白名单、SHA-256 digest 解析、安装包名校验） | 随 `cargo test --lib`（共 21 项） |
+| `src/lib/__tests__/*.test.ts`（Vitest） | `color`（HEX/HSV 往返、亮度）、`edit`（修剪/扩回/删区间/移动字幕的涟漪语义）、`zoom`（会话、连续模式 panBoost）、`srt`（解析/序列化往返）、`format`（毫秒取整、`safeFileName`）、`presets`（校验、重名序号、容量上限）、`scene`（画布基准表、布局）、`fps`（15–60 夹取、素材帧率取默认、常用预设）、`update`（字节/速度格式化、发布说明清理、进度百分比）、`preview`（预览引擎 seek 单飞 / 缓冲等待 / 切镜 / 转场 / 变速 / 播放拒绝 / 片尾 / 时间线签名）、`version`（开发阶段 0.x 版本约束） | 99 项（全套前端单测） |
+| `src-tauri/src/exporter.rs` `#[cfg(test)]` | `zoom_at`（恒等/单次/连续 boost）、`visible_rect`、`canvas_size` 基准表、`compute_layout`、`hex_rgb`、`build_audio_filter`（含 `apad`）、`timeline_offsets`（剪片头/多段）、段帧数取整、导出帧率夹取 15–60、`updater`（SemVer 比较与 1.0.0 上限、Release JSON / Releases 列表解析与 1.x/预发布过滤、下载源 URL 白名单、SHA-256 digest 解析、安装包名校验、防缓存接口地址） | 随 `cargo test --lib` |
 | `src-tauri/src/ffmpeg.rs` `#[cfg(test)]` | 探测输出解析（普通 / NTSC 分数帧率 / 无音频 / 错误与 NaN 时长 / 帧率范围校验）、编码与像素格式解析、WebView 预览兼容方案（可直放 / 重封装 / 转码） | 随 `cargo test --lib` |
 
 GitHub Actions `.github/workflows/build.yml` 在 `windows-latest` 上依次执行：`npm ci` → `npm test`（Vitest）→ `npm run build` → `cargo test --lib` → `npm run tauri build` → 上传 `starveil-desktop-windows-x64`（NSIS 安装包）。推 `v*` 标签时自动创建 Release 并附加安装包。
@@ -209,6 +209,8 @@ GitHub Actions `.github/workflows/build.yml` 在 `windows-latest` 上依次执�
 
 - **后端**：`src-tauri/src/updater.rs`（`check_update` / `download_update` / `cancel_update_download` / `install_update`）+ `winhttp.rs`（原生 WinHTTP：系统代理、HTTPS、手动跟随最多 6 次重定向、连接/接收超时、Range 请求、Content-Type 与 Content-Range 读取）。检查更新在 GitHub API 直连失败时依次走 `gh-proxy.com` / `gh-proxy.org` 兜底；下载按 2 MiB 分块 Range 请求，遇到连接/读取超时、过慢线路、返回 HTML、分段不一致自动换源，失败或取消保留 `.part` 续传，完成校验大小、SHA-256 与 PE `MZ` 头后原子重命名。下载目录为 `%APPDATA%/cn.wangstares.starveil/updates/v<version>/`。
 - **前端**：`src/store/update.ts` 维护更新状态机（idle → checking → available → downloading → verifying → ready/error），`UpdateDialog.tsx` 展示版本对比、自动检查/下载开关、更新说明、单条下载进度与浏览器兜底入口；`HomeView` 左下角常驻入口显示进度，就绪时点击即可启动安装。
+- **防漏检（v0.10.4）**：打开更新弹窗时若上次结果为「已是最新」或普通失败则重新检查，不再沿用启动时的旧结果；检查同时请求 `releases?per_page=30` 列表与 `releases/latest` 并交叉验证，优先选最高的 0.x 正式版；请求带毫秒时间戳 `_=` 与 `Cache-Control: no-cache`，WinHTTP 请求加 `WINHTTP_FLAG_REFRESH` 绕过本地缓存；过滤 draft、prerelease、标签带预发布后缀与 ≥1.0.0 的版本。GitHub 直连限流时按 `gh-proxy.com` / `gh-proxy.org` 顺序兜底。
+- **开发阶段版本闸门（v0.10.4）**：`is_development_version` 与 `is_newer_version` 拒绝任何 ≥1.0.0 的版本；`scripts/check-version.mjs`（`npm run check:version`，CI 在构建前执行）校验 `package.json` / `package-lock.json` / `Cargo.toml` / `Cargo.lock` / `tauri.conf.json` 版本一致、主版本为 0、CHANGELOG 已写当版公告，并校验 `GITHUB_REF_NAME` 的 `v*` 标签等于当前版本且低于 1.0.0。
 - **安全**：下载源 URL 必须是以本仓库 Release 资产直链或 4 个内置镜像前缀包裹的链接；版本号 / 资产名仅允许安全字符；安装路径必须经 canonicalize 后位于应用数据目录的 `updates` 内且为 `.exe`。
 
 ## 12. 系统托盘（v0.10.2）

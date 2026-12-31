@@ -11,8 +11,8 @@ use windows::core::PCWSTR;
 use windows::Win32::Networking::WinHttp::{
     WinHttpCloseHandle, WinHttpConnect, WinHttpOpen, WinHttpOpenRequest, WinHttpQueryDataAvailable,
     WinHttpQueryHeaders, WinHttpReadData, WinHttpReceiveResponse, WinHttpSendRequest, WinHttpSetOption,
-    WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_FLAG_SECURE,
-    WINHTTP_OPEN_REQUEST_FLAGS, WINHTTP_OPTION_CONNECT_TIMEOUT, WINHTTP_OPTION_RECEIVE_TIMEOUT,
+    WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_FLAG_REFRESH,
+    WINHTTP_FLAG_SECURE, WINHTTP_OPEN_REQUEST_FLAGS, WINHTTP_OPTION_CONNECT_TIMEOUT, WINHTTP_OPTION_RECEIVE_TIMEOUT,
     WINHTTP_OPTION_REDIRECT_POLICY, WINHTTP_OPTION_SEND_TIMEOUT, WINHTTP_QUERY_CONTENT_LENGTH,
     WINHTTP_QUERY_CONTENT_RANGE, WINHTTP_QUERY_CONTENT_TYPE, WINHTTP_QUERY_FLAG_NUMBER,
     WINHTTP_QUERY_LOCATION, WINHTTP_QUERY_STATUS_CODE,
@@ -224,11 +224,12 @@ fn request_once(
 
     let verb_w = wide("GET");
     let path_w = wide(&path);
-    let flags = if secure {
-        WINHTTP_FLAG_SECURE
-    } else {
-        WINHTTP_OPEN_REQUEST_FLAGS(0)
-    };
+    // 始终加 WINHTTP_FLAG_REFRESH：绕过 WinHTTP 本地响应缓存，检查更新不会拿到旧的 releases/latest。
+    let mut flag_bits = WINHTTP_FLAG_REFRESH.0;
+    if secure {
+        flag_bits |= WINHTTP_FLAG_SECURE.0;
+    }
+    let flags = WINHTTP_OPEN_REQUEST_FLAGS(flag_bits);
     let request = unsafe {
         WinHttpOpenRequest(
             connect,

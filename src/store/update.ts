@@ -98,7 +98,16 @@ export const useUpdate = create<UpdateStore>((set, get) => ({
 
   openDialog() {
     set({ dialogOpen: true });
-    if (get().phase === "idle") void get().checkForUpdates({ manual: true });
+    const st = get();
+    if (api.mode !== "tauri") {
+      if (st.phase === "idle") void st.checkForUpdates({ manual: true });
+      return;
+    }
+    // 每次打开弹窗都重新检查：上次“已是最新”或普通检查失败的结果可能已经过时，
+    // 不能只靠在启动时自动检查那一次。正在下载/校验或已有待安装包时保持现状。
+    if (st.phase === "idle" || st.phase === "upToDate" || (st.phase === "error" && !st.info?.available)) {
+      void st.checkForUpdates({ manual: true });
+    }
   },
 
   closeDialog() {
