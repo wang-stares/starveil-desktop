@@ -136,7 +136,12 @@ export const api = {
   },
 
   async importVideo(srcPath: string): Promise<Project> {
-    if (!IS_TAURI) return cloneDemo("导入演示 · 星幕三分钟上手");
+    if (!IS_TAURI) {
+      const name = srcPath.split(/[\\/]/).pop()?.replace(/\.[^.]+$/, "") || "导入演示 · 星幕三分钟上手";
+      const p = cloneDemo(name);
+      browserSaveProject(p);
+      return p;
+    }
     const p = await invoke<Project>("import_video", { srcPath });
     return normalizeProject(p);
   },
@@ -235,13 +240,20 @@ export const api = {
   },
 
   async pickVideoFile(): Promise<string | null> {
-    if (!IS_TAURI) return "demo";
+    const paths = await api.pickVideoFiles();
+    return paths[0] ?? null;
+  },
+
+  /** 一次可多选视频：每个视频会各自生成一个可剪辑工程。 */
+  async pickVideoFiles(): Promise<string[]> {
+    if (!IS_TAURI) return ["C:/Users/你/Videos/导入视频A.mp4", "C:/Users/你/Videos/导入视频B.mp4"];
     const { open } = await import("@tauri-apps/plugin-dialog");
     const res = await open({
-      multiple: false,
-      filters: [{ name: "视频文件", extensions: ["mp4", "mov", "mkv", "webm", "m4v"] }],
+      multiple: true,
+      filters: [{ name: "视频文件", extensions: ["mp4", "mov", "mkv", "webm", "m4v", "avi"] }],
     });
-    return typeof res === "string" ? res : null;
+    if (Array.isArray(res)) return res;
+    return typeof res === "string" ? [res] : [];
   },
 
   async pickMediaFiles(kind: LibraryKind): Promise<string[]> {

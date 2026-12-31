@@ -125,6 +125,7 @@ export function HomeView() {
   const { projects, loading, ffmpeg, openProject, goRecord, refreshProjects } = useApp();
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [importing, setImporting] = useState(false);
+  const [importProgress, setImportProgress] = useState<{ done: number; total: number } | null>(null);
   const [renaming, setRenaming] = useState<Project | null>(null);
   const [renameDraft, setRenameDraft] = useState("");
   const [deleting, setDeleting] = useState<Project | null>(null);
@@ -143,15 +144,40 @@ export function HomeView() {
 
   const onImport = async () => {
     try {
-      const path = await api.pickVideoFile();
-      if (!path) return;
+      const paths = await api.pickVideoFiles();
+      if (!paths.length) return;
       setImporting(true);
-      const p = await api.importVideo(path);
-      openProject(p);
+      setImportProgress({ done: 0, total: paths.length });
+      const imported: Project[] = [];
+      const failed: string[] = [];
+      for (let i = 0; i < paths.length; i += 1) {
+        setImportProgress({ done: i, total: paths.length });
+        try {
+          imported.push(await api.importVideo(paths[i]));
+        } catch (err) {
+          const name = paths[i].split(/[\\/]/).pop() || paths[i];
+          failed.push(`${name}：${String(err)}`);
+        }
+      }
+      setImportProgress({ done: paths.length, total: paths.length });
+      await refreshProjects();
+      if (imported.length === 1 && failed.length === 0) {
+        openProject(imported[0]);
+        return;
+      }
+      if (imported.length > 0) {
+        toast(
+          `已导入 ${imported.length} 个视频，每个视频生成一个独立工程${failed.length ? `；${failed.length} 个失败` : ""}`,
+          failed.length ? "warn" : "ok",
+        );
+      } else if (failed.length > 0) {
+        toast(`导入失败：${failed[0]}`, "warn");
+      }
     } catch (err) {
       toast(`导入失败：${String(err)}`, "warn");
     } finally {
       setImporting(false);
+      setImportProgress(null);
     }
   };
 
@@ -201,9 +227,19 @@ export function HomeView() {
               <p>继续上次的剪辑，或从一段新的屏幕录制开始。</p>
             </div>
             <div className="home-head-actions">
-              <button type="button" className="btn btn-ghost home-action" onClick={() => void onImport()} disabled={importing}>
+              <button
+                type="button"
+                className="btn btn-ghost home-action"
+                onClick={() => void onImport()}
+                disabled={importing}
+                title="支持一次选择多个视频，每个视频会生成一个独立工程"
+              >
                 <Upload size={16} />
-                {importing ? "正在导入…" : "导入视频"}
+                {importing
+                  ? importProgress && importProgress.total > 1
+                    ? `正在导入 ${Math.min(importProgress.done + 1, importProgress.total)}/${importProgress.total}…`
+                    : "正在导入…"
+                  : "导入视频 · 可多选"}
               </button>
               <button type="button" className="btn btn-primary home-action" onClick={goRecord}>
                 <Video size={16} />
@@ -250,14 +286,14 @@ export function HomeView() {
                 </div>
                 <div>
                   <h3>还没有项目，星幕已经准备好了</h3>
-                  <p>按下「开始录制」，或导入一段已有的屏幕视频，第一段项目就会出现在这里。</p>
+                  <p>按下「开始录制」，或一次选择多个已有视频，批量生成工程后就能直接开剪。</p>
                 </div>
                 <div className="empty-actions">
                   <button type="button" className="btn btn-primary" onClick={goRecord}>
                     <Video size={15} /> 新建录制
                   </button>
                   <button type="button" className="btn btn-ghost" onClick={() => void onImport()}>
-                    <Upload size={15} /> 导入视频
+                    <Upload size={15} /> 导入视频 · 可多选
                   </button>
                 </div>
               </div>
