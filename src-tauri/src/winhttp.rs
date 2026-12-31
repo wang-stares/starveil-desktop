@@ -44,6 +44,17 @@ impl Drop for Handles {
     }
 }
 
+/// WinHTTP 在连接突变时 message() 可能为空，补一句可读的说明，避免错误提示只有冒号。
+fn net_error(prefix: &str, err: &windows::core::Error) -> String {
+    let message = err.message();
+    let detail = message.trim();
+    if detail.is_empty() {
+        format!("{prefix}（连接中断或网络波动）")
+    } else {
+        format!("{prefix}：{detail}")
+    }
+}
+
 /// 已完成响应头接收的 HTTP 响应；句柄在 Drop 时自动关闭。
 pub struct Response {
     handles: Handles,
@@ -98,7 +109,7 @@ impl Response {
     pub fn read_chunk(&self, buf: &mut [u8]) -> Result<usize, String> {
         let mut available: u32 = 0;
         unsafe { WinHttpQueryDataAvailable(self.handles.request, &mut available) }
-            .map_err(|e| format!("读取网络数据失败：{}", e.message()))?;
+            .map_err(|e| net_error("读取网络数据失败", &e))?;
         if available == 0 {
             return Ok(0);
         }
@@ -112,7 +123,7 @@ impl Response {
                 &mut read,
             )
         }
-        .map_err(|e| format!("读取网络数据失败：{}", e.message()))?;
+        .map_err(|e| net_error("读取网络数据失败", &e))?;
         Ok(read as usize)
     }
 

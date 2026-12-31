@@ -31,9 +31,11 @@ const READ_TIMEOUT_MS: u32 = 8_000;
 const SLOW_WINDOW_MS: u64 = 6_000;
 const SLOW_MIN_BYTES: u64 = 128 * 1024;
 const MAX_FAILURES_PER_SOURCE: u32 = 2;
-/// 并行分段下载：每块 512 KiB，最多 8 条连接一起拉，按块记录完成位图用于断点续传。
-const PARALLEL_BLOCK_BYTES: u64 = 512 * 1024;
+/// 并行分段下载：每块 256 KiB，最多 8 条连接一起拉，按块记录完成位图用于断点续传。
+/// 块越小，线路抖动时丢掉的未完成数据越少，也能让重试更快接上。
+const PARALLEL_BLOCK_BYTES: u64 = 256 * 1024;
 const PARALLEL_WORKERS: usize = 8;
+const PARALLEL_BLOCK_ROUNDS: u32 = 5;
 const PROBE_BYTES: u64 = 128 * 1024;
 const PROBE_MAX_MS: u64 = 4_500;
 
@@ -945,6 +947,11 @@ fn parallel_block_span(index: usize, total: u64, block: u64) -> (u64, u64) {
     (start, end)
 }
 
+/// 分块失败后的退避时间：0.25s 起步逐轮翻倍，最多 2s，给瞬时断网一点恢复时间。
+fn parallel_retry_backoff_ms(round: u32) -> u64 {
+    (250u64.saturating_mul(1u64 << round.min(4))).min(2_000)
+}
+
 /// 旧版 `.part` 是连续追加写的，没有位图：把已完整写好的整块标成完成，零头重新下载。
 fn legacy_completed_blocks(part_len: u64, total: u64, block: u64) -> Vec<bool> {
     let count = parallel_block_count(total, block);
@@ -1118,9 +1125,11 @@ fn download_parallel(
         let mut f = File::open(&mask_path).map_err(|e| format!("无法读取下载进度：{e}"))?;
         f.read_exact(&mut raw).map_err(|e| format!("无法读取下载进度：{e}"))?;
         raw.into_iter().map(|b| b != 0).collect::<Vec<bool>>()
-    } else if !mask_exists && part_len <= total {
+    } else if !mask_exists && part_len < total {
         legacy_completed_blocks(part_len, total, PARALLEL_BLOCK_BYTES)
     } else {
+        // 没有可信位图（或旧 `.part` 已被预分配成完整大小）时保守地全部重新下载，
+        // 避免把占位空块误判成已完成，最后校验失败整包重来。
         vec![false; block_count]
     };
 
@@ -1234,27 +1243,31 @@ fn download_parallel(
                     let (start, end) = parallel_block_span(block_index, total, PARALLEL_BLOCK_BYTES);
                     let mut block_ok = false;
                     let mut last_error = String::new();
-                    // 连续失败两次的线路暂时跳过；全部都不行时再全部重试。
-                    let alive: Vec<usize> = order_ref
-                        .iter()
-                        .copied()
-                        .filter(|si| failures_ref[*si].load(AtomicOrdering::SeqCst) < 2)
-                        .collect();
-                    let base_order: &[usize] = if alive.is_empty() { order_ref.as_slice() } else { alive.as_slice() };
-                    let rotated: Vec<usize> = if base_order.is_empty() {
-                        Vec::new()
-                    } else {
-                        let start_i = worker_id % base_order.len();
-                        (0..base_order.len()).map(|k| base_order[(start_i + k) % base_order.len()]).collect()
-                    };
-                    'attempts: for round in 0..2 {
-                        let mut local_order = rotated.clone();
-                        if round > 0 {
-                            // 第二轮从当前表现最好的线路开始再轮询一遍。
-                            let best = preferred_ref.load(AtomicOrdering::SeqCst);
-                            if let Some(idx) = local_order.iter().position(|s| *s == best) {
-                                local_order.rotate_left(idx);
+                    // 单个分块最多轮询 5 轮：每轮把仍可用的线路都试一遍，
+                    // 中间退避 0.25s → 2s；瞬断几秒后自动续上这一块，不拖累已完成的块。
+                    for round in 0..PARALLEL_BLOCK_ROUNDS {
+                        if cancel.load(AtomicOrdering::SeqCst) || stop_ref.load(AtomicOrdering::SeqCst) {
+                            break;
+                        }
+                        // 连续失败两次的线路暂时跳过；全部线路都在失败时清零计数重新轮询。
+                        let mut local_order: Vec<usize> = order_ref
+                            .iter()
+                            .copied()
+                            .filter(|si| failures_ref[*si].load(AtomicOrdering::SeqCst) < 2)
+                            .collect();
+                        if local_order.is_empty() {
+                            for counter in failures_ref.iter() {
+                                counter.store(0, AtomicOrdering::SeqCst);
                             }
+                            local_order = order_ref.clone();
+                        }
+                        let best = preferred_ref.load(AtomicOrdering::SeqCst);
+                        if let Some(idx) = local_order.iter().position(|s| *s == best) {
+                            local_order.rotate_left(idx);
+                        } else if round == 0 && local_order.len() > 1 {
+                            // 首选线路正被其它连接使用时，从下一条可靠线路开始分担。
+                            let start_i = worker_id % local_order.len();
+                            local_order.rotate_left(start_i);
                         }
                         for si_pos in 0..local_order.len() {
                             if cancel.load(AtomicOrdering::SeqCst) || stop_ref.load(AtomicOrdering::SeqCst) {
@@ -1279,19 +1292,35 @@ fn download_parallel(
                                     }
                                     preferred_ref.store(si, AtomicOrdering::SeqCst);
                                     block_ok = true;
-                                    break 'attempts;
+                                    break;
                                 }
                                 Err(err) => {
                                     if cancel.load(AtomicOrdering::SeqCst) || stop_ref.load(AtomicOrdering::SeqCst) {
-                                        break 'attempts;
+                                        break;
                                     }
                                     failures_ref[si].fetch_add(1, AtomicOrdering::SeqCst);
                                     last_error = format!("{}：{}", source.label, err);
+                                    if preferred_ref.load(AtomicOrdering::SeqCst) == si {
+                                        let next_pref = local_order
+                                            .iter()
+                                            .copied()
+                                            .find(|other| *other != si && failures_ref[*other].load(AtomicOrdering::SeqCst) < 2)
+                                            .unwrap_or(si);
+                                        preferred_ref.store(next_pref, AtomicOrdering::SeqCst);
+                                    }
                                 }
                             }
                         }
-                        if round == 0 {
-                            std::thread::sleep(Duration::from_millis(250));
+                        if block_ok || cancel.load(AtomicOrdering::SeqCst) || stop_ref.load(AtomicOrdering::SeqCst) {
+                            break;
+                        }
+                        let backoff = parallel_retry_backoff_ms(round);
+                        let deadline = Instant::now() + Duration::from_millis(backoff);
+                        while Instant::now() < deadline
+                            && !cancel.load(AtomicOrdering::SeqCst)
+                            && !stop_ref.load(AtomicOrdering::SeqCst)
+                        {
+                            std::thread::sleep(Duration::from_millis(50));
                         }
                     }
                     if !block_ok {
@@ -1299,7 +1328,7 @@ fn download_parallel(
                             let mut slot = failed_ref.lock().unwrap();
                             if slot.is_none() {
                                 *slot = Some(format!(
-                                    "分块下载失败（{last_error}）。已下载的部分会保留，重试可继续。"
+                                    "分块下载连续重试 {PARALLEL_BLOCK_ROUNDS} 轮仍未完成（{last_error}）。已下载的部分会保留，重试可继续。"
                                 ));
                             }
                             stop_ref.store(true, AtomicOrdering::SeqCst);
@@ -1639,6 +1668,11 @@ mod tests {
         assert_eq!(parallel_block_count(513, 512), 2);
         assert_eq!(parallel_block_span(0, 1000, 512), (0, 511));
         assert_eq!(parallel_block_span(1, 1000, 512), (512, 999));
+        assert_eq!(parallel_retry_backoff_ms(0), 250);
+        assert_eq!(parallel_retry_backoff_ms(1), 500);
+        assert_eq!(parallel_retry_backoff_ms(2), 1_000);
+        assert_eq!(parallel_retry_backoff_ms(3), 2_000);
+        assert_eq!(parallel_retry_backoff_ms(9), 2_000);
     }
 
     #[test]
