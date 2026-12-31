@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import {
+  ArrowRight,
   Clock3,
   FolderOpen,
   Pencil,
@@ -58,7 +59,19 @@ function ProjectCard({
   const stops = Math.max(0, project.segments.length - 1);
   const isDemo = project.id === DEMO_PROJECT.id;
   return (
-    <article className="project-card" onClick={onOpen}>
+    <article
+      className="project-card"
+      role="button"
+      tabIndex={0}
+      onClick={onOpen}
+      onKeyDown={(e) => {
+        if (e.target !== e.currentTarget) return;
+        if (e.key === "Enter" || e.key === " ") {
+          e.preventDefault();
+          onOpen();
+        }
+      }}
+    >
       <div className="project-cover">
         {poster ? (
           <img src={poster} alt="" draggable={false} />
@@ -75,37 +88,9 @@ function ProjectCard({
         </div>
         <div className="project-cover-bottom">
           <span className="project-cover-dur mono">{fmtClock(dur)}</span>
-          <div className="project-cover-actions">
-            {!isDemo && (
-              <button
-                type="button"
-                className="cover-del cover-rename"
-                aria-label="重命名项目"
-                title="重命名项目"
-                onClick={(e) => {
-                  e.stopPropagation();
-                  onRename();
-                }}
-              >
-                <Pencil size={14} />
-              </button>
-            )}
-            <button
-              type="button"
-              className="cover-del"
-              aria-label="删除项目"
-              title="删除项目"
-              onClick={(e) => {
-                e.stopPropagation();
-                onDelete();
-              }}
-            >
-              <Trash2 size={14} />
-            </button>
-            <span className="cover-open">
-              <Play size={15} fill="currentColor" />
-            </span>
-          </div>
+          <span className="cover-open">
+            <Play size={15} fill="currentColor" />
+          </span>
         </div>
       </div>
       <div className="project-meta">
@@ -115,6 +100,39 @@ function ProjectCard({
           <span>{fmtDate(project.updatedAt)}</span>
           <span className="dot-sep">·</span>
           <span>{project.clicks.filter((c) => c.enabled).length} 次点击运镜</span>
+        </div>
+        <div className="project-card-foot">
+          <span className="project-open-label">
+            继续剪辑 <ArrowRight size={12} />
+          </span>
+          <div className="project-card-tools">
+            {!isDemo && (
+              <button
+                type="button"
+                className="project-tool"
+                aria-label="重命名项目"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onRename();
+                }}
+                onKeyDown={(e) => e.stopPropagation()}
+              >
+                <Pencil size={11} /> 重命名
+              </button>
+            )}
+            <button
+              type="button"
+              className="project-tool is-danger"
+              aria-label="删除项目"
+              onClick={(e) => {
+                e.stopPropagation();
+                onDelete();
+              }}
+              onKeyDown={(e) => e.stopPropagation()}
+            >
+              <Trash2 size={11} /> 删除
+            </button>
+          </div>
         </div>
       </div>
     </article>
@@ -261,15 +279,17 @@ export function HomeView() {
           </header>
 
           <section className="home-section">
-            <div className="home-list-head">
-              <span className="home-list-title">全部项目</span>
-              {projects.length > 0 && (
-                <span className="section-count">
-                  <FolderOpen size={14} />
-                  共 {projects.length} 个项目
-                </span>
-              )}
-            </div>
+            {loading || projects.length > 0 ? (
+              <div className="home-list-head">
+                <span className="home-list-title">全部项目</span>
+                {projects.length > 0 && (
+                  <span className="section-count">
+                    <FolderOpen size={14} />
+                    共 {projects.length} 个项目
+                  </span>
+                )}
+              </div>
+            ) : null}
 
             {loading ? (
               <div className="project-grid">
@@ -280,21 +300,59 @@ export function HomeView() {
                 ))}
               </div>
             ) : projects.length === 0 ? (
-              <div className="empty-card">
-                <div className="empty-orb">
-                  <BrandMark size={46} />
+              <div className="home-empty">
+                <div className="home-empty-lead">
+                  <span className="home-empty-orb">
+                    <BrandMark size={44} />
+                  </span>
+                  <div>
+                    <h3>还没有项目</h3>
+                    <p>先录一段屏幕，或者直接导入已有视频开始剪辑。</p>
+                  </div>
                 </div>
-                <div>
-                  <h3>还没有项目，星幕已经准备好了</h3>
-                  <p>按下「开始录制」，或一次选择多个已有视频，批量生成工程后就能直接开剪。</p>
+                <div className="home-start-grid">
+                  <button type="button" className="home-start-card is-primary" onClick={goRecord}>
+                    <span className="home-start-icon">
+                      <Video size={20} />
+                    </span>
+                    <div className="home-start-copy">
+                      <strong>录制屏幕或窗口</strong>
+                      <span>点击自动生成推近运镜，支持麦克风、系统声音与最高 240 fps。</span>
+                    </div>
+                    <span className="home-start-go">
+                      开始录制 <ArrowRight size={14} />
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    className="home-start-card"
+                    onClick={() => void onImport()}
+                    disabled={importing}
+                  >
+                    <span className="home-start-icon">
+                      <Upload size={20} />
+                    </span>
+                    <div className="home-start-copy">
+                      <strong>{importing ? "正在导入…" : "导入已有视频"}</strong>
+                      <span>支持一次多选 MP4 / MOV / MKV / WebM 等格式，每个视频生成一个独立工程。</span>
+                    </div>
+                    <span className="home-start-go">
+                      选择视频 <ArrowRight size={14} />
+                    </span>
+                  </button>
                 </div>
-                <div className="empty-actions">
-                  <button type="button" className="btn btn-primary" onClick={goRecord}>
-                    <Video size={15} /> 新建录制
-                  </button>
-                  <button type="button" className="btn btn-ghost" onClick={() => void onImport()}>
-                    <Upload size={15} /> 导入视频 · 可多选
-                  </button>
+                <div className="home-steps">
+                  <span>
+                    <b>01</b> 录制或导入视频
+                  </span>
+                  <i />
+                  <span>
+                    <b>02</b> 自动运镜、精剪与字幕
+                  </span>
+                  <i />
+                  <span>
+                    <b>03</b> 导出 MP4 成片
+                  </span>
                 </div>
               </div>
             ) : (
