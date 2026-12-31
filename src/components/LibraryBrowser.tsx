@@ -28,9 +28,20 @@ interface Props {
   canUseMusic: boolean;
   /** 首页弹窗已有标题时隐藏组件内标题，避免重复。 */
   hideHead?: boolean;
+  /** 音乐面板只展示音频：隐藏视频 / 音乐切换条。 */
+  audioOnly?: boolean;
+  /** 外部导入音乐后递增，触发列表重新读取。 */
+  refreshToken?: number;
 }
 
-export function LibraryBrowser({ kind, onKindChange, canUseMusic, hideHead = false }: Props) {
+export function LibraryBrowser({
+  kind,
+  onKindChange,
+  canUseMusic,
+  hideHead = false,
+  audioOnly = false,
+  refreshToken = 0,
+}: Props) {
   const toast = useApp((s) => s.toast);
   const [items, setItems] = useState<LibraryItem[]>([]);
   const [scan, setScan] = useState<ScanCandidate[] | null>(null);
@@ -51,7 +62,7 @@ export function LibraryBrowser({ kind, onKindChange, canUseMusic, hideHead = fal
     } finally {
       setLoading(false);
     }
-  }, [kind, toast]);
+  }, [kind, toast, refreshToken]);
 
   useEffect(() => {
     void refresh();
@@ -250,26 +261,28 @@ export function LibraryBrowser({ kind, onKindChange, canUseMusic, hideHead = fal
         </div>
       )}
 
-      <div className="lib-kind" role="tablist" aria-label="素材类型">
-        <button
-          type="button"
-          role="tab"
-          aria-selected={kind === "video"}
-          className={kind === "video" ? "is-active" : ""}
-          onClick={() => onKindChange("video")}
-        >
-          <Film size={14} /> 视频素材
-        </button>
-        <button
-          type="button"
-          role="tab"
-          aria-selected={kind === "audio"}
-          className={kind === "audio" ? "is-active" : ""}
-          onClick={() => onKindChange("audio")}
-        >
-          <Music size={14} /> 音乐素材
-        </button>
-      </div>
+      {!audioOnly && (
+        <div className="lib-kind" role="tablist" aria-label="素材类型">
+          <button
+            type="button"
+            role="tab"
+            aria-selected={kind === "video"}
+            className={kind === "video" ? "is-active" : ""}
+            onClick={() => onKindChange("video")}
+          >
+            <Film size={14} /> 视频素材
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={kind === "audio"}
+            className={kind === "audio" ? "is-active" : ""}
+            onClick={() => onKindChange("audio")}
+          >
+            <Music size={14} /> 音乐素材
+          </button>
+        </div>
+      )}
 
       <div className="lib-actions">
         <button type="button" className="btn btn-primary btn-sm" onClick={() => void onScan()} disabled={scanning}>

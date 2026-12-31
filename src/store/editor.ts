@@ -6,7 +6,7 @@ import { buildZoomSessions, clamp, sourceToTimeline, timelineDuration, timelineT
 import { newId } from "../lib/scene";
 import { useApp } from "./app";
 
-export type LeftTab = "media" | "captions" | "motion" | "scenes" | "assistant" | "library";
+export type LeftTab = "media" | "music" | "captions" | "motion" | "scenes" | "assistant" | "library";
 export type InspectorFocus = "canvas" | "motion" | "grade" | "captions" | "clip";
 
 interface EditorState {

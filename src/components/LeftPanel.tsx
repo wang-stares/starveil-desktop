@@ -106,121 +106,6 @@ function MediaPanel() {
         </div>
       )}
 
-      <div className={`music-card ${project.music ? "has-music" : ""}`}>
-        <div className="music-card-head">
-          <div className="music-card-title">
-            <Music size={14} />
-            配乐
-            {project.music && <span className="mini-tag">已添加</span>}
-          </div>
-          <button
-            type="button"
-            className="mini-btn"
-            onClick={() => {
-              useEditor.getState().setLibraryKind("audio");
-              useEditor.getState().setLeftTab("library");
-            }}
-          >
-            <Plus size={12} /> {project.music ? "更换" : "添加音乐"}
-          </button>
-        </div>
-        {project.music ? (
-          <>
-            <div className="music-current">
-              <span className="music-disc">
-                <Music size={15} />
-              </span>
-              <div className="music-current-main">
-                <div className="music-current-name" title={project.music.name}>
-                  {project.music.name}
-                </div>
-                <div className="music-current-sub mono">
-                  {project.music.duration > 0 ? `时长 ${fmtClock(project.music.duration)} · ` : ""}
-                  自动循环{project.audioMute ? " · 原声静音" : ""}
-                </div>
-              </div>
-              <button
-                type="button"
-                className="music-remove"
-                aria-label="移除配乐"
-                title="移除配乐"
-                onClick={() =>
-                  useEditor.getState().mutate((d) => {
-                    d.music = null;
-                  })
-                }
-              >
-                <Trash2 size={13} />
-              </button>
-            </div>
-            <div className="music-volume">
-              <span>配乐音量</span>
-              <input
-                type="range"
-                min={0}
-                max={100}
-                step={1}
-                value={Math.round(project.music.volume)}
-                aria-label="配乐音量"
-                onChange={(e) =>
-                  useEditor.getState().mutate(
-                    (d) => {
-                      if (d.music) d.music.volume = Number(e.target.value);
-                    },
-                    { coalesce: "music-volume" },
-                  )
-                }
-              />
-              <span className="mono music-volume-val">{Math.round(project.music.volume)}%</span>
-            </div>
-            <div className="music-volume">
-              <span>淡入</span>
-              <input
-                type="range"
-                min={0}
-                max={5}
-                step={0.1}
-                value={project.music.fadeIn ?? 0}
-                aria-label="配乐淡入"
-                onChange={(e) =>
-                  useEditor.getState().mutate(
-                    (d) => {
-                      if (d.music) d.music.fadeIn = Number(e.target.value);
-                    },
-                    { coalesce: "music-fade-in" },
-                  )
-                }
-              />
-              <span className="mono music-volume-val">{(project.music.fadeIn ?? 0).toFixed(1)}s</span>
-            </div>
-            <div className="music-volume">
-              <span>淡出</span>
-              <input
-                type="range"
-                min={0}
-                max={5}
-                step={0.1}
-                value={project.music.fadeOut ?? 0}
-                aria-label="配乐淡出"
-                onChange={(e) =>
-                  useEditor.getState().mutate(
-                    (d) => {
-                      if (d.music) d.music.fadeOut = Number(e.target.value);
-                    },
-                    { coalesce: "music-fade-out" },
-                  )
-                }
-              />
-              <span className="mono music-volume-val">{(project.music.fadeOut ?? 0).toFixed(1)}s</span>
-            </div>
-          </>
-        ) : (
-          <div className="music-empty">
-            还没有配乐。点「添加音乐」从素材库选择，或一键扫描本地音乐；入库后每个工程都能复用，导出时自动混入成片。
-          </div>
-        )}
-      </div>
-
       <div className="panel-section-head">
         <div className="panel-section-title">
           <MousePointer2 size={14} />
@@ -943,6 +828,177 @@ function AssistantPanel() {
   );
 }
 
+function MusicPanel() {
+  const project = useEditor((s) => s.project)!;
+  const toast = useApp((s) => s.toast);
+  const [importing, setImporting] = useState(false);
+  const [refreshToken, setRefreshToken] = useState(0);
+
+  const onImportMusic = async () => {
+    if (importing) return;
+    setImporting(true);
+    try {
+      const paths = await api.pickMediaFiles("audio");
+      if (!paths.length) return;
+      let firstTrack: Awaited<ReturnType<typeof api.attachLibraryMusic>> | null = null;
+      let added = 0;
+      let lastError = "";
+      for (const path of paths) {
+        try {
+          const item = await api.addLibraryItem("audio", path);
+          added += 1;
+          if (!firstTrack) {
+            firstTrack = await api.attachLibraryMusic(project.id, item.id);
+          }
+        } catch (err) {
+          lastError = String(err);
+        }
+      }
+      if (firstTrack) {
+        const track = firstTrack;
+        useEditor.getState().mutate((d) => {
+          d.music = track;
+        });
+        toast(`已添加配乐「${track.name}」`, "ok");
+      } else if (lastError) {
+        toast(`添加音乐失败：${lastError}`, "warn");
+      } else if (added === 0) {
+        toast("没有可用的音频文件", "info");
+      }
+      setRefreshToken((n) => n + 1);
+    } catch (err) {
+      toast(`添加音乐失败：${String(err)}`, "warn");
+    } finally {
+      setImporting(false);
+    }
+  };
+
+  return (
+    <div className="panel-scroll">
+      <div className="panel-head">
+        <h3>音乐</h3>
+        <button
+          type="button"
+          className="btn btn-primary btn-sm music-add-btn"
+          onClick={() => void onImportMusic()}
+          disabled={importing}
+        >
+          <Plus size={12} /> {importing ? "导入中…" : project.music ? "更换音乐" : "添加本地音乐"}
+        </button>
+      </div>
+
+      <div className={`music-card ${project.music ? "has-music" : ""}`}>
+        <div className="music-card-head">
+          <div className="music-card-title">
+            <Music size={14} />
+            配乐
+            {project.music && <span className="mini-tag">已添加</span>}
+          </div>
+        </div>
+        {project.music ? (
+          <>
+            <div className="music-current">
+              <span className="music-disc">
+                <Music size={15} />
+              </span>
+              <div className="music-current-main">
+                <div className="music-current-name" title={project.music.name}>
+                  {project.music.name}
+                </div>
+                <div className="music-current-sub mono">
+                  {project.music.duration > 0 ? `时长 ${fmtClock(project.music.duration)} · ` : ""}
+                  自动循环{project.audioMute ? " · 原声静音" : ""}
+                </div>
+              </div>
+              <button
+                type="button"
+                className="music-remove"
+                aria-label="移除配乐"
+                title="移除配乐"
+                onClick={() =>
+                  useEditor.getState().mutate((d) => {
+                    d.music = null;
+                  })
+                }
+              >
+                <Trash2 size={13} />
+              </button>
+            </div>
+            <div className="music-volume">
+              <span>配乐音量</span>
+              <input
+                type="range"
+                min={0}
+                max={100}
+                step={1}
+                value={Math.round(project.music.volume)}
+                aria-label="配乐音量"
+                onChange={(e) =>
+                  useEditor.getState().mutate(
+                    (d) => {
+                      if (d.music) d.music.volume = Number(e.target.value);
+                    },
+                    { coalesce: "music-volume" },
+                  )
+                }
+              />
+              <span className="mono music-volume-val">{Math.round(project.music.volume)}%</span>
+            </div>
+            <div className="music-volume">
+              <span>淡入</span>
+              <input
+                type="range"
+                min={0}
+                max={5}
+                step={0.1}
+                value={project.music.fadeIn ?? 0}
+                aria-label="配乐淡入"
+                onChange={(e) =>
+                  useEditor.getState().mutate(
+                    (d) => {
+                      if (d.music) d.music.fadeIn = Number(e.target.value);
+                    },
+                    { coalesce: "music-fade-in" },
+                  )
+                }
+              />
+              <span className="mono music-volume-val">{(project.music.fadeIn ?? 0).toFixed(1)}s</span>
+            </div>
+            <div className="music-volume">
+              <span>淡出</span>
+              <input
+                type="range"
+                min={0}
+                max={5}
+                step={0.1}
+                value={project.music.fadeOut ?? 0}
+                aria-label="配乐淡出"
+                onChange={(e) =>
+                  useEditor.getState().mutate(
+                    (d) => {
+                      if (d.music) d.music.fadeOut = Number(e.target.value);
+                    },
+                    { coalesce: "music-fade-out" },
+                  )
+                }
+              />
+              <span className="mono music-volume-val">{(project.music.fadeOut ?? 0).toFixed(1)}s</span>
+            </div>
+          </>
+        ) : (
+          <div className="music-empty">
+            还没有配乐。点右上角「添加本地音乐」直接选文件，或从下方音乐素材库挑一首；也可以用「一键扫描本地音乐」批量入库。添加后自动循环并混入导出。
+          </div>
+        )}
+      </div>
+
+      <div className="music-lib-block">
+        <LibraryBrowser kind="audio" onKindChange={() => {}} canUseMusic audioOnly refreshToken={refreshToken} />
+      </div>
+    </div>
+  );
+}
+
 function LibraryPanel() {
   const kind = useEditor((s) => s.libraryKind);
   const setKind = useEditor((s) => s.setLibraryKind);
@@ -961,6 +1017,7 @@ export function LeftPanel() {
       {tab === "captions" && <CaptionsPanel />}
       {tab === "motion" && <MotionPanel />}
       {tab === "scenes" && <ScenesPanel />}
+      {tab === "music" && <MusicPanel />}
       {tab === "assistant" && <AssistantPanel />}
       {tab === "library" && <LibraryPanel />}
     </aside>

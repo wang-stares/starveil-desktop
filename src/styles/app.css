@@ -6818,3 +6818,17 @@ body {
     margin-right: 18px;
   }
 }
+
+/* ---------- 剪辑台「音乐」面板 ---------- */
+.music-add-btn {
+  flex-shrink: 0;
+  height: 30px;
+  padding: 0 12px;
+  border-radius: 999px;
+}
+.music-lib-block {
+  margin-top: 14px;
+}
+.music-lib-block .library-browser {
+  padding-top: 0;
+}
