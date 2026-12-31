@@ -5,8 +5,8 @@ use std::cmp::Ordering;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering as AtomicOrdering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -31,6 +31,11 @@ const READ_TIMEOUT_MS: u32 = 8_000;
 const SLOW_WINDOW_MS: u64 = 6_000;
 const SLOW_MIN_BYTES: u64 = 128 * 1024;
 const MAX_FAILURES_PER_SOURCE: u32 = 2;
+/// 并行分段下载：每块 512 KiB，最多 8 条连接一起拉，按块记录完成位图用于断点续传。
+const PARALLEL_BLOCK_BYTES: u64 = 512 * 1024;
+const PARALLEL_WORKERS: usize = 8;
+const PROBE_BYTES: u64 = 128 * 1024;
+const PROBE_MAX_MS: u64 = 4_500;
 
 /// 内置下载源：GitHub 官方直连 + 实测稳定可用的公共加速线路。
 /// 按顺序尝试；单条线路连接失败、返回网页、过慢或分段不连续时会自动换到下一条，
@@ -776,7 +781,11 @@ fn download_blocking(app: &AppHandle, req: &DownloadRequest, cancel: &AtomicBool
         emit_progress(app, "connecting", None, "正在连接下载线路", offset, total, 0);
     }
 
-    let done_total = download_adaptive(app, req, &part_path, offset, total, cancel)?;
+    let done_total = if total > 0 {
+        download_parallel(app, req, &part_path, total, cancel)?
+    } else {
+        download_adaptive(app, req, &part_path, offset, total, cancel)?
+    };
     let actual_size = fs::metadata(&part_path).map(|m| m.len()).unwrap_or(0);
     let expected_total = if done_total > 0 { done_total } else { total };
     if expected_total > 0 && actual_size != expected_total {
@@ -810,6 +819,7 @@ fn download_blocking(app: &AppHandle, req: &DownloadRequest, cancel: &AtomicBool
         fs::remove_file(&final_path).map_err(|e| format!("无法替换旧安装包：{e}"))?;
     }
     fs::rename(&part_path, &final_path).map_err(|e| format!("无法保存安装包：{e}"))?;
+    let _ = fs::remove_file(mask_path_for(&part_path));
     emit_progress(app, "done", None, "安装包已就绪", actual_size, actual_size, 0);
     Ok(final_path.to_string_lossy().to_string())
 }
@@ -916,6 +926,405 @@ fn download_adaptive(
             }
         }
     }
+}
+
+/* ============================ 并行分段下载 ============================ */
+
+fn parallel_block_count(total: u64, block: u64) -> usize {
+    if total == 0 || block == 0 {
+        0
+    } else {
+        ((total + block - 1) / block) as usize
+    }
+}
+
+/// 第 index 块在文件中的闭区间 `[start, end]`。
+fn parallel_block_span(index: usize, total: u64, block: u64) -> (u64, u64) {
+    let start = index as u64 * block;
+    let end = ((index as u64 + 1) * block).min(total) - 1;
+    (start, end)
+}
+
+/// 旧版 `.part` 是连续追加写的，没有位图：把已完整写好的整块标成完成，零头重新下载。
+fn legacy_completed_blocks(part_len: u64, total: u64, block: u64) -> Vec<bool> {
+    let count = parallel_block_count(total, block);
+    let mut done = vec![false; count];
+    if total > 0 && part_len >= total {
+        done.fill(true);
+        return done;
+    }
+    let full = (part_len.min(total) / block) as usize;
+    for item in done.iter_mut().take(full.min(count)) {
+        *item = true;
+    }
+    done
+}
+
+#[cfg(windows)]
+fn mask_path_for(part_path: &Path) -> PathBuf {
+    let mut os = part_path.as_os_str().to_os_string();
+    os.push(".mask");
+    PathBuf::from(os)
+}
+
+#[cfg(windows)]
+struct BlockLedger {
+    completed: Vec<bool>,
+    mask: File,
+}
+
+/// 并发探测各下载源的首段速度，按从快到慢返回 source 下标；失败的源排在最后兜底。
+#[cfg(windows)]
+fn rank_sources_by_probe(sources: &[UpdateSource], cancel: &AtomicBool) -> Vec<usize> {
+    let scored: Vec<(usize, u64)> = std::thread::scope(|scope| {
+        let handles: Vec<_> = sources
+            .iter()
+            .enumerate()
+            .map(|(i, source)| scope.spawn(move || (i, probe_source_speed(source, cancel))))
+            .collect();
+        handles
+            .into_iter()
+            .filter_map(|h| h.join().ok())
+            .filter_map(|(i, speed)| speed.map(|s| (i, s)))
+            .collect()
+    });
+    let mut scored = scored;
+    scored.sort_by(|a, b| b.1.cmp(&a.1));
+    let mut order: Vec<usize> = scored.into_iter().map(|(i, _)| i).collect();
+    for i in 0..sources.len() {
+        if !order.contains(&i) {
+            order.push(i);
+        }
+    }
+    order
+}
+
+#[cfg(windows)]
+fn probe_source_speed(source: &UpdateSource, cancel: &AtomicBool) -> Option<u64> {
+    let range = format!("bytes=0-{}", PROBE_BYTES - 1);
+    let headers = [("Accept", "*/*"), ("Range", range.as_str())];
+    let resp = winhttp::get(&source.url, &headers, 4_000, 4_000).ok()?;
+    if is_html_content_type(resp.content_type().as_deref()) {
+        return None;
+    }
+    let status = resp.status();
+    if status != 200 && status != 206 {
+        return None;
+    }
+    let started = Instant::now();
+    let mut got: u64 = 0;
+    let mut buf = [0u8; 32 * 1024];
+    while got < PROBE_BYTES {
+        if cancel.load(AtomicOrdering::SeqCst) || started.elapsed() > Duration::from_millis(PROBE_MAX_MS) {
+            break;
+        }
+        let want = ((PROBE_BYTES - got) as usize).min(buf.len());
+        match resp.read_chunk(&mut buf[..want]) {
+            Ok(0) => break,
+            Ok(n) => got += n as u64,
+            Err(_) => break,
+        }
+    }
+    if got < 16 * 1024 {
+        return None;
+    }
+    let secs = started.elapsed().as_secs_f64().max(0.001);
+    Some((got as f64 / secs) as u64)
+}
+
+/// 下载一块 `[start, end]` 并直接写进 `.part` 文件的对应偏移。
+#[cfg(windows)]
+#[allow(clippy::too_many_arguments)]
+fn fetch_block_range(
+    source: &UpdateSource,
+    start: u64,
+    end: u64,
+    expected_total: u64,
+    file: &mut File,
+    cancel: &AtomicBool,
+    stop: &AtomicBool,
+) -> Result<(), String> {
+    let range = format!("bytes={start}-{end}");
+    let headers = [("Accept", "*/*"), ("Range", range.as_str())];
+    let resp = winhttp::get(&source.url, &headers, CONNECT_TIMEOUT_MS, READ_TIMEOUT_MS)
+        .map_err(|e| e.to_string())?;
+    if is_html_content_type(resp.content_type().as_deref()) {
+        return Err("线路返回了网页而不是安装包".into());
+    }
+    match resp.status() {
+        206 => {
+            let raw = resp.content_range().ok_or_else(|| "线路未返回分段范围".to_string())?;
+            let parsed = parse_content_range(&raw).ok_or_else(|| "线路返回的分段范围无效".to_string())?;
+            if parsed.start != start || parsed.end != end {
+                return Err("线路返回的分段范围不一致".into());
+            }
+            if matches!(parsed.total, Some(t) if t != expected_total) {
+                return Err("线路返回的文件大小不一致".into());
+            }
+        }
+        200 => return Err("线路不支持分段下载".into()),
+        status => return Err(format!("HTTP {status}")),
+    }
+    let want_len = end - start + 1;
+    file.seek(SeekFrom::Start(start)).map_err(|e| format!("无法写入安装包：{e}"))?;
+    let mut written: u64 = 0;
+    let mut buf = vec![0u8; 64 * 1024];
+    while written < want_len {
+        if cancel.load(AtomicOrdering::SeqCst) {
+            return Err("已取消下载".into());
+        }
+        if stop.load(AtomicOrdering::SeqCst) {
+            return Err("已停止".into());
+        }
+        let want = ((want_len - written) as usize).min(buf.len());
+        let n = resp.read_chunk(&mut buf[..want]).map_err(|e| e.to_string())?;
+        if n == 0 {
+            return Err("连接提前断开".into());
+        }
+        file.write_all(&buf[..n]).map_err(|e| format!("写入安装包失败：{e}"))?;
+        written += n as u64;
+    }
+    Ok(())
+}
+
+/// 并行分段下载：先并发测速选出最快的线路，再用 8 条连接同时拉不同分块。
+/// 每块完成即写入 `.mask` 位图，取消、断网或进程退出后都能按块续传；
+/// 当前线路失败时只重试这一块并自动切到下一条线路，其它已完成的块不受影响。
+#[cfg(windows)]
+fn download_parallel(
+    app: &AppHandle,
+    req: &DownloadRequest,
+    part_path: &Path,
+    total: u64,
+    cancel: &AtomicBool,
+) -> Result<u64, String> {
+    emit_progress(app, "connecting", None, "正在测试下载线路速度", 0, total, 0);
+    let mut order = rank_sources_by_probe(&req.sources, cancel);
+    if cancel.load(AtomicOrdering::SeqCst) {
+        return Err("已取消下载".into());
+    }
+    if order.is_empty() {
+        order = (0..req.sources.len()).collect();
+    }
+
+    let mask_path = mask_path_for(part_path);
+    let block_count = parallel_block_count(total, PARALLEL_BLOCK_BYTES);
+    let part_len = fs::metadata(part_path).map(|m| m.len()).unwrap_or(0);
+    let mask_len = fs::metadata(&mask_path).map(|m| m.len()).unwrap_or(0) as usize;
+    let mask_exists = mask_path.exists();
+
+    let completed = if mask_exists && mask_len == block_count && part_len == total {
+        let mut raw = vec![0u8; block_count];
+        let mut f = File::open(&mask_path).map_err(|e| format!("无法读取下载进度：{e}"))?;
+        f.read_exact(&mut raw).map_err(|e| format!("无法读取下载进度：{e}"))?;
+        raw.into_iter().map(|b| b != 0).collect::<Vec<bool>>()
+    } else if !mask_exists && part_len <= total {
+        legacy_completed_blocks(part_len, total, PARALLEL_BLOCK_BYTES)
+    } else {
+        vec![false; block_count]
+    };
+
+    let part_file = OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .open(part_path)
+        .map_err(|e| format!("无法写入安装包：{e}"))?;
+    if part_len != total {
+        part_file.set_len(total).map_err(|e| format!("无法写入安装包：{e}"))?;
+    }
+    let mut mask_file = OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .open(&mask_path)
+        .map_err(|e| format!("无法保存下载进度：{e}"))?;
+    let mask_bytes: Vec<u8> = completed.iter().map(|b| if *b { 1 } else { 0 }).collect();
+    mask_file.set_len(0).map_err(|e| format!("无法保存下载进度：{e}"))?;
+    mask_file.seek(SeekFrom::Start(0)).map_err(|e| format!("无法保存下载进度：{e}"))?;
+    mask_file.write_all(&mask_bytes).map_err(|e| format!("无法保存下载进度：{e}"))?;
+    let _ = mask_file.flush();
+
+    let missing: Vec<usize> = completed.iter().enumerate().filter_map(|(i, b)| if *b { None } else { Some(i) }).collect();
+    let initial_done: u64 = completed
+        .iter()
+        .enumerate()
+        .filter(|(_, b)| **b)
+        .map(|(i, _)| {
+            let (start, end) = parallel_block_span(i, total, PARALLEL_BLOCK_BYTES);
+            end - start + 1
+        })
+        .sum();
+    if missing.is_empty() {
+        emit_progress(app, "downloading", None, "安装包下载完成", total, total, 0);
+        return Ok(total);
+    }
+
+    let ledger = Mutex::new(BlockLedger { completed, mask: mask_file });
+    let missing_len = missing.len();
+    let next = AtomicUsize::new(0);
+    let done_bytes = AtomicU64::new(initial_done);
+    let preferred = AtomicUsize::new(order.first().copied().unwrap_or(0));
+    let failed: Mutex<Option<String>> = Mutex::new(None);
+    let stop = AtomicBool::new(false);
+    let source_failures: Vec<AtomicU32> = (0..req.sources.len()).map(|_| AtomicU32::new(0)).collect();
+    let workers = PARALLEL_WORKERS.min(missing_len);
+
+    std::thread::scope(|scope| {
+        let app_ref = app;
+        let sources = &req.sources;
+        let order_ref = &order;
+        let part_path_ref = part_path;
+        let ledger_ref = &ledger;
+        let next_ref = &next;
+        let done_ref = &done_bytes;
+        let preferred_ref = &preferred;
+        let failed_ref = &failed;
+        let stop_ref = &stop;
+        let missing_ref = &missing;
+        let failures_ref = &source_failures;
+
+        scope.spawn(move || {
+            let mut last_bytes = done_ref.load(AtomicOrdering::SeqCst);
+            let mut last_tick = Instant::now();
+            let mut smoothed: f64 = 0.0;
+            loop {
+                std::thread::sleep(Duration::from_millis(200));
+                let now_bytes = done_ref.load(AtomicOrdering::SeqCst).min(total);
+                let now = Instant::now();
+                let dt = now.duration_since(last_tick).as_secs_f64().max(0.001);
+                let delta = now_bytes.saturating_sub(last_bytes);
+                let raw = delta as f64 / dt;
+                smoothed = if smoothed <= 0.0 { raw } else { smoothed * 0.55 + raw * 0.45 };
+                let label = format!("{} · 并行加速", sources[preferred_ref.load(AtomicOrdering::SeqCst)].label);
+                emit_progress(app_ref, "downloading", None, &label, now_bytes, total, smoothed.max(0.0) as u64);
+                last_bytes = now_bytes;
+                last_tick = now;
+                if stop_ref.load(AtomicOrdering::SeqCst)
+                    || cancel.load(AtomicOrdering::SeqCst)
+                    || now_bytes >= total
+                {
+                    break;
+                }
+            }
+        });
+
+        for worker_id in 0..workers {
+            scope.spawn(move || {
+                let mut file = match OpenOptions::new().read(true).write(true).open(part_path_ref) {
+                    Ok(f) => f,
+                    Err(e) => {
+                        let mut slot = failed_ref.lock().unwrap();
+                        if slot.is_none() {
+                            *slot = Some(format!("无法打开安装包：{e}"));
+                        }
+                        stop_ref.store(true, AtomicOrdering::SeqCst);
+                        return;
+                    }
+                };
+                loop {
+                    if cancel.load(AtomicOrdering::SeqCst) || stop_ref.load(AtomicOrdering::SeqCst) {
+                        break;
+                    }
+                    let pos = next_ref.fetch_add(1, AtomicOrdering::SeqCst);
+                    if pos >= missing_ref.len() {
+                        break;
+                    }
+                    let block_index = missing_ref[pos];
+                    let (start, end) = parallel_block_span(block_index, total, PARALLEL_BLOCK_BYTES);
+                    let mut block_ok = false;
+                    let mut last_error = String::new();
+                    // 连续失败两次的线路暂时跳过；全部都不行时再全部重试。
+                    let alive: Vec<usize> = order_ref
+                        .iter()
+                        .copied()
+                        .filter(|si| failures_ref[*si].load(AtomicOrdering::SeqCst) < 2)
+                        .collect();
+                    let base_order: &[usize] = if alive.is_empty() { order_ref.as_slice() } else { alive.as_slice() };
+                    let rotated: Vec<usize> = if base_order.is_empty() {
+                        Vec::new()
+                    } else {
+                        let start_i = worker_id % base_order.len();
+                        (0..base_order.len()).map(|k| base_order[(start_i + k) % base_order.len()]).collect()
+                    };
+                    'attempts: for round in 0..2 {
+                        let mut local_order = rotated.clone();
+                        if round > 0 {
+                            // 第二轮从当前表现最好的线路开始再轮询一遍。
+                            let best = preferred_ref.load(AtomicOrdering::SeqCst);
+                            if let Some(idx) = local_order.iter().position(|s| *s == best) {
+                                local_order.rotate_left(idx);
+                            }
+                        }
+                        for si_pos in 0..local_order.len() {
+                            if cancel.load(AtomicOrdering::SeqCst) || stop_ref.load(AtomicOrdering::SeqCst) {
+                                break;
+                            }
+                            let si = local_order[si_pos];
+                            let source = &sources[si];
+                            match fetch_block_range(source, start, end, total, &mut file, cancel, stop_ref) {
+                                Ok(()) => {
+                                    failures_ref[si].store(0, AtomicOrdering::SeqCst);
+                                    {
+                                        let mut led = ledger_ref.lock().unwrap();
+                                        if !led.completed[block_index] {
+                                            led.completed[block_index] = true;
+                                            if led.mask.seek(SeekFrom::Start(block_index as u64)).is_ok()
+                                                && led.mask.write_all(&[1]).is_ok()
+                                            {
+                                                let _ = led.mask.flush();
+                                            }
+                                            done_ref.fetch_add(end - start + 1, AtomicOrdering::SeqCst);
+                                        }
+                                    }
+                                    preferred_ref.store(si, AtomicOrdering::SeqCst);
+                                    block_ok = true;
+                                    break 'attempts;
+                                }
+                                Err(err) => {
+                                    if cancel.load(AtomicOrdering::SeqCst) || stop_ref.load(AtomicOrdering::SeqCst) {
+                                        break 'attempts;
+                                    }
+                                    failures_ref[si].fetch_add(1, AtomicOrdering::SeqCst);
+                                    last_error = format!("{}：{}", source.label, err);
+                                }
+                            }
+                        }
+                        if round == 0 {
+                            std::thread::sleep(Duration::from_millis(250));
+                        }
+                    }
+                    if !block_ok {
+                        if !cancel.load(AtomicOrdering::SeqCst) && !stop_ref.load(AtomicOrdering::SeqCst) {
+                            let mut slot = failed_ref.lock().unwrap();
+                            if slot.is_none() {
+                                *slot = Some(format!(
+                                    "分块下载失败（{last_error}）。已下载的部分会保留，重试可继续。"
+                                ));
+                            }
+                            stop_ref.store(true, AtomicOrdering::SeqCst);
+                        }
+                        break;
+                    }
+                }
+            });
+        }
+    });
+
+    if cancel.load(AtomicOrdering::SeqCst) {
+        return Err("已取消下载".into());
+    }
+    if let Some(err) = failed.into_inner().unwrap_or(None) {
+        return Err(err);
+    }
+    let done = done_bytes.load(AtomicOrdering::SeqCst);
+    if done < total {
+        return Err(format!(
+            "分块下载未完成（{done}/{total} 字节）。已下载的部分会保留，重试可继续。"
+        ));
+    }
+    emit_progress(app, "downloading", None, "安装包下载完成", total, total, 0);
+    Ok(total)
 }
 
 /// 请求一个 Range 分块并写入 `.part` 文件。
@@ -1223,4 +1632,20 @@ mod tests {
         assert!(!has_pe_magic(b"M"));
     }
 
+    #[test]
+    fn computes_parallel_block_layout() {
+        assert_eq!(parallel_block_count(0, 512), 0);
+        assert_eq!(parallel_block_count(512, 512), 1);
+        assert_eq!(parallel_block_count(513, 512), 2);
+        assert_eq!(parallel_block_span(0, 1000, 512), (0, 511));
+        assert_eq!(parallel_block_span(1, 1000, 512), (512, 999));
+    }
+
+    #[test]
+    fn migrates_legacy_part_to_block_mask() {
+        let done = legacy_completed_blocks(1024 * 1024 + 300, 3 * 1024 * 1024, 512 * 1024);
+        assert_eq!(done, vec![true, true, false, false, false, false]);
+        let full = legacy_completed_blocks(3 * 1024 * 1024, 3 * 1024 * 1024, 512 * 1024);
+        assert!(full.iter().all(|b| *b));
+    }
 }
