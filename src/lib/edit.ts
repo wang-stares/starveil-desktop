@@ -1,5 +1,6 @@
-import type { Caption, Marker, Project, Segment } from "./types";
+import type { Asset, Caption, Marker, Project, Segment } from "./types";
 import { clamp } from "./zoom";
+import { clampAssetIndex, projectAssets, segmentAsset } from "./assets";
 import { DEFAULT_SCENE, DEFAULT_ZOOM, newId } from "./scene";
 import {
   buildTimelineLayout,
@@ -16,17 +17,31 @@ const MIN_SEG = 0.35;
 const MIN_CAP = 0.2;
 
 export function normalizeProject(p: Project): Project {
-  const duration = Math.max(0, p.asset?.duration ?? 0);
-  let segments = Array.isArray(p.segments) && p.segments.length ? p.segments : [defaultSegmentFor(duration)];
+  const rawAssets = Array.isArray(p.assets) && p.assets.length ? p.assets : p.asset ? [p.asset] : [];
+  const assets: Asset[] = rawAssets.filter((a) => a && typeof a.file === "string" && a.file);
+  if (!assets.length && p.asset) assets.push(p.asset);
+  const primary = assets[0] ?? p.asset;
+  const durationOf = (i: number) => Math.max(0, assets[i]?.duration ?? primary?.duration ?? 0);
+  const duration = durationOf(0);
+  let segments = Array.isArray(p.segments) && p.segments.length ? p.segments : [defaultSegmentFor(duration, 0)];
   segments = segments
-    .map((s) => sanitizeSegment(s, duration))
+    .map((s) => {
+      const ai = clampAssetIndex(s.assetIndex ?? 0, assets);
+      return sanitizeSegment({ ...s, assetIndex: ai }, durationOf(ai), assets.length);
+    })
     .filter((s) => s.end - s.start > 0.02);
-  if (!segments.length) segments = [defaultSegmentFor(duration)];
+  if (!segments.length) segments = [defaultSegmentFor(duration, 0)];
   segments = segments.map((s, i) => (i === 0 ? { ...s, transition: defaultTransition("none") } : s));
   const total = timelineDuration({ segments });
   return {
     ...p,
-    clicks: (p.clicks ?? []).map((c) => ({ ...c, enabled: c.enabled !== false })),
+    asset: primary,
+    assets,
+    clicks: (p.clicks ?? []).map((c) => ({
+      ...c,
+      assetIndex: clampAssetIndex(c.assetIndex ?? 0, assets),
+      enabled: c.enabled !== false,
+    })),
     segments,
     captions: (p.captions ?? [])
       .map((c) => {
@@ -64,10 +79,11 @@ export function normalizeProject(p: Project): Project {
   };
 }
 
-function defaultSegmentFor(duration: number): Segment {
+function defaultSegmentFor(duration: number, assetIndex = 0): Segment {
   return sanitizeSegment(
     {
       id: newId("seg"),
+      assetIndex,
       start: 0,
       end: duration,
       speed: 1,
@@ -212,7 +228,8 @@ export function trimSegmentAt(project: Project, segmentId: string, edge: "left" 
   if (edge === "left") {
     newStart = clamp(seg.start + sourceDelta, 0, seg.end - MIN_SEG);
   } else {
-    newEnd = clamp(seg.start + sourceDelta, seg.start + MIN_SEG, project.asset.duration);
+    const assetDur = Math.max(0, segmentAsset(project, seg).duration);
+    newEnd = clamp(seg.start + sourceDelta, seg.start + MIN_SEG, assetDur);
   }
   if (Math.abs(newStart - seg.start) < 1e-6 && Math.abs(newEnd - seg.end) < 1e-6) return project;
   const segments = project.segments.map((s, i) => (i === idx ? { ...s, start: newStart, end: newEnd } : s));

@@ -23,6 +23,7 @@ export function smootherstep(a: number, b: number, x: number) {
 
 export interface ZoomSession {
   id: string;
+  assetIndex: number;
   start: number;
   end: number;
   holdEnd: number;
@@ -32,7 +33,9 @@ export interface ZoomSession {
 /** 把相邻的点击合并成一次「运镜会话」：按住停留时间窗口内继续点击，镜头保持推近并平移焦点。 */
 export function buildZoomSessions(clicks: ClickEvent[], style: ZoomStyle): ZoomSession[] {
   if (!style.enabled || style.mode === "push") return [];
-  const enabled = clicks.filter((c) => c.enabled).sort((a, b) => a.t - b.t);
+  const enabled = clicks
+    .filter((c) => c.enabled)
+    .sort((a, b) => ((a.assetIndex ?? 0) - (b.assetIndex ?? 0)) || (a.t - b.t));
   if (!enabled.length) return [];
   const e = EASING[style.easing] ?? EASING.silky;
   const sessions: ZoomSession[] = [];
@@ -43,6 +46,7 @@ export function buildZoomSessions(clicks: ClickEvent[], style: ZoomStyle): ZoomS
     const last = group[group.length - 1];
     sessions.push({
       id: first.id,
+      assetIndex: first.assetIndex ?? 0,
       start: Math.max(0, first.t),
       end: last.t + style.dwell + e.zoomOut,
       holdEnd: last.t + style.dwell,
@@ -56,7 +60,8 @@ export function buildZoomSessions(clicks: ClickEvent[], style: ZoomStyle): ZoomS
       continue;
     }
     const last = group[group.length - 1];
-    if (c.t - last.t <= style.dwell + e.zoomOut * 0.55) {
+    const sameAsset = (c.assetIndex ?? 0) === (last.assetIndex ?? 0);
+    if (sameAsset && c.t - last.t <= style.dwell + e.zoomOut * 0.55) {
       group.push(c);
     } else {
       flush();
@@ -82,7 +87,8 @@ export function zoomAt(
   clicks: ClickEvent[],
   style: ZoomStyle,
   timelineT: number = t,
-  duration: number = 0
+  duration: number = 0,
+  assetIndex: number = 0
 ): ZoomSample {
   if (!style.enabled) return { z: 1, fx: 0.5, fy: 0.5 };
   if (style.mode === "push") {
@@ -93,7 +99,10 @@ export function zoomAt(
     return { z: 1 + (peak - 1) * k, fx: 0.5, fy: 0.5 };
   }
   const e = EASING[style.easing] ?? EASING.silky;
-  const sessions = buildZoomSessions(clicks, style);
+  const sessions = buildZoomSessions(
+    clicks.filter((c) => (c.assetIndex ?? 0) === assetIndex),
+    style
+  );
   for (const s of sessions) {
     if (t < s.start || t > s.end) continue;
     const zoomIn = smootherstep(s.start, s.start + e.zoomIn, t);

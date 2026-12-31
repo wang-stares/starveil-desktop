@@ -6,6 +6,10 @@ import type { ClickEvent, ZoomStyle } from "../types";
 
 const click = (id: string, t: number, x: number, y: number, enabled = true): ClickEvent => ({ id, t, x, y, button: "left", enabled });
 const style = (patch: Partial<ZoomStyle> = {}): ZoomStyle => ({ ...DEFAULT_ZOOM, enabled: true, ...patch });
+const clickOn = (id: string, assetIndex: number, t: number, x: number, y: number): ClickEvent => ({
+  ...click(id, t, x, y),
+  assetIndex,
+});
 
 describe("buildZoomSessions", () => {
   it("merges nearby clicks and splits far-apart ones", () => {
@@ -116,4 +120,17 @@ describe("push zoom mode", () => {
     const st = style({ mode: "push", scale: 1.12 });
     expect(zoomAt(4, [], st).z).toBe(1);
   });
+
+  it("同名秒数在不同原始素材里互不串扰", () => {
+    const clicks = [clickOn("a", 0, 1, 0.2, 0.2), clickOn("b", 1, 1, 0.8, 0.8)];
+    const sessions = buildZoomSessions(clicks, style());
+    expect(sessions).toHaveLength(2);
+    expect(sessions.map((s) => s.assetIndex)).toEqual([0, 1]);
+    // 源时间都在 1s，但只吃各自素材的点击
+    expect(zoomAt(1, clicks, style(), 1, 10, 0).fx).toBeCloseTo(0.2, 6);
+    expect(zoomAt(1, clicks, style(), 1, 10, 1).fx).toBeCloseTo(0.8, 6);
+    // 素材 2 里没有点击时（例如把素材 1 的点击时间拿来查），不应误用素材 1 的焦点
+    expect(zoomAt(1, clicks.filter((c) => c.assetIndex === 0), style(), 1, 10, 1).z).toBe(1);
+  });
+
 });

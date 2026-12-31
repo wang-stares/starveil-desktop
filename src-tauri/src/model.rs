@@ -72,6 +72,9 @@ pub struct ClickEvent {
     pub button: String,
     #[serde(default = "default_true")]
     pub enabled: bool,
+    /// 所属原始视频素材下标；旧工程缺省为 0。
+    #[serde(default)]
+    pub asset_index: usize,
 }
 
 fn default_speed() -> f64 {
@@ -134,6 +137,9 @@ pub struct ClipTransition {
 #[serde(rename_all = "camelCase")]
 pub struct Segment {
     pub id: String,
+    /// 所属原始视频素材下标；旧工程缺省为 0。
+    #[serde(default)]
+    pub asset_index: usize,
     pub start: f64,
     pub end: f64,
     #[serde(default = "default_speed")]
@@ -154,6 +160,7 @@ impl Default for Segment {
     fn default() -> Self {
         Self {
             id: String::new(),
+            asset_index: 0,
             start: 0.0,
             end: 0.0,
             speed: 1.0,
@@ -312,6 +319,9 @@ impl Default for ZoomStyle {
 #[serde(rename_all = "camelCase")]
 pub struct Asset {
     pub file: String,
+    /// 素材显示名（导入文件名，旧工程可缺省）
+    #[serde(default)]
+    pub name: String,
     #[serde(default)]
     pub width: u32,
     #[serde(default)]
@@ -354,7 +364,11 @@ pub struct Project {
     pub name: String,
     pub created_at: String,
     pub updated_at: String,
+    /// 主素材（兼容旧工程与单素材字段；多素材时与 assets[0] 一致）。
     pub asset: Asset,
+    /// 同一工程内可串联的多段原始视频；旧工程缺省时视为 [asset]。
+    #[serde(default)]
+    pub assets: Vec<Asset>,
     #[serde(default)]
     pub clicks: Vec<ClickEvent>,
     #[serde(default)]
@@ -375,6 +389,31 @@ pub struct Project {
     /// 背景音乐轨；不设置时只使用原声
     #[serde(default)]
     pub music: Option<MusicTrack>,
+}
+
+impl Project {
+    /// 兼容旧工程：assets 为空时退回单素材 asset。
+    pub fn asset_list(&self) -> Vec<Asset> {
+        if self.assets.is_empty() {
+            vec![self.asset.clone()]
+        } else {
+            self.assets.clone()
+        }
+    }
+
+    pub fn asset_at(&self, index: usize) -> Asset {
+        let list = self.asset_list();
+        list.get(index).cloned().unwrap_or_else(|| self.asset.clone())
+    }
+
+    /// 确保 assets 列表与主素材同步（旧工程读取 / 保存前调用）。
+    pub fn normalize_assets(&mut self) {
+        if self.assets.is_empty() {
+            self.assets = vec![self.asset.clone()];
+        } else {
+            self.asset = self.assets[0].clone();
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -493,19 +493,22 @@ pub fn stop_recording(app: &AppHandle, mut session: RecordingSession) -> Result<
     } else {
         session.title.trim().to_string()
     };
+    let asset = Asset {
+        file: "video.mp4".into(),
+        name: title.clone(),
+        width: cw.max(2),
+        height: ch.max(2),
+        duration,
+        fps: session.fps as f64,
+        has_audio,
+    };
     let project = Project {
         id: session.project_id.clone(),
-        name: title,
+        name: title.clone(),
         created_at: now.clone(),
         updated_at: now,
-        asset: Asset {
-            file: "video.mp4".into(),
-            width: cw.max(2),
-            height: ch.max(2),
-            duration,
-            fps: session.fps as f64,
-            has_audio,
-        },
+        asset: asset.clone(),
+        assets: vec![asset],
         clicks,
         segments: vec![Segment {
             id: format!("seg_{}", &uuid::Uuid::new_v4().simple().to_string()[..8]),

@@ -161,4 +161,13 @@ describe("editing clips after speed and transition changes", () => {
     expect(afterDelete.segments.map((s) => s.id)).toEqual(["a", "c"]);
     expect(afterDelete.segments[1].transition.type).toBe("none");
   });
+
+  it("sourceToTimeline 按素材下标筛选，不会把第二条素材的秒数映射到第一条", () => {
+    const segs = [defaultSegment("a", 0, 5, 0), defaultSegment("b", 0, 8, 1)];
+    expect(sourceToTimeline({ segments: segs }, 3, 0)).toBeCloseTo(3, 9);
+    expect(sourceToTimeline({ segments: segs }, 3, 1)).toBeCloseTo(8, 9);
+    expect(sourceToTimeline({ segments: segs }, 6, 0)).toBeNull();
+    expect(timelineToSource(segs, 6)).toMatchObject({ assetIndex: 1, sourceT: 1 });
+  });
+
 });

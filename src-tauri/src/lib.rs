@@ -54,6 +54,7 @@ pub fn run() {
             commands::preview_file,
             commands::ensure_project_preview,
             commands::import_video,
+            commands::add_video_asset,
             commands::import_background_image,
             library::list_library,
             library::scan_local_media,

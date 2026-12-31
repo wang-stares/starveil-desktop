@@ -67,9 +67,13 @@ WGC (windows-capture 2.0.1, 自由线程)
 {
   "id": "prj_ab12cd34ef", "name": "星幕 · 三分钟上手",
   "createdAt": "…", "updatedAt": "…",
-  "asset": { "file": "video.mp4", "width": 1920, "height": 1080, "duration": 42.0, "fps": 30, "hasAudio": true },
-  "clicks":   [{ "id": "clk_…", "t": 2.2, "x": 0.12, "y": 0.3, "button": "left", "enabled": true }],
-  "segments": [{ "id": "seg_…", "start": 0, "end": 42.0 }],     // 时间线顺序 = 源时间拼接顺序
+  "asset": { "file": "video.mp4", "name": "开场", "width": 1920, "height": 1080, "duration": 42.0, "fps": 30, "hasAudio": true },
+  "assets": [                                                     // 同一工程的多条素材；asset 始终等于 assets[0]
+    { "file": "video.mp4", "name": "开场", "width": 1920, "height": 1080, "duration": 42.0, "fps": 30, "hasAudio": true },
+    { "file": "source_2.mp4", "name": "演示", "width": 1920, "height": 1080, "duration": 12.0, "fps": 30, "hasAudio": false }
+  ],
+  "clicks":   [{ "id": "clk_…", "t": 2.2, "x": 0.12, "y": 0.3, "button": "left", "enabled": true, "assetIndex": 0 }],
+  "segments": [{ "id": "seg_…", "start": 0, "end": 42.0, "assetIndex": 0 }],     // 时间线顺序 = 源时间拼接顺序；assetIndex 指向所属素材
   "captions": [{ "id": "cap_…", "start": 1.0, "end": 4.0, "text": "主行", "text2": "Second line" }],
   "markers":  [{ "id": "mrk_…", "t": 12.3, "label": "口误" }],
   "scene":  { "ratio": "16:9", "bgFrom": "#22397D", "bgTo": "#080D1F", "bgAngle": 160,
@@ -79,7 +83,7 @@ WGC (windows-capture 2.0.1, 自由线程)
 }
 ```
 
-- **时间线模型**：`segments` 是一组连续拼接的源区间；时间线时间 `T → 源时间 S` 由 `timelineToSource` 计算。预览播放器按播放头所在片段去 seek 源视频。
+- **时间线模型**：`segments` 是一组连续拼接的源区间；每条片段通过 `assetIndex` 指向 `assets` 中的源素材（缺省 0，旧工程只有 `asset` 时自动归一为一条素材）；时间线时间 `T → 源时间 S` 由 `timelineToSource` 计算。预览播放器按播放头所在片段切换到对应素材源并 seek，导出按素材逐段解码。
   - `edit.ts` 的非破坏编辑会同步平移 / 截断 / 移除受影响的字幕与标记：向内修剪裁掉越界部分，向外扩回先插回空白再顺延，删除区间 / 分割片段同理；每次操作都可整体撤销。
   - 字幕条可按住平移（最短 0.2 s），选中后拖两端手柄改入出点，距播放头 8 px 内自动吸附并显示毫秒提示；整段手势只记一步撤销。
 - **运镜**基于**源时间**触发（点击的 `t` 是源时间），所以切掉口误不会让运镜错位。
@@ -96,6 +100,7 @@ WGC (windows-capture 2.0.1, 自由线程)
 | `save_project` | `{ project }` | `()` |
 | `delete_project` | `{ id }` | `()` |
 | `import_video` | `{ srcPath }` | `Project`（复制到工程目录并探测元数据） |
+| `add_video_asset` | `{ projectId, srcPath }` | `Asset`（追加素材：转码统一到工程画幅与帧率，存为 `source_N.mp4`，不改 `project.json`，由前端追加并保存） |
 | `start_recording` | `{ req: RecordRequest }` | `{ projectId }` |
 | `pause_recording` | `{ paused }` | `()` |
 | `add_recording_marker` | — | `()` |

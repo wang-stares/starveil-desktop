@@ -4,6 +4,7 @@ import { api } from "../lib/tauri";
 import { deleteSegment, splitProjectAt, trimSegmentAt } from "../lib/edit";
 import { buildZoomSessions, clamp, sourceToTimeline, timelineDuration, timelineToSource } from "../lib/zoom";
 import { newId } from "../lib/scene";
+import { segmentAsset } from "../lib/assets";
 import { useApp } from "./app";
 
 export type LeftTab = "media" | "music" | "captions" | "motion" | "scenes" | "assistant" | "library";
@@ -50,7 +51,7 @@ interface EditorState {
   deleteSelection: () => void;
   addCaption: () => void;
   addMarker: () => void;
-  jumpToSource: (sourceT: number) => void;
+  jumpToSource: (sourceT: number, assetIndex?: number) => void;
   bumpRevision: () => void;
 }
 
@@ -240,7 +241,9 @@ export const useEditor = create<EditorState>((set, get) => {
     stepFrame(dir) {
       const p = get().project;
       if (!p) return;
-      const fps = p.asset.fps || 30;
+      const hit = timelineToSource(p.segments, get().t);
+      const asset = hit ? segmentAsset(p, p.segments[hit.index]) : p.asset;
+      const fps = asset.fps || p.asset.fps || 30;
       get().setT(get().t + dir / fps);
       set({ playing: false });
     },
@@ -304,7 +307,7 @@ export const useEditor = create<EditorState>((set, get) => {
         return;
       }
       const hit = timelineToSource(s.project.segments, s.t);
-      const right = hit ? split.segments.find((seg) => Math.abs(seg.start - hit.sourceT) < 1e-4) : null;
+      const right = hit ? split.segments[hit.index + 1] ?? null : null;
       s.mutate((d) => {
         d.segments = split.segments;
       });
@@ -412,10 +415,10 @@ export const useEditor = create<EditorState>((set, get) => {
       set({ leftTab: "media" });
     },
 
-    jumpToSource(sourceT) {
+    jumpToSource(sourceT, assetIndex = 0) {
       const p = get().project;
       if (!p) return;
-      const tt = sourceToTimeline(p, sourceT);
+      const tt = sourceToTimeline(p, sourceT, assetIndex);
       if (tt === null) {
         useApp.getState().toast("这次点击所在的内容已被剪掉", "info");
         return;

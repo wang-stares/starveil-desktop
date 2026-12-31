@@ -13,6 +13,7 @@ import {
 } from "lucide-react";
 import { useApp } from "../store/app";
 import type { Project } from "../lib/types";
+import { appendAssetToProject } from "../lib/assets";
 import { api } from "../lib/tauri";
 import { DEMO_PROJECT } from "../lib/demo";
 import { getPoster } from "../lib/thumbs";
@@ -166,12 +167,21 @@ export function HomeView() {
       if (!paths.length) return;
       setImporting(true);
       setImportProgress({ done: 0, total: paths.length });
-      const imported: Project[] = [];
+      let project: Project | null = null;
+      let importedCount = 0;
       const failed: string[] = [];
       for (let i = 0; i < paths.length; i += 1) {
         setImportProgress({ done: i, total: paths.length });
         try {
-          imported.push(await api.importVideo(paths[i]));
+          if (!project) {
+            project = await api.importVideo(paths[i]);
+            importedCount = 1;
+          } else {
+            const asset = await api.addVideoAsset(project.id, paths[i]);
+            project = appendAssetToProject(project, asset).project;
+            await api.saveProject(project);
+            importedCount += 1;
+          }
         } catch (err) {
           const name = paths[i].split(/[\\/]/).pop() || paths[i];
           failed.push(`${name}：${String(err)}`);
@@ -179,16 +189,19 @@ export function HomeView() {
       }
       setImportProgress({ done: paths.length, total: paths.length });
       await refreshProjects();
-      if (imported.length === 1 && failed.length === 0) {
-        openProject(imported[0]);
+      if (project) {
+        if (failed.length > 0) {
+          toast(
+            `已导入 ${importedCount} 个视频到同一工程，${failed.length} 个失败：${failed[0]}`,
+            "warn",
+          );
+        } else if (importedCount > 1) {
+          toast(`已导入 ${importedCount} 个视频，已按选择顺序接在同一时间线上`, "ok");
+        }
+        openProject(project);
         return;
       }
-      if (imported.length > 0) {
-        toast(
-          `已导入 ${imported.length} 个视频，每个视频生成一个独立工程${failed.length ? `；${failed.length} 个失败` : ""}`,
-          failed.length ? "warn" : "ok",
-        );
-      } else if (failed.length > 0) {
+      if (failed.length > 0) {
         toast(`导入失败：${failed[0]}`, "warn");
       }
     } catch (err) {
@@ -250,7 +263,7 @@ export function HomeView() {
                 className="btn btn-ghost home-action"
                 onClick={() => void onImport()}
                 disabled={importing}
-                title="支持一次选择多个视频，每个视频会生成一个独立工程"
+                title="支持一次选择多个视频，按选择顺序接入同一时间线"
               >
                 <Upload size={16} />
                 {importing
@@ -334,7 +347,7 @@ export function HomeView() {
                     </span>
                     <div className="home-start-copy">
                       <strong>{importing ? "正在导入…" : "导入已有视频"}</strong>
-                      <span>支持一次多选 MP4 / MOV / MKV / WebM 等格式，每个视频生成一个独立工程。</span>
+                      <span>支持一次多选 MP4 / MOV / MKV / WebM 等格式，新视频会按顺序接在同一条时间线上。</span>
                     </div>
                     <span className="home-start-go">
                       选择视频 <ArrowRight size={14} />

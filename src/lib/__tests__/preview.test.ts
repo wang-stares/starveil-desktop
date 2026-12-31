@@ -5,6 +5,23 @@ import type { Project } from "../types";
 
 class FakeDeck implements PreviewDeck {
   private _ct = 0;
+  private _src = "";
+  private _srcAttr = "";
+
+  get src() {
+    return this._src;
+  }
+  set src(v: string) {
+    this._src = v;
+    this._srcAttr = v;
+    // 模拟真实视频元素换源：元数据需要重新加载
+    this.readyState = 0;
+    this.seeking = false;
+    this.ended = false;
+  }
+  getAttribute(name: string) {
+    return name === "src" ? this._srcAttr : null;
+  }
   paused = true;
   ended = false;
   readyState = 4;
@@ -89,7 +106,7 @@ function makeProject(segments = [defaultSegment("s1", 0, 6)]): Project {
   } as Project;
 }
 
-function harness(project: Project, t = 0) {
+function harness(project: Project, t = 0, urls?: Record<number, string>) {
   const a = new FakeDeck();
   const b = new FakeDeck();
   const times: number[] = [];
@@ -103,6 +120,7 @@ function harness(project: Project, t = 0) {
   engine.bind([a, b]);
   const params = (over: Partial<PreviewParams> = {}): PreviewParams => ({
     project,
+    assetUrls: urls,
     t,
     speed: 1,
     muted: false,
@@ -298,4 +316,58 @@ describe("timelineSignature", () => {
     expect(timelineSignature(p1)).not.toBe(timelineSignature(p2));
     expect(timelineSignature(p1)).toBe(timelineSignature(p3));
   });
+
+  it("多素材工程：切到第二条素材时给播放器换源并按各自素材时间定位", () => {
+    const first = defaultSegment("s1", 0, 4, 0);
+    const second = defaultSegment("s2", 0, 3, 1);
+    const project = makeProject([first, second]);
+    project.assets = [
+      project.asset,
+      { file: "b.mp4", width: 1920, height: 1080, duration: 3, fps: 30, hasAudio: true },
+    ];
+    const urls = { 0: "http://local/a.mp4", 1: "http://local/b.mp4" };
+    const h = harness(project, 0, urls);
+    h.engine.start(h.params({ t: 5 }), 1000);
+    // 播放头在第二段（成片 5s → 成片 4s 处切段，源 1s）
+    expect(h.a.getAttribute("src")).toBe("http://local/b.mp4");
+    expect(h.a.readyState).toBe(0);
+    // 元数据载入后自动 seek 到源 1s 并起播
+    h.a.readyState = 4;
+    h.run(12);
+    expect(h.a.paused).toBe(false);
+    expect(h.a.currentTime).toBeGreaterThan(1.0);
+    expect(h.a.currentTime).toBeLessThan(1.8);
+    expect(h.b.getAttribute("src")).toBe("");
+
+    // 回到第一段应换回 a.mp4，而不是复用 b.mp4 的源时间
+    h.engine.setPausedView(h.params({ t: 1 }), 2000);
+    expect(h.a.getAttribute("src")).toBe("http://local/a.mp4");
+    expect(h.a.readyState).toBe(0);
+  });
+
+  it("多素材相邻片段硬切：备用轨提前换到下一素材并在切点交接", () => {
+    const project = makeProject([
+      defaultSegment("s1", 0, 2, 0),
+      defaultSegment("s2", 0, 2, 1),
+    ]);
+    project.assets = [
+      project.asset,
+      { file: "b.mp4", width: 1920, height: 1080, duration: 2, fps: 30, hasAudio: true },
+    ];
+    const urls = { 0: "http://local/a.mp4", 1: "http://local/b.mp4" };
+    const h = harness(project, 0, urls);
+    h.engine.start(h.params({ t: 1.2 }), 1000);
+    h.a.readyState = 4;
+    const p = h.params();
+    // 先让主轨起播并靠近切点，备用轨开始预载并换到素材 B
+    h.run(8, 1 / 30, p);
+    expect(h.a.paused).toBe(false);
+    expect(h.b.getAttribute("src")).toBe("http://local/b.mp4");
+    // 模拟 B 的元数据到达，继续跨过 2s 切点
+    h.b.readyState = 4;
+    h.run(35, 1 / 30, p);
+    expect(h.b.currentTime).toBeGreaterThan(0.2);
+    expect(h.a.paused).toBe(true);
+  });
+
 });

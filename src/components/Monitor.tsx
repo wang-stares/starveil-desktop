@@ -14,6 +14,7 @@ import {
 } from "lucide-react";
 import { useEditor } from "../store/editor";
 import { useMedia } from "../store/media";
+import { projectAssets } from "../lib/assets";
 import { api } from "../lib/tauri";
 import { renderStage } from "../lib/compose";
 import { computeLayout, newId, ratioInfo } from "../lib/scene";
@@ -46,7 +47,10 @@ function musicGain(music: Project["music"], t: number, total: number): number {
 
 export function Monitor() {
   const project = useEditor((s) => s.project)!;
-  const url = useMedia((s) => s.url);
+  const urls = useMedia((s) => s.urls);
+  const assetList = projectAssets(project);
+  const assetsSig = assetList.map((a) => `${a.file}:${a.duration.toFixed(3)}`).join("|");
+  const hasUrls = assetList.length > 0 && assetList.every((_, i) => !!urls[i]);
   const t = useEditor((s) => s.t);
   const playing = useEditor((s) => s.playing);
   const speed = useEditor((s) => s.speed);
@@ -110,6 +114,7 @@ export function Monitor() {
     if (!st.project) return null;
     return {
       project: st.project,
+      assetUrls: useMedia.getState().urls,
       t: st.t,
       speed: st.speed,
       muted: mutedRef.current,
@@ -127,13 +132,13 @@ export function Monitor() {
     return () => engine.unbind();
   }, []);
 
-  // 载入兼容预览 URL 与缩略图
+  // 载入各原始素材的兼容预览 URL 与缩略图
   useEffect(() => {
     let alive = true;
     const engine = engineRef.current!;
     engine.reset();
     hasFrame.current = false;
-    // 切工程时先把画布清掉，避免短暂残留上一个工程的最后一帧。
+    // 切工程 / 新增素材时先把画布清掉，避免短暂残留上一帧。
     const cv = canvasRef.current;
     if (cv) {
       const ctx = cv.getContext("2d");
@@ -147,34 +152,39 @@ export function Monitor() {
     setWaiting(false);
     waitingRef.current = false;
     void (async () => {
-      let file: string | null = null;
+      let prepError: string | null = null;
       try {
-        const prep = await api.ensureProjectPreview(project.id);
-        if (!alive) return;
-        file = prep.file;
+        await api.ensureProjectPreview(project.id);
       } catch (err) {
-        // 预览预处理失败时仍尝试直接加载原视频；若播放也失败，错误面板会带上原因
-        prepErrorRef.current = String(err);
+        // 主素材预览预处理失败时仍尝试直接加载原视频；若播放也失败，错误面板会带上原因
+        prepError = String(err);
       }
       if (!alive) return;
+      prepErrorRef.current = prepError;
       setPhase("loading");
       try {
-        const u = file
-          ? await api.projectPreviewUrl(project.id, file)
-          : await api.projectVideoUrl(project);
+        const assetsNow = projectAssets(project);
+        const nextUrls: Record<number, string> = {};
+        for (let i = 0; i < assetsNow.length; i += 1) {
+          nextUrls[i] = await api.projectVideoUrl(project, i);
+        }
         if (!alive) return;
-        useMedia.getState().setUrl(u);
-        const cached = getCachedThumbs(u, project.asset.duration, 12);
-        if (cached) {
-          useMedia.getState().setThumbs(cached);
-        } else {
-          void generateThumbs(u, project.asset.duration, 12)
-            .then((thumbs) => {
-              if (alive) useMedia.getState().setThumbs(thumbs);
-            })
-            .catch(() => {
-              /* 缩略图失败不影响预览 */
-            });
+        useMedia.getState().setUrls(nextUrls);
+        for (let i = 0; i < assetsNow.length; i += 1) {
+          const u = nextUrls[i];
+          const dur = Math.max(0.1, assetsNow[i].duration);
+          const cached = getCachedThumbs(u, dur, 12);
+          if (cached) {
+            useMedia.getState().setThumbs(i, cached);
+          } else {
+            void generateThumbs(u, dur, 12)
+              .then((thumbs) => {
+                if (alive && useMedia.getState().projectId === project.id) useMedia.getState().setThumbs(i, thumbs);
+              })
+              .catch(() => {
+                /* 缩略图失败不影响预览 */
+              });
+          }
         }
       } catch (err) {
         if (!alive) return;
@@ -185,7 +195,7 @@ export function Monitor() {
     return () => {
       alive = false;
     };
-  }, [project.id, project.asset.file, project.asset.duration, retryTick]);
+  }, [project.id, assetsSig, retryTick]);
 
   // 自定义背景图片：从工程目录加载，加载完成后重绘预览
   useEffect(() => {
@@ -238,12 +248,12 @@ export function Monitor() {
   const isError = phase === "error";
   useEffect(() => {
     const engine = engineRef.current!;
-    if (!url || isError) return;
+    if (!hasUrls || isError) return;
     const params = currentParamsRef.current();
     if (!params) return;
     if (playing) engine.start(params);
     else engine.setPausedView(params);
-  }, [playing, url, isError]);
+  }, [playing, hasUrls, urls, isError]);
 
   useEffect(() => {
     const m = musicRef.current;
@@ -261,7 +271,7 @@ export function Monitor() {
     }
     m.playbackRate = st.speed;
     void m.play().catch(() => {});
-  }, [playing, musicUrl, url]);
+  }, [playing, musicUrl, hasUrls, urls]);
 
   // 预览音量 / 配乐音量 / 预览倍速变化时即时生效
   useEffect(() => {
@@ -360,7 +370,7 @@ export function Monitor() {
 
       const engine = engineRef.current!;
       engine.tick(
-        { project: p, t: st.t, speed: st.speed, muted, volume, loop },
+        { project: p, assetUrls: useMedia.getState().urls, t: st.t, speed: st.speed, muted, volume, loop },
         now
       );
 
@@ -393,13 +403,13 @@ export function Monitor() {
         }
       }
 
-      const waitingNow = !!url && !isError && (engine.isBuffering() || engine.hasPendingSeek()) && (nowSt.playing || engine.hasPendingSeek());
+      const waitingNow = hasUrls && !isError && (engine.isBuffering() || engine.hasPendingSeek()) && (nowSt.playing || engine.hasPendingSeek());
       if (waitingRef.current !== waitingNow) {
         waitingRef.current = waitingNow;
         setWaiting(waitingNow);
       }
 
-      if (!url || isError) return;
+      if (!hasUrls || isError) return;
       const roles = engine.getRoles();
       const els: [HTMLVideoElement | null, HTMLVideoElement | null] = [videoRef.current, altVideoRef.current];
       const leadEl = els[roles.leadDeck];
@@ -429,7 +439,7 @@ export function Monitor() {
     };
     raf = requestAnimationFrame(loopFn);
     return () => cancelAnimationFrame(raf);
-  }, [size.w, size.h, loop, bgImage, volume, muted, musicUrl, url, isError, phase]);
+  }, [size.w, size.h, loop, bgImage, volume, muted, musicUrl, hasUrls, urls, isError, phase]);
 
   /** 拾取焦点模式：在画面上点一下，按当前取景换算回源坐标，在当前时刻落一个聚焦点。 */
   const pickFocus = (e: React.MouseEvent<HTMLCanvasElement>) => {
@@ -453,14 +463,14 @@ export function Monitor() {
       toast("请点在画面内容区域内，圆角外的留白不算", "info");
       return;
     }
-    const sample = zoomAt(hit.sourceT, p.clicks, p.zoom, st.t, timelineDuration(p));
+    const hitAsset = hit.assetIndex ?? p.segments[hit.index]?.assetIndex ?? 0;
+    const sample = zoomAt(hit.sourceT, p.clicks, p.zoom, st.t, timelineDuration(p), hitAsset);
     const vis = visibleRect(sample);
     const sx = clamp(vis.x + nx * vis.w, 0, 1);
     const sy = clamp(vis.y + ny * vis.h, 0, 1);
     st.setPlaying(false);
     st.mutate((d) => {
-      d.clicks.push({ id: newId("clk"), t: hit.sourceT, x: sx, y: sy, button: "left", enabled: true });
-      d.clicks.sort((a, b) => a.t - b.t);
+      d.clicks.push({ id: newId("clk"), assetIndex: hitAsset, t: hit.sourceT, x: sx, y: sy, button: "left", enabled: true });
     });
     toast(
       p.zoom.enabled
@@ -643,7 +653,7 @@ export function Monitor() {
         {project.clicks
           .filter((c) => c.enabled)
           .map((c) => {
-            const tl = sourceToTimeline(project, c.t);
+            const tl = sourceToTimeline(project, c.t, c.assetIndex ?? 0);
             if (tl === null) return null;
             return <span key={c.id} className="scrub-tick" style={{ left: `${(tl / Math.max(total, 0.01)) * 100}%` }} />;
           })}
@@ -652,7 +662,6 @@ export function Monitor() {
       <audio ref={musicRef} src={musicUrl ?? undefined} className="hidden-media" preload="auto" />
       <video
         ref={videoRef}
-        src={url ?? undefined}
         className="hidden-media"
         playsInline
         preload="auto"
@@ -663,10 +672,10 @@ export function Monitor() {
       />
       <video
         ref={altVideoRef}
-        src={url ?? undefined}
         className="hidden-media"
         playsInline
         preload="auto"
+        onLoadedMetadata={() => useEditor.getState().bumpRevision()}
         onLoadedData={onVideoReady}
         onSeeked={() => useEditor.getState().bumpRevision()}
         onError={onVideoError}

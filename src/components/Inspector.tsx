@@ -24,6 +24,7 @@ import { buildZoomSessions, sourceToTimeline, timelineDuration } from "../lib/zo
 import { fmtTimecode } from "../lib/format";
 import { api } from "../lib/tauri";
 import { useApp } from "../store/app";
+import { assetHasAudio, segmentAsset } from "../lib/assets";
 import { Segmented, Slider, Toggle } from "./ui";
 import { ColorPickerDialog } from "./ColorPickerDialog";
 import type { ClipAnimationType, FrameStyle, Ratio, Segment, TransitionType } from "../lib/types";
@@ -248,7 +249,7 @@ function CanvasSection() {
             label="静音原声"
           />
         </div>
-        {project.asset.hasAudio && !project.audioMute && (
+        {assetHasAudio(project) && !project.audioMute && (
           <Slider
             label="原声音量"
             value={Math.round(project.originalVolume ?? 100)}
@@ -380,7 +381,7 @@ function MotionSection() {
                 type="button"
                 className="btn btn-ghost btn-sm"
                 onClick={() => {
-                  const tl = sourceToTimeline(project, selectedSession.start);
+                  const tl = sourceToTimeline(project, selectedSession.start, selectedSession.assetIndex ?? 0);
                   if (tl !== null) {
                     useEditor.getState().setPlaying(false);
                     useEditor.getState().setT(tl + 0.06, false);
@@ -718,7 +719,8 @@ function ClipSection() {
     );
   };
 
-  const sourceAspect = project.asset.width / Math.max(1, project.asset.height);
+  const segAsset = segmentAsset(project, seg);
+  const sourceAspect = segAsset.width / Math.max(1, segAsset.height);
   const crop = sanitizeCrop(seg.crop);
   const hasSlackX = 1 - crop.w > 0.01;
   const hasSlackY = 1 - crop.h > 0.01;

@@ -5,6 +5,7 @@ import { useApp } from "../store/app";
 import { api } from "../lib/tauri";
 import { estimateSize, fmtBytes, fmtClock, fmtTimecode, safeFileName } from "../lib/format";
 import { timelineDuration } from "../lib/zoom";
+import { assetHasAudio } from "../lib/assets";
 import { ratioInfo } from "../lib/scene";
 import type { ExportOptions } from "../lib/types";
 import { FpsPicker, Modal, ModalHeader, Segmented } from "./ui";
@@ -41,7 +42,7 @@ function fmtWait(sec: number) {
 
 export function ExportDialog({ open, onClose }: { open: boolean; onClose: () => void }) {
   const project = useEditor((s) => s.project)!;
-  const audioReady = (project.asset.hasAudio && !project.audioMute) || !!project.music;
+  const audioReady = (assetHasAudio(project) && !project.audioMute) || !!project.music;
   const toast = useApp((s) => s.toast);
   const [format, setFormat] = useState<"mp4" | "m4a">("mp4");
   const [codec, setCodec] = useState<"h264" | "hevc">("h264");
@@ -246,7 +247,7 @@ export function ExportDialog({ open, onClose }: { open: boolean; onClose: () => 
                     {!audioReady
                       ? "没有可用音轨 · 不可导出"
                       : project.music
-                        ? project.audioMute || !project.asset.hasAudio
+                        ? project.audioMute || !assetHasAudio(project)
                           ? "原声静音 · 仅导出配乐"
                           : "原声 + 配乐混音 · AAC 192 kbps"
                         : "AAC 192 kbps · 保留剪辑"}

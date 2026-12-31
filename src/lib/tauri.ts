@@ -2,6 +2,7 @@ import { invoke, convertFileSrc, isTauri } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { appDataDir } from "@tauri-apps/api/path";
 import type {
+  Asset,
   DownloadUpdateRequest,
   ExportOptions,
   ExportResult,
@@ -19,6 +20,7 @@ import type {
 import { APP_VERSION } from "./version";
 import { DEMO_PROJECT, DEMO_SOURCES } from "./demo";
 import { normalizeProject } from "./edit";
+import { projectAssets } from "./assets";
 import { newId } from "./scene";
 
 export const IS_TAURI = isTauri();
@@ -146,8 +148,33 @@ export const api = {
     return normalizeProject(p);
   },
 
-  async projectVideoUrl(project: Project): Promise<string> {
-    if (!IS_TAURI) return `/demo/${project.asset.file}`;
+  /** 把新视频转码对齐到当前工程画幅 / 帧率后放进工程目录，返回新素材信息（不改 project.json）。 */
+  async addVideoAsset(projectId: string, srcPath: string): Promise<Asset> {
+    if (!IS_TAURI) {
+      const stem = srcPath.split(/[\\/]/).pop()?.replace(/\.[^.]+$/, "") || "导入视频";
+      return {
+        file: "demo.webm",
+        name: stem,
+        width: DEMO_PROJECT.asset.width,
+        height: DEMO_PROJECT.asset.height,
+        duration: 12,
+        fps: DEMO_PROJECT.asset.fps,
+        hasAudio: true,
+      };
+    }
+    const a = await invoke<Asset>("add_video_asset", { projectId, srcPath });
+    return a;
+  },
+
+  async projectVideoUrl(project: Project, assetIndex = 0): Promise<string> {
+    if (!IS_TAURI) {
+      const asset = projectAssets(project)[assetIndex] ?? project.asset;
+      return `/demo/${asset.file}`;
+    }
+    if (assetIndex > 0) {
+      const asset = projectAssets(project)[assetIndex] ?? project.asset;
+      return api.projectPreviewUrl(project.id, asset.file);
+    }
     // 优先用已生成的兼容预览文件（preview.mp4），它比原始素材更适合 WebView 解码与拖动。
     let file = project.asset.file;
     try {

@@ -14,6 +14,8 @@ import { clamp } from "./zoom";
  */
 export interface PreviewDeck {
   currentTime: number;
+  src?: string;
+  getAttribute?: (name: string) => string | null;
   paused: boolean;
   ended: boolean;
   readyState: number;
@@ -28,6 +30,8 @@ export interface PreviewDeck {
 
 export interface PreviewParams {
   project: Project;
+  /** 各原始视频素材的可播放 URL，按 assets 下标存放 */
+  assetUrls?: Record<number, string>;
   t: number;
   speed: number;
   muted: boolean;
@@ -88,6 +92,7 @@ function clipSourceDuration(el: PreviewDeck): number {
  */
 export class PreviewEngine {
   private decks: [PreviewDeck, PreviewDeck] | null = null;
+  private deckAsset: [number, number] = [-1, -1];
   private meta: [DeckMeta | null, DeckMeta | null] = [null, null];
   private wish: [SeekWish | null, SeekWish | null] = [null, null];
   private leadDeck: 0 | 1 = 0;
@@ -130,6 +135,7 @@ export class PreviewEngine {
     this.prevDeck = null;
     this.leadIndex = -1;
     this.prevIndex = -1;
+    this.deckAsset = [-1, -1];
     this.meta = [null, null];
     this.wish = [null, null];
     this.setBuffering(false);
@@ -183,6 +189,7 @@ export class PreviewEngine {
     const other = (1 - ld) as 0 | 1;
     this.leadIndex = lead.index;
     this.setMeta(ld, lead.index, lead.segmentId);
+    this.ensureDeckAsset(ld, params.project.segments[lead.index]?.assetIndex ?? 0, params);
     this.wantSeek(ld, lead.index, lead.segmentId, lead.sourceT);
     this.applyRate(ld, params, lead.span);
     this.setAudio(ld, params, 1, transition ? transition.progress : 1);
@@ -192,6 +199,7 @@ export class PreviewEngine {
       this.prevDeck = pd;
       this.prevIndex = transition.prev.index;
       this.setMeta(pd, transition.prev.index, transition.prev.segmentId);
+      this.ensureDeckAsset(pd, params.project.segments[transition.prev.index]?.assetIndex ?? 0, params);
       this.wantSeek(pd, transition.prev.index, transition.prev.segmentId, transition.prev.sourceT);
       this.applyRate(pd, params, transition.prev.span);
       this.setAudio(pd, params, 1, 1 - transition.progress);
@@ -233,6 +241,7 @@ export class PreviewEngine {
     const other = (1 - ld) as 0 | 1;
     this.leadIndex = lead.index;
     this.setMeta(ld, lead.index, lead.segmentId);
+    this.ensureDeckAsset(ld, params.project.segments[lead.index]?.assetIndex ?? 0, params);
     this.wantSeek(ld, lead.index, lead.segmentId, lead.sourceT);
     this.applyRate(ld, params, lead.span);
     this.setAudio(ld, params, 1, transition ? transition.progress : 1);
@@ -242,6 +251,7 @@ export class PreviewEngine {
       this.prevDeck = other;
       this.prevIndex = transition.prev.index;
       this.setMeta(other, transition.prev.index, transition.prev.segmentId);
+      this.ensureDeckAsset(other, params.project.segments[transition.prev.index]?.assetIndex ?? 0, params);
       this.wantSeek(other, transition.prev.index, transition.prev.segmentId, transition.prev.sourceT);
       this.applyRate(other, params, transition.prev.span);
       this.setAudio(other, params, 1, 1 - transition.progress);
@@ -472,6 +482,7 @@ export class PreviewEngine {
     const nearStart = Math.abs(auxEl.currentTime - nextSeg.start) <= 0.06 || auxEl.readyState < 1;
     if (auxEl.seeking || this.wish[auxDeck] || auxEl.readyState < 2 || !nearStart) {
       if (!auxEl.seeking && !this.wish[auxDeck] && !nearStart) {
+        this.ensureDeckAsset(auxDeck, nextSeg.assetIndex ?? 0, params);
         this.wantSeek(auxDeck, nextSpan.index, nextSeg.id, nextSeg.start);
         this.flushSeeks(now);
       }
@@ -532,6 +543,7 @@ export class PreviewEngine {
     }
     pauseDeck(el);
     this.setMeta(deckIdx, nextSpan.index, nextSeg.id);
+    this.ensureDeckAsset(deckIdx, nextSeg.assetIndex ?? 0, params);
     this.wantSeek(deckIdx, nextSpan.index, nextSeg.id, nextSeg.start);
     this.applyRate(deckIdx, params, nextSpan);
     this.setAudio(deckIdx, params, 1, 0);
@@ -571,6 +583,30 @@ export class PreviewEngine {
 
   private setMeta(deckIdx: 0 | 1, index: number, segId: string) {
     this.meta[deckIdx] = { index, segId };
+  }
+
+  /** 同一路视频元素切到另一条原始素材时换源；同素材则保留已加载的数据直接 seek。 */
+  private ensureDeckAsset(deckIdx: 0 | 1, rawAssetIndex: number, params: PreviewParams) {
+    const el = this.decks?.[deckIdx];
+    if (!el) return;
+    const ai = Math.max(0, Math.floor(rawAssetIndex || 0));
+    if (this.deckAsset[deckIdx] === ai) return;
+    const url = params.assetUrls?.[ai] ?? params.assetUrls?.[0];
+    if (!url) return;
+    this.deckAsset[deckIdx] = ai;
+    try {
+      pauseDeck(el);
+    } catch {
+      /* noop */
+    }
+    if ("src" in el) {
+      try {
+        const current = el.getAttribute?.("src") ?? "";
+        if (current !== url) el.src = url;
+      } catch {
+        /* noop */
+      }
+    }
   }
 
   private flushSeeks(now: number) {
@@ -646,10 +682,12 @@ export class PreviewEngine {
 
 /** 时间线结构（影响源时间映射的字段）签名，用来区分“改了构图”和“动了剪辑”。 */
 export function timelineSignature(project: Project): string {
+  const assets = Array.isArray(project.assets) && project.assets.length ? project.assets : [project.asset];
+  const assetSig = assets.map((a) => `${a.file}:${a.duration.toFixed(3)}`).join(",");
   const segs = project.segments
-    .map((s) => `${s.id}:${s.start.toFixed(4)}-${s.end.toFixed(4)}@${clipSpeed(s)}:${s.transition?.type ?? "none"}:${s.transition?.duration ?? 0}`)
+    .map((s) => `${s.id}:${Math.max(0, Math.floor(s.assetIndex ?? 0))}:${s.start.toFixed(4)}-${s.end.toFixed(4)}@${clipSpeed(s)}:${s.transition?.type ?? "none"}:${s.transition?.duration ?? 0}`)
     .join("|");
-  return `${project.asset.duration.toFixed(3)}|${project.asset.file}|${segs}`;
+  return `${assetSig}|${segs}`;
 }
 
 export function playbackErrorMessage(err: unknown): string {

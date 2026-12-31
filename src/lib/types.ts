@@ -17,6 +17,8 @@ export interface ClickEvent {
   y: number;
   button: "left" | "right" | "middle";
   enabled: boolean;
+  /** 所属原始视频素材下标；旧工程缺省为 0 */
+  assetIndex?: number;
 }
 
 export interface CropRect {
@@ -50,6 +52,8 @@ export interface ClipTransition {
 
 export interface Segment {
   id: string;
+  /** 所属原始视频素材下标（对应 Project.assets）；旧工程缺省为 0 */
+  assetIndex?: number;
   start: number;
   end: number;
   /** 片段播放速度倍率：0.25–4；默认 1 */
@@ -119,6 +123,8 @@ export interface ZoomStyle {
 
 export interface Asset {
   file: string;
+  /** 素材显示名（导入时的文件名，旧工程可缺省） */
+  name?: string;
   width: number;
   height: number;
   duration: number;
@@ -131,7 +137,10 @@ export interface Project {
   name: string;
   createdAt: string;
   updatedAt: string;
+  /** 主素材（assets[0] 的兼容字段） */
   asset: Asset;
+  /** 同一工程内可串联的多段原始视频；旧工程缺省时视为 [asset] */
+  assets?: Asset[];
   clicks: ClickEvent[];
   segments: Segment[];
   captions: Caption[];

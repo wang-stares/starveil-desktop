@@ -290,13 +290,14 @@ export function newId(prefix = "id") {
 
 export function createProject(partial: Partial<Project> & Pick<Project, "asset">): Project {
   const now = new Date().toISOString();
+  const { asset, assets, ...rest } = partial;
   return {
     id: newId("prj"),
     name: "未命名录制",
     createdAt: now,
     updatedAt: now,
     clicks: [],
-    segments: [defaultSegment(newId("seg"), 0, partial.asset.duration)],
+    segments: [defaultSegment(newId("seg"), 0, asset.duration)],
     captions: [],
     markers: [],
     scene: { ...DEFAULT_SCENE },
@@ -304,6 +305,8 @@ export function createProject(partial: Partial<Project> & Pick<Project, "asset">
     audioMute: false,
     originalVolume: 100,
     music: null,
-    ...partial,
+    ...rest,
+    asset,
+    assets: assets ?? [asset],
   };
 }

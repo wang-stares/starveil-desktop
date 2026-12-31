@@ -17,6 +17,7 @@ import {
 } from "lucide-react";
 import { useEditor } from "../store/editor";
 import { useMedia } from "../store/media";
+import { projectAssets } from "../lib/assets";
 import { buildZoomSessions, clamp, sourceToTimeline, timelineDuration } from "../lib/zoom";
 import { buildTimelineLayout, defaultTransition, TRANSITIONS } from "../lib/timeline";
 import { fmtClock, fmtTimecode } from "../lib/format";
@@ -48,7 +49,8 @@ export function Timeline() {
   const selectedMarkerId = useEditor((s) => s.selectedMarkerId);
   const past = useEditor((s) => s.past.length);
   const future = useEditor((s) => s.future.length);
-  const thumbs = useMedia((s) => s.thumbs);
+  const thumbsByAsset = useMedia((s) => s.thumbsByAsset);
+  const assets = projectAssets(project);
 
   const [zoom, setZoom] = useState(1);
   const [viewW, setViewW] = useState(760);
@@ -437,13 +439,16 @@ export function Timeline() {
               const left = span.start * pps;
               const w = Math.max(18, span.duration * pps);
               const selected = selectedSegmentId === seg.id;
+              const segAssetIndex = Math.max(0, Math.floor(seg.assetIndex ?? 0));
+              const segAsset = assets[segAssetIndex] ?? project.asset;
+              const thumbs = thumbsByAsset[segAssetIndex] ?? [];
               const count = Math.max(1, Math.min(thumbs.length || 1, Math.round(w / 76)));
               const blockThumbs: string[] = [];
               if (thumbs.length) {
                 const srcLen = Math.max(0.001, span.sourceEnd - span.sourceStart);
                 for (let k = 0; k < count; k++) {
                   const srcT = span.sourceStart + ((k + 0.5) / count) * srcLen;
-                  const idx = Math.min(thumbs.length - 1, Math.max(0, Math.floor((srcT / project.asset.duration) * thumbs.length)));
+                  const idx = Math.min(thumbs.length - 1, Math.max(0, Math.floor((srcT / Math.max(0.001, segAsset.duration)) * thumbs.length)));
                   blockThumbs.push(thumbs[idx]);
                 }
               }
@@ -480,6 +485,7 @@ export function Timeline() {
                     <em>{span.duration.toFixed(1)}s</em>
                   </span>
                   <span className="tl-clip-badges">
+                    {assets.length > 1 && <b className="tl-badge tl-asset-badge">素材 {segAssetIndex + 1}</b>}
                     {speedLabel && <b className="tl-badge is-speed">{speedLabel}</b>}
                     {cropped && <b className="tl-badge">裁剪</b>}
                     {hasAnim && <b className="tl-badge">动画</b>}
@@ -538,9 +544,11 @@ export function Timeline() {
 
             {/* 运镜轨 */}
             {sessions.map((s) => {
-              const startTl = sourceToTimeline(project, clamp(s.start, 0, project.asset.duration));
+              const sai = s.assetIndex ?? 0;
+              const sDur = assets[sai]?.duration ?? project.asset.duration;
+              const startTl = sourceToTimeline(project, clamp(s.start, 0, sDur), sai);
               if (startTl === null) return null;
-              const endTlRaw = sourceToTimeline(project, clamp(s.end, 0, project.asset.duration));
+              const endTlRaw = sourceToTimeline(project, clamp(s.end, 0, sDur), sai);
               const endTl = endTlRaw === null ? Math.min(total, startTl + (s.end - s.start)) : endTlRaw;
               const left = startTl * pps;
               const w = Math.max(26, (endTl - startTl) * pps);

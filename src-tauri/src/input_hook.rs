@@ -175,6 +175,7 @@ unsafe extern "system" fn ll_proc(
                             y: ny,
                             button: btn.to_string(),
                             enabled: true,
+                            asset_index: 0,
                         });
                         let count = d.clicks.len();
                         drop(d);

@@ -231,10 +231,12 @@ function drawContentEffects(
   scene: Project["scene"],
   clicks: Project["clicks"],
   srcT: number,
-  vis: { x: number; y: number; w: number; h: number }
+  vis: { x: number; y: number; w: number; h: number },
+  assetIndex = 0
 ) {
   const { x, y, w, h } = layout.content;
-  const spot = (scene.spotlight ?? 0) > 0.5 ? activeSpotlight(srcT, clicks, vis) : null;
+  const assetClicks = clicks.filter((c) => (c.assetIndex ?? 0) === assetIndex);
+  const spot = (scene.spotlight ?? 0) > 0.5 ? activeSpotlight(srcT, assetClicks, vis) : null;
   // 暗角：径向渐变压暗四角，边缘比中心更暗
   if ((scene.vignette ?? 0) > 0.5) {
     const maxA = (scene.vignette / 100) * 0.72;
@@ -306,6 +308,7 @@ function getLayerCanvas(W: number, H: number): HTMLCanvasElement | null {
 
 interface ClipHits {
   index: number;
+  assetIndex: number;
   sourceT: number;
   localOut: number;
 }
@@ -335,6 +338,7 @@ function drawRipples(
   ctx.clip();
   for (const c of project.clicks) {
     if (!c.enabled) continue;
+    if ((c.assetIndex ?? 0) !== hit.assetIndex) continue;
     const dt = hit.sourceT - c.t;
     if (dt < 0 || dt > 0.72) continue;
     const p = clamp(dt / 0.72, 0, 1);
@@ -385,7 +389,7 @@ function drawClipLayer(
   const layout = computeLayout(W, H, project.scene, srcAspect);
   const { x, y, w, h } = layout.content;
   const anim = animationAt(seg, hit.localOut, W, H);
-  const sample = zoomAt(hit.sourceT, project.clicks, project.zoom, timelineT, timelineDuration(project));
+  const sample = zoomAt(hit.sourceT, project.clicks, project.zoom, timelineT, timelineDuration(project), hit.assetIndex ?? seg.assetIndex ?? 0);
   const vis = visibleRect(sample);
   const eff = effectiveSourceRect(seg.crop, vis);
 
@@ -467,7 +471,7 @@ function drawClipLayer(
       ctx.filter = "none";
       /* 视频帧尚未就绪 */
     }
-    drawContentEffects(ctx, layout, project.scene, project.clicks, hit.sourceT, eff);
+    drawContentEffects(ctx, layout, project.scene, project.clicks, hit.sourceT, eff, hit.assetIndex ?? seg.assetIndex ?? 0);
     drawRipples(ctx, layout, project, hit, eff, vx, vy, vw, vh, seg.rotation, rotScale);
   } else {
     ctx.fillStyle = "rgba(255,255,255,0.04)";

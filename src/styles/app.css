@@ -7056,3 +7056,34 @@ body {
     display: none;
   }
 }
+
+/* ============================================================
+   v0.13.0 · 多素材串联导入（编辑器内继续导入）
+   ============================================================ */
+.media-import-card {
+  margin-bottom: 10px;
+  padding: 10px 10px 9px;
+  border-radius: 14px;
+  background: linear-gradient(180deg, rgba(232, 239, 255, 0.86), rgba(243, 246, 252, 0.72));
+  border: 1px solid rgba(46, 107, 255, 0.18);
+}
+.media-import-btn {
+  min-height: 34px;
+  gap: 7px;
+  font-size: 12.5px;
+  font-weight: 650;
+  box-shadow: 0 6px 14px rgba(46, 107, 255, 0.16);
+}
+.media-import-btn:disabled {
+  opacity: 0.78;
+  cursor: default;
+}
+.media-import-hint {
+  margin: 7px 2px 0;
+  font-size: 10.5px;
+  line-height: 1.55;
+  color: #6b7287;
+}
+.tl-badge.tl-asset-badge {
+  background: rgba(36, 84, 199, 0.92);
+}

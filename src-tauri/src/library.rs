@@ -370,19 +370,22 @@ pub async fn create_project_from_library(app: AppHandle, item_id: String) -> Res
             return Err("无法识别该视频的画面信息".into());
         }
         let now = now_iso();
+        let asset = Asset {
+            file: file_name,
+            name: item.name.clone(),
+            width: meta.width,
+            height: meta.height,
+            duration,
+            fps: if meta.fps > 0.5 { meta.fps } else { 30.0 },
+            has_audio: meta.has_audio,
+        };
         let project = Project {
             id: id.clone(),
             name: item.name.clone(),
             created_at: now.clone(),
             updated_at: now,
-            asset: Asset {
-                file: file_name,
-                width: meta.width,
-                height: meta.height,
-                duration,
-                fps: if meta.fps > 0.5 { meta.fps } else { 30.0 },
-                has_audio: meta.has_audio,
-            },
+            asset: asset.clone(),
+            assets: vec![asset],
             clicks: vec![],
             segments: vec![Segment { id: format!("seg_{}", &uuid::Uuid::new_v4().simple().to_string()[..10]), start: 0.0, end: duration, ..Default::default() }],
             captions: vec![],

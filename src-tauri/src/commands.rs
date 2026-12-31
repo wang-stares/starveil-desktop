@@ -66,7 +66,8 @@ pub async fn list_projects(app: AppHandle) -> Result<Vec<Project>, String> {
             for ent in entries.flatten() {
                 let p = ent.path().join("project.json");
                 if let Ok(text) = std::fs::read_to_string(&p) {
-                    if let Ok(proj) = serde_json::from_str::<Project>(&text) {
+                    if let Ok(mut proj) = serde_json::from_str::<Project>(&text) {
+                        proj.normalize_assets();
                         out.push(proj);
                     }
                 }
@@ -85,6 +86,7 @@ pub async fn save_project(app: AppHandle, mut project: Project) -> Result<(), St
         return Err("工程 ID 不合法".into());
     }
     tauri::async_runtime::spawn_blocking(move || {
+        project.normalize_assets();
         project.updated_at = now_iso();
         let dir = projects_root(&app)?.join(&project.id);
         std::fs::create_dir_all(&dir).map_err(|e| format!("无法保存工程: {e}"))?;
@@ -128,7 +130,9 @@ pub struct PreviewPrep {
 
 fn read_project(dir: &std::path::Path) -> Result<Project, String> {
     let text = std::fs::read_to_string(dir.join("project.json")).map_err(|e| format!("无法读取工程文件: {e}"))?;
-    serde_json::from_str::<Project>(&text).map_err(|e| format!("工程文件格式有误: {e}"))
+    let mut project = serde_json::from_str::<Project>(&text).map_err(|e| format!("工程文件格式有误: {e}"))?;
+    project.normalize_assets();
+    Ok(project)
 }
 
 fn has_compat_preview(dir: &std::path::Path) -> bool {
@@ -233,6 +237,110 @@ pub async fn ensure_project_preview(app: AppHandle, project_id: String) -> Resul
     .map_err(|e| format!("准备预览失败: {e}"))?
 }
 
+/// 把新视频转码对齐到当前工程主素材的画幅与帧率，保存为工程目录内的新素材文件，返回素材信息。
+/// 不直接修改 project.json：由前端在现有工程状态（含未保存改动与撤销栈）上追加并保存。
+#[tauri::command]
+pub async fn add_video_asset(
+    app: AppHandle,
+    project_id: String,
+    src_path: String,
+) -> Result<Asset, String> {
+    if !valid_id(&project_id) {
+        return Err("工程 ID 不合法".into());
+    }
+    tauri::async_runtime::spawn_blocking(move || {
+        let dir = projects_root(&app)?.join(&project_id);
+        if !dir.is_dir() {
+            return Err("工程不存在".into());
+        }
+        let src = PathBuf::from(&src_path);
+        if !src.is_file() {
+            return Err("找不到要导入的视频文件".into());
+        }
+        let ffmpeg = ffmpeg_or_err(&app)?;
+        let project = read_project(&dir)?;
+        let primary = &project.asset;
+        let target_w = if primary.width > 0 { primary.width } else { 1920 };
+        let target_h = if primary.height > 0 { primary.height } else { 1080 };
+        let target_fps = if primary.fps > 0.5 { primary.fps } else { 30.0 };
+        let meta = probe_video(&ffmpeg, &src).map_err(|e| format!("无法读取这个视频的信息：{e}"))?;
+        if meta.width == 0 || meta.height == 0 || meta.duration <= 0.01 {
+            return Err("无法识别该文件的视频画面，请换一个 MP4 / MOV / WebM 文件再试。".into());
+        }
+
+        // 选一个未占用的素材文件名（source_2.mp4、source_3.mp4…）
+        let existing: Vec<String> = project.asset_list().into_iter().map(|a| a.file).collect();
+        let mut n = 2usize;
+        let file_name = loop {
+            let candidate = format!("source_{n}.mp4");
+            if !dir.join(&candidate).exists() && !existing.iter().any(|f| f == &candidate) {
+                break candidate;
+            }
+            n += 1;
+        };
+        let out = dir.join(&file_name);
+        let tmp = dir.join(format!("{file_name}.tmp.mp4"));
+        let _ = std::fs::remove_file(&tmp);
+
+        let fps_str = format!("{:.6}", target_fps);
+        let vf = format!(
+            "scale={}:{}:force_original_aspect_ratio=decrease,pad={}:{}:(ow-iw)/2:(oh-ih)/2:color=black,fps={},setsar=1",
+            target_w, target_h, target_w, target_h, fps_str
+        );
+        let mut cmd = command(&ffmpeg);
+        cmd.args(["-y", "-hide_banner", "-loglevel", "error", "-i"]).arg(&src);
+        cmd.args(["-map", "0:v:0", "-map", "0:a:0?"]);
+        cmd.args(["-vf", &vf]);
+        cmd.args([
+            "-c:v", "libx264", "-preset", "veryfast", "-crf", "18", "-pix_fmt", "yuv420p",
+            "-g", "30", "-keyint_min", "30", "-r", &fps_str,
+        ]);
+        if meta.has_audio {
+            cmd.args(["-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2"]);
+        } else {
+            cmd.arg("-an");
+        }
+        cmd.args(["-movflags", "+faststart"]).arg(&tmp);
+        cmd.stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        let status = cmd
+            .status()
+            .map_err(|e| format!("无法启动 FFmpeg 整理新视频: {e}"))?;
+        let ok = status.success()
+            && std::fs::metadata(&tmp).map(|m| m.is_file() && m.len() > 1024).unwrap_or(false);
+        if !ok {
+            let _ = std::fs::remove_file(&tmp);
+            return Err("FFmpeg 无法把这个视频对齐到当前工程画幅，请换一个常见的 MP4 / MOV 文件再试。".into());
+        }
+        if out.is_file() {
+            let _ = std::fs::remove_file(&out);
+        }
+        std::fs::rename(&tmp, &out).map_err(|e| {
+            let _ = std::fs::remove_file(&tmp);
+            format!("保存新视频素材失败: {e}")
+        })?;
+        let duration = (meta.duration * 1000.0).round() / 1000.0;
+        let display_name = src
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "导入的视频".into());
+        Ok(Asset {
+            file: file_name,
+            name: display_name,
+            width: target_w,
+            height: target_h,
+            duration,
+            fps: target_fps,
+            has_audio: meta.has_audio,
+        })
+    })
+    .await
+    .map_err(|e| format!("导入新视频失败: {e}"))?
+}
+
 /// 把用户选择的背景图片（JPG / PNG）复制到工程目录，返回 project.json 里保存的相对文件名。
 #[tauri::command]
 pub async fn import_background_image(
@@ -316,19 +424,22 @@ pub async fn import_video(app: AppHandle, src_path: String) -> Result<Project, S
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| "导入的视频".into());
         let now = now_iso();
+        let asset = Asset {
+            file: file_name,
+            name: name.clone(),
+            width: meta.width,
+            height: meta.height,
+            duration,
+            fps: if meta.fps > 0.5 { meta.fps } else { 30.0 },
+            has_audio: meta.has_audio,
+        };
         let project = Project {
             id: id.clone(),
             name,
             created_at: now.clone(),
             updated_at: now,
-            asset: Asset {
-                file: file_name,
-                width: meta.width,
-                height: meta.height,
-                duration,
-                fps: if meta.fps > 0.5 { meta.fps } else { 30.0 },
-                has_audio: meta.has_audio,
-            },
+            asset: asset.clone(),
+            assets: vec![asset],
             clicks: vec![],
             segments: vec![Segment { id: new_id("seg"), start: 0.0, end: duration, ..Default::default() }],
             captions: vec![],

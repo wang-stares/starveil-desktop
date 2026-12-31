@@ -64,9 +64,10 @@ export function defaultTransition(type: TransitionType = "none"): ClipTransition
   return { type, duration: DEFAULT_TRANSITION_DURATION };
 }
 
-export function defaultSegment(id: string, start: number, end: number): Segment {
+export function defaultSegment(id: string, start: number, end: number, assetIndex = 0): Segment {
   return {
     id,
+    assetIndex,
     start,
     end,
     speed: 1,
@@ -91,7 +92,7 @@ const ENTER_TYPES: ClipAnimationType[] = ["none", "fade", "zoom", "slide-up", "s
 const EXIT_TYPES: ClipAnimationType[] = ["none", "fade", "zoom", "slide-down", "slide-right"];
 const TRANSITION_TYPES: TransitionType[] = ["none", "dissolve", "black", "white", "push-left", "push-right"];
 
-export function sanitizeSegment(seg: Segment, duration?: number): Segment {
+export function sanitizeSegment(seg: Segment, duration?: number, assetCount = 1): Segment {
   let start = Number.isFinite(seg.start) ? seg.start : 0;
   let end = Number.isFinite(seg.end) ? seg.end : start;
   if (duration !== undefined && duration > 0) {
@@ -102,8 +103,11 @@ export function sanitizeSegment(seg: Segment, duration?: number): Segment {
   const enterType = ENTER_TYPES.includes(seg.enter?.type) ? seg.enter!.type : "none";
   const exitType = EXIT_TYPES.includes(seg.exit?.type) ? seg.exit!.type : "none";
   const transType = TRANSITION_TYPES.includes(seg.transition?.type) ? seg.transition!.type : "none";
+  const rawAsset = Number.isFinite(seg.assetIndex) ? Math.floor(seg.assetIndex as number) : 0;
+  const assetIndex = Math.min(Math.max(0, rawAsset), Math.max(0, assetCount - 1));
   return {
     id: seg.id,
+    assetIndex,
     start,
     end,
     speed: clampNum(Number.isFinite(seg.speed) ? seg.speed : 1, SPEED_MIN, SPEED_MAX),
@@ -158,6 +162,7 @@ export function effectiveTransitionDuration(segments: Segment[], index: number):
 
 export interface TimelineSpan {
   index: number;
+  assetIndex: number;
   start: number;
   end: number;
   /** 片段自身成片时长（未扣重叠） */
@@ -190,6 +195,7 @@ export function buildTimelineLayout(segments: Segment[]): TimelineLayout {
     const trType = td > 0 ? seg.transition.type : "none";
     spans.push({
       index: i,
+      assetIndex: Math.max(0, Math.floor(seg.assetIndex ?? 0)),
       start,
       end,
       duration,
@@ -214,6 +220,7 @@ export function timelineDuration(project: Pick<Project, "segments">): number {
 export interface TimelineHit {
   index: number;
   segmentId: string;
+  assetIndex: number;
   /** 该片段源视频时间 */
   sourceT: number;
   /** 源片段内偏移（源秒） */
@@ -239,6 +246,7 @@ function makeHit(segments: Segment[], span: TimelineSpan, t: number): TimelineHi
   return {
     index: span.index,
     segmentId: seg.id,
+    assetIndex: Math.max(0, Math.floor(seg.assetIndex ?? 0)),
     sourceT,
     localT: sourceT - seg.start,
     localOut,
@@ -300,12 +308,13 @@ export function timelineToSource(segments: Segment[], t: number): TimelineHit | 
 }
 
 /** 源时间 → 成片时间（第一个包含该时间的片段）。 */
-export function sourceToTimeline(project: Pick<Project, "segments">, sourceT: number): number | null {
+export function sourceToTimeline(project: Pick<Project, "segments">, sourceT: number, assetIndex = 0): number | null {
   const { spans } = buildTimelineLayout(project.segments);
   for (const sp of spans) {
     const seg = project.segments[sp.index];
+    if (Math.max(0, Math.floor(seg.assetIndex ?? 0)) !== assetIndex) continue;
     if (sourceT >= seg.start && sourceT <= seg.end) {
-      return sp.start + (sourceT - seg.start) / sp.speed;
+      return sp.start + (sourceT - seg.start) / seg.speed;
     }
   }
   return null;

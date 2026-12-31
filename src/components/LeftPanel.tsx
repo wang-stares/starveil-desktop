@@ -26,14 +26,15 @@ import { useMedia } from "../store/media";
 import { useApp } from "../store/app";
 import { api } from "../lib/tauri";
 import { buildZoomSessions, clamp, sourceToTimeline, timelineDuration, timelineToSource } from "../lib/zoom";
-import { defaultSegment } from "../lib/timeline";
+import { buildTimelineLayout, defaultSegment } from "../lib/timeline";
+import { appendAssetToProject, assetHasAudio, clickAssetIndex, clampAssetIndex, projectAssets, segmentAsset } from "../lib/assets";
 import { fmtClock, fmtDuration, fmtTimecode, safeFileName } from "../lib/format";
 import { ratioInfo, BACKGROUNDS, newId } from "../lib/scene";
 import { allPresets, isBuiltinPreset, loadUserPresets, makeUserPreset, MAX_USER_PRESETS, saveUserPresets } from "../lib/presets";
 import { parseSrt, toSrt } from "../lib/srt";
 import { Toggle } from "./ui";
 import { LibraryBrowser } from "./LibraryBrowser";
-import type { ScenePreset } from "../lib/types";
+import type { Asset, ScenePreset } from "../lib/types";
 
 const ZOOM_QUICK = [
   { name: "讲解型", desc: "1.8× · 停留 3.2s · 柔和", scale: 1.8, dwell: 3.2, easing: "gentle" as const },
@@ -43,35 +44,144 @@ const ZOOM_QUICK = [
 
 function MediaPanel() {
   const project = useEditor((s) => s.project)!;
-  const thumbs = useMedia((s) => s.thumbs);
+  const selectedSegmentId = useEditor((s) => s.selectedSegmentId);
+  const thumbsByAsset = useMedia((s) => s.thumbsByAsset);
   const toast = useApp((s) => s.toast);
+  const [adding, setAdding] = useState<{ done: number; total: number } | null>(null);
+
+  const assets = projectAssets(project);
+  const selectedSeg = project.segments.find((s) => s.id === selectedSegmentId) ?? project.segments[0];
+  const selectedAssetIndex = selectedSeg ? clampAssetIndex(selectedSeg.assetIndex ?? 0, assets) : 0;
+  const selectedAsset = assets[selectedAssetIndex] ?? project.asset;
+  const thumbs = thumbsByAsset[selectedAssetIndex] ?? [];
+
+  const onAddVideos = async () => {
+    if (adding) return;
+    const pid = project.id;
+    let paths: string[] = [];
+    try {
+      paths = await api.pickVideoFiles();
+    } catch (err) {
+      toast(`打开文件选择失败：${String(err)}`, "warn");
+      return;
+    }
+    if (!paths.length) return;
+    setAdding({ done: 0, total: paths.length });
+    const added: Asset[] = [];
+    const failed: string[] = [];
+    for (let i = 0; i < paths.length; i += 1) {
+      setAdding({ done: i, total: paths.length });
+      try {
+        added.push(await api.addVideoAsset(pid, paths[i]));
+      } catch (err) {
+        const name = paths[i].split(/[\\/]/).pop() || paths[i];
+        failed.push(`${name}：${String(err)}`);
+      }
+    }
+    setAdding({ done: paths.length, total: paths.length });
+    const cur = useEditor.getState().project;
+    if (!cur || cur.id !== pid) {
+      setAdding(null);
+      toast("已切换工程，新导入的视频没有追加到当前时间线", "warn");
+      return;
+    }
+    if (added.length) {
+      let firstNewSegId = "";
+      useEditor.getState().mutate((d) => {
+        for (const asset of added) {
+          const appended = appendAssetToProject(d, asset);
+          d.assets = appended.project.assets;
+          d.asset = appended.project.asset;
+          d.segments = appended.project.segments;
+          if (!firstNewSegId) firstNewSegId = appended.segment.id;
+        }
+      });
+      const after = useEditor.getState().project;
+      if (after && firstNewSegId) {
+        const span = buildTimelineLayout(after.segments).spans.find(
+          (sp) => after.segments[sp.index]?.id === firstNewSegId
+        );
+        useEditor.getState().selectSegment(firstNewSegId);
+        if (span) useEditor.getState().setT(span.start + 0.02, false);
+      }
+      toast(
+        failed.length
+          ? `已追加 ${added.length} 个视频到时间线末尾，${failed.length} 个失败：${failed[0]}`
+          : `已追加 ${added.length} 个视频到时间线末尾`,
+        failed.length ? "warn" : "ok"
+      );
+    } else if (failed.length) {
+      toast(`导入失败：${failed[0]}`, "warn");
+    }
+    setAdding(null);
+  };
+
+  const addManualClick = () => {
+    const first = project.segments[0];
+    const ai = first ? clampAssetIndex(first.assetIndex ?? 0, assets) : 0;
+    const asset = assets[ai] ?? project.asset;
+    const srcT = first ? first.start + Math.min(0.5, asset.duration / 2) : 0;
+    const hit = first ? sourceToTimeline(project, first.start + 0.5, ai) : null;
+    useEditor.getState().mutate((d) => {
+      d.clicks.push({
+        id: newId("clk"),
+        assetIndex: ai,
+        t: srcT,
+        x: 0.5,
+        y: 0.5,
+        button: "left",
+        enabled: true,
+      });
+    });
+    if (hit !== null) useEditor.getState().setT(hit);
+  };
+
+  const sortedClicks = project.clicks
+    .map((c) => {
+      const ai = clickAssetIndex(c, assets);
+      return { click: c, ai, tl: sourceToTimeline(project, c.t, ai) };
+    })
+    .sort((a, b) => (a.tl ?? a.click.t) - (b.tl ?? b.click.t));
 
   return (
     <div className="panel-scroll">
       <div className="panel-head">
         <h3>素材</h3>
-        <span className="panel-tag">本段创作</span>
+        <span className="panel-tag">{assets.length} 条素材 · {project.segments.length} 段</span>
+      </div>
+
+      <div className="media-import-card">
+        <button
+          type="button"
+          className="btn btn-primary btn-block media-import-btn"
+          disabled={!!adding}
+          onClick={() => void onAddVideos()}
+        >
+          {adding ? <span className="stage-spinner" /> : <Upload size={14} />}
+          {adding ? `正在导入 ${Math.min(adding.done + 1, adding.total)}/${adding.total}…` : "继续导入视频"}
+        </button>
+        <p className="media-import-hint">可一次多选，新视频会按顺序接在时间线末尾，原工程不用重开。</p>
       </div>
 
       <div className="asset-card">
         <div className="asset-thumb">
           {thumbs[0] ? <img src={thumbs[0]} alt="" draggable={false} /> : <Sparkles size={22} />}
-          <span className="asset-dur mono">{fmtClock(project.asset.duration)}</span>
+          <span className="asset-dur mono">{fmtClock(selectedAsset.duration)}</span>
         </div>
         <div className="asset-info">
-          <div className="asset-name">{project.name}</div>
+          <div className="asset-name">{selectedAsset.name || (selectedAssetIndex === 0 ? project.name : `素材 ${selectedAssetIndex + 1}`)}</div>
           <div className="asset-meta mono">
-            {project.asset.width}×{project.asset.height} · {project.asset.fps} fps
+            {selectedAsset.width}×{selectedAsset.height} · {selectedAsset.fps} fps · 素材 {selectedAssetIndex + 1}/{assets.length}
           </div>
           <div className="asset-tags">
             <span className="mini-tag">{project.scene.ratio}</span>
-            <span className="mini-tag">{project.asset.hasAudio ? "含原声" : "无原声"}</span>
+            <span className="mini-tag">{assetHasAudio(project) ? "含原声" : "无原声"}</span>
             <span className="mini-tag">{project.segments.length} 段画面</span>
           </div>
         </div>
       </div>
 
-      {project.asset.hasAudio && (
+      {assetHasAudio(project) && (
         <div className="music-card">
           <div className="music-card-head">
             <div className="music-card-title">
@@ -118,153 +228,63 @@ function MediaPanel() {
       {project.clicks.length === 0 ? (
         <div className="panel-empty">
           <p>这段素材还没有点击记录。</p>
-          <button
-            type="button"
-            className="btn btn-ghost btn-sm"
-            onClick={() => {
-              const hit = project.segments.length ? sourceToTimeline(project, project.segments[0].start + 0.5) : null;
-              useEditor.getState().mutate((d) => {
-                d.clicks.push({
-                  id: newId("clk"),
-                  t: project.segments[0].start + Math.min(0.5, project.asset.duration / 2),
-                  x: 0.5,
-                  y: 0.5,
-                  button: "left",
-                  enabled: true,
-                });
-              });
-              if (hit !== null) useEditor.getState().setT(hit);
-            }}
-          >
+          <button type="button" className="btn btn-ghost btn-sm" onClick={addManualClick}>
             <Plus size={13} /> 添加一次手动缩放
           </button>
         </div>
       ) : (
         <div className="click-list">
-          {project.clicks
-            .slice()
-            .sort((a, b) => a.t - b.t)
-            .map((c, idx) => {
-              const tl = sourceToTimeline(project, c.t);
-              return (
-                <div
-                  key={c.id}
-                  className={`click-row ${c.enabled ? "" : "is-off"} ${tl === null ? "is-cut" : ""}`}
-                  onClick={() => useEditor.getState().jumpToSource(c.t)}
-                  title={tl === null ? "所在片段已被剪掉" : "点击跳转到这次运镜"}
-                >
-                  <span className="click-idx mono">{String(idx + 1).padStart(2, "0")}</span>
-                  <div className="click-main">
-                    <span className="click-time mono">{fmtTimecode(tl ?? c.t)}</span>
-                    <span className="click-pos mono">
-                      位置 {Math.round(c.x * 100)}% · {Math.round(c.y * 100)}%
-                    </span>
-                  </div>
-                  <div onClick={(e) => e.stopPropagation()}>
-                    <Toggle
-                      checked={c.enabled}
-                      label="启用运镜"
-                      onChange={(v) =>
-                        useEditor.getState().mutate((d) => {
-                          const item = d.clicks.find((x) => x.id === c.id);
-                          if (item) item.enabled = v;
-                        })
-                      }
-                    />
-                  </div>
-                </div>
-              );
-            })}
-        </div>
-      )}
-
-      <div className="panel-section-head">
-        <div className="panel-section-title">
-          <Flag size={14} />
-          标记
-          <em className="mono">{project.markers.length}</em>
-        </div>
-        <button type="button" className="mini-btn" onClick={() => useEditor.getState().addMarker()}>
-          <Plus size={12} /> 添加
-        </button>
-      </div>
-      {project.markers.length === 0 ? (
-        <div className="panel-empty is-plain">按 M 或点「添加」，把重要的位置记在时间尺上。</div>
-      ) : (
-        <div className="marker-list">
-          {project.markers
-            .slice()
-            .sort((a, b) => a.t - b.t)
-            .map((m) => (
+          {sortedClicks.map(({ click: c, ai, tl }, idx) => {
+            return (
               <div
-                key={m.id}
-                className={`marker-row ${useEditor.getState().selectedMarkerId === m.id ? "is-selected" : ""}`}
-                onClick={() => {
-                  useEditor.getState().selectMarker(m.id);
-                  useEditor.getState().setT(m.t, false);
-                }}
+                key={c.id}
+                className={`click-row ${c.enabled ? "" : "is-off"} ${tl === null ? "is-cut" : ""}`}
+                onClick={() => useEditor.getState().jumpToSource(c.t, ai)}
+                title={tl === null ? "所在片段已被剪掉" : "点击跳转到这次运镜"}
               >
-                <Bookmark size={13} />
-                <input
-                  className="marker-input"
-                  value={m.label ?? ""}
-                  placeholder="给它起个名字"
-                  onClick={(e) => e.stopPropagation()}
-                  onChange={(e) =>
-                    useEditor.getState().mutate(
-                      (d) => {
-                        const item = d.markers.find((x) => x.id === m.id);
-                        if (item) item.label = e.target.value;
-                      },
-                      { coalesce: `marker-label-${m.id}` }
-                    )
-                  }
-                />
-                <span className="marker-time mono">{fmtClock(m.t)}</span>
+                <span className="click-idx mono">{String(idx + 1).padStart(2, "0")}</span>
+                <div className="click-main">
+                  <span className="click-time mono">{fmtTimecode(tl ?? c.t)}</span>
+                  <span className="click-pos mono">
+                    {assets.length > 1 ? `素材 ${ai + 1} · ` : ""}位置 {Math.round(c.x * 100)}% · {Math.round(c.y * 100)}%
+                  </span>
+                </div>
+                <div onClick={(e) => e.stopPropagation()}>
+                  <Toggle
+                    checked={c.enabled}
+                    label="启用运镜"
+                    onChange={(v) =>
+                      useEditor.getState().mutate((d) => {
+                        const item = d.clicks.find((x) => x.id === c.id);
+                        if (item) item.enabled = v;
+                      })
+                    }
+                  />
+                </div>
                 <button
                   type="button"
-                  className="icon-btn icon-btn-sm"
+                  className="icon-btn click-del"
+                  title="删除这次运镜"
                   onClick={(e) => {
                     e.stopPropagation();
                     useEditor.getState().mutate((d) => {
-                      d.markers = d.markers.filter((x) => x.id !== m.id);
+                      d.clicks = d.clicks.filter((x) => x.id !== c.id);
                     });
+                    if (useEditor.getState().selectedZoomId === c.id) useEditor.getState().selectZoom(null, false);
                   }}
-                  aria-label="删除标记"
                 >
-                  <X size={12} />
+                  <Trash2 size={13} />
                 </button>
               </div>
-            ))}
+            );
+          })}
         </div>
       )}
 
       <div className="panel-tip">
-        <Scissors size={13} />
-        <span>
-          在时间线上按 <kbd className="kbd">S</kbd> 切开、<kbd className="kbd">D</kbd> 删除选中片段，字幕与标记会自动对齐。
-        </span>
+        <MousePointer2 size={13} />
+        <span>也可以直接点右侧「拾取焦点」在画面上点一下，或在时间线上拖动片段两端微调。</span>
       </div>
-      <button
-        type="button"
-        className="btn btn-ghost btn-block"
-        onClick={() => {
-          void (async () => {
-            const file = await api.projectFilePath(project);
-            if (!file) {
-              toast("浏览器演示模式没有本地工程文件夹，桌面端可以直接打开", "info");
-              return;
-            }
-            try {
-              await api.revealInFolder(file);
-            } catch (err) {
-              toast(`无法打开工程文件夹：${String(err)}`, "warn");
-            }
-          })();
-        }}
-      >
-        <FolderOpen size={14} /> 在文件夹中显示工程
-      </button>
     </div>
   );
 }
@@ -387,20 +407,24 @@ function MotionPanel() {
   const addManual = () => {
     const p = useEditor.getState().project;
     if (!p) return;
-    let sourceT = p.segments[0]?.start ?? 0;
     const st = useEditor.getState();
     // 把当前成片时间映射回源时间（含变速与转场重叠）
-    sourceT = timelineToSource(p.segments, st.t)?.sourceT ?? p.segments[0]?.start ?? 0;
+    const hit = timelineToSource(p.segments, st.t);
+    const seg = hit ? p.segments[hit.index] : p.segments[0];
+    const assets = projectAssets(p);
+    const ai = seg ? clampAssetIndex(seg.assetIndex ?? 0, assets) : 0;
+    const assetDur = assets[ai]?.duration ?? p.asset.duration;
+    const sourceT = hit?.sourceT ?? seg?.start ?? 0;
     st.mutate((d) => {
       d.clicks.push({
         id: newId("clk"),
-        t: clamp(sourceT, 0, d.asset.duration),
+        assetIndex: ai,
+        t: clamp(sourceT, 0, assetDur),
         x: 0.5,
         y: 0.5,
         button: "left",
         enabled: true,
       });
-      d.clicks.sort((a, b) => a.t - b.t);
     });
     toast("已在播放头添加一次居中聚焦点，可在「素材」里调整开关", "ok");
   };
@@ -490,7 +514,7 @@ function MotionPanel() {
       ) : (
         <div className="zoom-list">
           {sessions.map((s, i) => {
-            const startTl = sourceToTimeline(project, s.start);
+            const startTl = sourceToTimeline(project, s.start, s.assetIndex ?? 0);
             return (
               <button
                 key={s.id}
@@ -704,19 +728,25 @@ function AssistantPanel() {
     const st = useEditor.getState();
     const p = st.project;
     if (!p) return;
-    const clicks = p.clicks.filter((c) => c.enabled).sort((a, b) => a.t - b.t);
+    const assets = projectAssets(p);
+    const clicks = p.clicks
+      .filter((c) => c.enabled)
+      .slice()
+      .sort((a, b) => (clickAssetIndex(a, assets) - clickAssetIndex(b, assets)) || (a.t - b.t));
     if (!clicks.length) {
       toast("还没有点击记录，暂时无法生成章节", "info");
       return;
     }
-    const clusters: number[] = [clicks[0].t];
-    for (let i = 1; i < clicks.length; i++) {
-      if (clicks[i].t - clicks[i - 1].t > 8) clusters.push(clicks[i].t);
+    const clusters: { t: number; assetIndex: number }[] = [];
+    for (const c of clicks) {
+      const ai = clickAssetIndex(c, assets);
+      const last = clusters[clusters.length - 1];
+      if (!last || last.assetIndex !== ai || c.t - last.t > 8) clusters.push({ t: c.t, assetIndex: ai });
     }
     let added = 0;
     st.mutate((d) => {
-      clusters.forEach((srcT, i) => {
-        const tl = sourceToTimeline(p, srcT);
+      clusters.forEach(({ t: srcT, assetIndex }) => {
+        const tl = sourceToTimeline(p, srcT, assetIndex);
         if (tl === null) return;
         const exists = d.markers.some((m) => Math.abs(m.t - tl) < 0.6);
         if (exists) return;
@@ -747,10 +777,11 @@ function AssistantPanel() {
 
   const resetCuts = () => {
     useEditor.getState().mutate((d) => {
-      d.segments = [defaultSegment(newId("seg"), 0, d.asset.duration)];
+      const assets = projectAssets(d);
+      d.segments = assets.map((a, i) => defaultSegment(newId("seg"), 0, a.duration, i));
     });
     useEditor.getState().setT(0);
-    toast("已恢复为一整段画面", "ok");
+    toast("已恢复为按导入顺序排列的完整素材", "ok");
   };
 
   const setRatio169 = () => {

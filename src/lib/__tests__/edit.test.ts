@@ -11,6 +11,7 @@ import {
   trimSegmentAt,
 } from "../edit";
 import type { Project } from "../types";
+import { appendAssetToProject, projectAssets } from "../assets";
 
 function project(overrides: Partial<Project> = {}): Project {
   return createProject({
@@ -245,4 +246,37 @@ describe("normalizeProject", () => {
     // 反转 / 零长度的字幕会被丢弃
     expect(n.captions).toHaveLength(0);
   });
+
+  it("多素材工程按各自素材时长裁剪，追加素材自动接在时间线末尾", () => {
+    const first = { file: "a.mp4", width: 1920, height: 1080, duration: 2, fps: 30, hasAudio: true };
+    const second = { file: "b.mp4", width: 1920, height: 1080, duration: 5, fps: 30, hasAudio: false };
+    const p = createProject({
+      asset: first,
+      assets: [first, second],
+      segments: [defaultSegment("s1", 0, 2, 0), defaultSegment("s2", 0, 5, 1)],
+    });
+    const n = normalizeProject({
+      ...p,
+      segments: [defaultSegment("s1", 0, 9, 0), defaultSegment("s2", -1, 20, 1)], // 超出各自时长的旧数据
+    });
+    expect(n.assets).toEqual([first, second]);
+    expect(n.segments[0].end).toBeCloseTo(2, 6);
+    expect(n.segments[1].end).toBeCloseTo(5, 6);
+    // 第二段尾超过素材 B 的 5s 时，只夹到 5s，不会用主素材时长
+    const trimmed = trimSegmentAt(
+      normalizeProject({ ...n, segments: [defaultSegment("s1", 0, 2, 0), defaultSegment("s2", 2, 4, 1)] }),
+      "s2",
+      "right",
+      99
+    );
+    expect(trimmed.segments[1].end).toBeCloseTo(5, 6);
+
+    const third = { file: "c.mp4", width: 1920, height: 1080, duration: 3, fps: 30, hasAudio: true };
+    const appended = appendAssetToProject(n, third);
+    expect(projectAssets(appended.project).map((a) => a.file)).toEqual(["a.mp4", "b.mp4", "c.mp4"]);
+    expect(appended.project.segments).toHaveLength(3);
+    expect(appended.segment.assetIndex).toBe(2);
+    expect(appended.project.asset.file).toBe("a.mp4");
+  });
+
 });

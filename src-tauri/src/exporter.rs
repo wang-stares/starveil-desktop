@@ -48,6 +48,17 @@ struct ZoomSample {
 }
 
 fn zoom_at_ext(t: f64, clicks: &[ClickEvent], style: &ZoomStyle, timeline_t: f64, duration: f64) -> ZoomSample {
+    zoom_at_for_asset(t, clicks, style, timeline_t, duration, None)
+}
+
+fn zoom_at_for_asset(
+    t: f64,
+    clicks: &[ClickEvent],
+    style: &ZoomStyle,
+    timeline_t: f64,
+    duration: f64,
+    asset_index: Option<usize>,
+) -> ZoomSample {
     if !style.enabled {
         return ZoomSample { z: 1.0, fx: 0.5, fy: 0.5 };
     }
@@ -62,7 +73,10 @@ fn zoom_at_ext(t: f64, clicks: &[ClickEvent], style: &ZoomStyle, timeline_t: f64
         return ZoomSample { z: 1.0 + (peak - 1.0) * k, fx: 0.5, fy: 0.5 };
     }
     let (zoom_in_d, zoom_out_d, pan_d) = easing_params(&style.easing);
-    let mut enabled: Vec<&ClickEvent> = clicks.iter().filter(|c| c.enabled).collect();
+    let mut enabled: Vec<&ClickEvent> = clicks
+        .iter()
+        .filter(|c| c.enabled && asset_index.map_or(true, |ai| c.asset_index == ai))
+        .collect();
     enabled.sort_by(|a, b| a.t.partial_cmp(&b.t).unwrap_or(std::cmp::Ordering::Equal));
     if enabled.is_empty() {
         return ZoomSample { z: 1.0, fx: 0.5, fy: 0.5 };
@@ -1213,7 +1227,14 @@ impl Composer {
         let anim = animation_at(seg, clip.local_out, w as f64, h as f64);
         let alpha_anim = clamp(anim.alpha, 0.0, 1.0) as f32;
         let (sw, sh) = (self.src_w.max(16), self.src_h.max(16));
-        let sample = zoom_at_ext(clip.source_t, &self.clicks, &self.zoom, timeline_t, self.duration);
+        let sample = zoom_at_for_asset(
+            clip.source_t,
+            &self.clicks,
+            &self.zoom,
+            timeline_t,
+            self.duration,
+            Some(seg.asset_index),
+        );
         let vis = visible_rect(sample);
         let crop = sanitize_crop(&seg.crop);
         let eff = effective_source_rect(&crop, vis);
@@ -1245,7 +1266,7 @@ impl Composer {
         if spot_strength > 0.0 {
             let mut best: Option<(&ClickEvent, f64)> = None;
             for c in &self.clicks {
-                if !c.enabled {
+                if !c.enabled || c.asset_index != seg.asset_index {
                     continue;
                 }
                 let dt = clip.source_t - c.t;
@@ -1388,7 +1409,7 @@ impl Composer {
         if self.scene.show_clicks && alpha_anim > 0.001 && clip.src.is_some() {
             let unit = vw.min(vh);
             for c in &self.clicks {
-                if !c.enabled {
+                if !c.enabled || c.asset_index != seg.asset_index {
                     continue;
                 }
                 let dt = clip.source_t - c.t;
@@ -1583,7 +1604,9 @@ fn atempo_filters(speed: f64) -> Vec<String> {
 }
 
 /// 逐段处理原声：裁剪 → 保音高变速 → 对齐成片时长 → 原声音量 → 转场处淡入淡出 → 延迟到片段起点 → 重叠混音。
-fn build_audio_filter(project: &Project, input_index: usize) -> Option<(String, String)> {
+/// 逐段生成原声滤镜：每个片段按自己的 asset_index 取对应输入音轨。
+/// asset_inputs[i] 为 None 表示第 i 条素材没有可用原声（无音轨或工程静音）。
+fn build_audio_filter_multi(project: &Project, asset_inputs: &[Option<usize>]) -> Option<(String, String)> {
     let (spans, _) = build_timeline_layout(&project.segments);
     let gain = clamp(project.original_volume / 100.0, 0.0, 2.0);
     let mut parts: Vec<String> = Vec::new();
@@ -1595,6 +1618,9 @@ fn build_audio_filter(project: &Project, input_index: usize) -> Option<(String, 
         if out_dur <= 0.02 {
             continue;
         }
+        let Some(Some(input_index)) = asset_inputs.get(seg.asset_index) else {
+            continue;
+        };
         let start = seg.start.max(0.0);
         let end = seg.end.max(start + 0.01);
         let speed = clip_speed(seg);
@@ -1642,16 +1668,21 @@ fn build_audio_filter(project: &Project, input_index: usize) -> Option<(String, 
     Some((parts.join(";"), "[aout]".to_string()))
 }
 
-/// 把原声（逐段处理并重叠对齐）与配乐（循环裁到成片时长 + 淡入淡出）混合成一条音轨。
-fn build_mix_audio_filter(
+/// 兼容单素材调用：所有片段共用同一个原声输入。
+#[cfg(test)]
+fn build_audio_filter(project: &Project, input_index: usize) -> Option<(String, String)> {
+    build_audio_filter_multi(project, &[Some(input_index)])
+}
+
+fn build_mix_audio_filter_multi(
     project: &Project,
-    orig_idx: Option<usize>,
+    orig_inputs: Option<&[Option<usize>]>,
     music_idx: Option<usize>,
     total_duration: f64,
 ) -> Option<(String, String)> {
     let mut parts: Vec<String> = Vec::new();
-    let orig_label = orig_idx.and_then(|idx| {
-        build_audio_filter(project, idx).map(|(f, label)| {
+    let orig_label = orig_inputs.and_then(|inputs| {
+        build_audio_filter_multi(project, inputs).map(|(f, label)| {
             parts.push(f);
             label
         })
@@ -1685,6 +1716,17 @@ fn build_mix_audio_filter(
         (None, Some(m)) => Some((parts.join(";"), m)),
         (None, None) => None,
     }
+}
+
+#[cfg(test)]
+fn build_mix_audio_filter(
+    project: &Project,
+    orig_idx: Option<usize>,
+    music_idx: Option<usize>,
+    total_duration: f64,
+) -> Option<(String, String)> {
+    let inputs = orig_idx.map(|i| vec![Some(i)]);
+    build_mix_audio_filter_multi(project, inputs.as_deref(), music_idx, total_duration)
 }
 
 fn resolve_music_path(dir: &Path, project: &Project) -> Result<Option<PathBuf>, String> {
@@ -1827,9 +1869,16 @@ pub fn export_project(
     let ffmpeg = ffmpeg_or_err(app)?;
     let base = app.path().app_data_dir().map_err(|e| format!("无法定位数据目录: {e}"))?;
     let dir = base.join("projects").join(&project.id);
-    let video_path = dir.join(&project.asset.file);
-    if !video_path.is_file() {
-        return Err("找不到工程素材文件，可能已被移动或删除。".into());
+    let assets = project.asset_list();
+    for (i, asset) in assets.iter().enumerate() {
+        let p = dir.join(&asset.file);
+        if !p.is_file() {
+            return Err(format!(
+                "找不到第 {} 条素材文件（{}），可能已被移动或删除。",
+                i + 1,
+                asset.file
+            ));
+        }
     }
     let out_path = PathBuf::from(&options.out_path);
     if let Some(parent) = out_path.parent() {
@@ -1841,26 +1890,40 @@ pub fn export_project(
 
     // ---------- 仅音频导出 ----------
     if options.format == "m4a" {
-        let has_original = project.asset.has_audio && !project.audio_mute;
         let music_path = resolve_music_path(&dir, project)?;
+        let any_asset_audio = assets.iter().any(|a| a.has_audio);
+        let mut asset_inputs: Vec<Option<usize>> = vec![None; assets.len()];
+        let mut next_input = 0usize;
+        let mut cmd = command(&ffmpeg);
+        cmd.args(["-y", "-hide_banner", "-loglevel", "error"]);
+        if !project.audio_mute {
+            for (i, asset) in assets.iter().enumerate() {
+                if asset.has_audio {
+                    cmd.arg("-i").arg(dir.join(&asset.file));
+                    asset_inputs[i] = Some(next_input);
+                    next_input += 1;
+                }
+            }
+        }
+        let has_original = asset_inputs.iter().any(|x| x.is_some());
         if !has_original && music_path.is_none() {
             return Err(if project.audio_mute {
                 "工程已静音原声且没有配乐，请先关闭「静音原声」或添加音乐再导出音频。".into()
+            } else if !any_asset_audio {
+                "工程里的素材都没有音轨，且没有配乐，无法只导出音频。".into()
             } else {
                 "源视频没有音轨且没有配乐，无法只导出音频。".into()
             });
         }
         let (_, total_duration) = build_timeline_layout(&project.segments);
-        let mut cmd = command(&ffmpeg);
-        cmd.args(["-y", "-hide_banner", "-loglevel", "error", "-i"]).arg(&video_path);
         let mut music_idx = None;
         if let Some(mp) = &music_path {
             cmd.args(["-stream_loop", "-1", "-i"]).arg(mp);
-            music_idx = Some(1usize);
+            music_idx = Some(next_input);
         }
-        let (filter, label) = build_mix_audio_filter(
+        let (filter, label) = build_mix_audio_filter_multi(
             project,
-            if has_original { Some(0) } else { None },
+            if has_original { Some(asset_inputs.as_slice()) } else { None },
             music_idx,
             total_duration,
         )
@@ -1941,7 +2004,6 @@ pub fn export_project(
         duration: total_frames as f64 / out_fps as f64,
     };
 
-    let has_original_audio = project.asset.has_audio && !project.audio_mute;
     let music_path = resolve_music_path(&dir, project)?;
     let total_duration = total_frames as f64 / out_fps as f64;
 
@@ -1952,12 +2014,17 @@ pub fn export_project(
         &format!("{W}x{H}"), "-r", &out_fps.to_string(), "-i", "pipe:0",
     ]);
     let mut next_input = 1usize;
-    let mut orig_input = None;
-    if has_original_audio {
-        enc.arg("-i").arg(&video_path);
-        orig_input = Some(next_input);
-        next_input += 1;
+    let mut asset_inputs: Vec<Option<usize>> = vec![None; assets.len()];
+    if !project.audio_mute {
+        for (i, asset) in assets.iter().enumerate() {
+            if asset.has_audio {
+                enc.arg("-i").arg(dir.join(&asset.file));
+                asset_inputs[i] = Some(next_input);
+                next_input += 1;
+            }
+        }
     }
+    let has_original_audio = asset_inputs.iter().any(|x| x.is_some());
     let music_input = if let Some(mp) = &music_path {
         enc.args(["-stream_loop", "-1", "-i"]).arg(mp);
         let idx = next_input;
@@ -1966,7 +2033,12 @@ pub fn export_project(
     } else {
         None
     };
-    let audio_filter = build_mix_audio_filter(project, orig_input, music_input, total_duration);
+    let audio_filter = build_mix_audio_filter_multi(
+        project,
+        if has_original_audio { Some(asset_inputs.as_slice()) } else { None },
+        music_input,
+        total_duration,
+    );
     if let Some((filter, label)) = &audio_filter {
         enc.args([
             "-filter_complex", filter, "-map", "0:v:0", "-map", label, "-c:a", "aac", "-b:a", "192k",
@@ -2016,8 +2088,11 @@ pub fn export_project(
             continue;
         }
         for &si in &active {
-            let seg_start = project.segments[si].start;
-            if let Err(e) = feeds[si].ensure_started(&ffmpeg, &video_path, seg_start, src_fps) {
+            let seg = &project.segments[si];
+            let seg_start = seg.start;
+            let seg_asset = assets.get(seg.asset_index).unwrap_or(&assets[0]);
+            let seg_video_path = dir.join(&seg_asset.file);
+            if let Err(e) = feeds[si].ensure_started(&ffmpeg, &seg_video_path, seg_start, src_fps) {
                 for f in feeds.iter_mut() {
                     f.stop();
                 }
@@ -2095,7 +2170,7 @@ mod tests {
     use super::*;
 
     fn click(id: &str, t: f64, x: f64, y: f64) -> ClickEvent {
-        ClickEvent { id: id.into(), t, x, y, button: "left".into(), enabled: true }
+        ClickEvent { id: id.into(), t, x, y, button: "left".into(), enabled: true, asset_index: 0 }
     }
 
     fn style(mode: &str) -> ZoomStyle {
@@ -2107,12 +2182,14 @@ mod tests {
     }
 
     fn project_with_segments(segments: Vec<Segment>) -> Project {
+        let asset = Asset { file: "v.mp4".into(), name: "测试素材".into(), width: 1920, height: 1080, duration: 12.0, fps: 30.0, has_audio: true };
         Project {
             id: "p".into(),
             name: "测试".into(),
             created_at: String::new(),
             updated_at: String::new(),
-            asset: Asset { file: "v.mp4".into(), width: 1920, height: 1080, duration: 12.0, fps: 30.0, has_audio: true },
+            asset: asset.clone(),
+            assets: vec![asset],
             clicks: vec![],
             segments,
             captions: vec![],
@@ -2506,6 +2583,34 @@ mod tests {
         assert_eq!(label, "[mout]");
         assert!(filter.contains("afade=t=in:st=0:d=1.0000"));
         assert!(filter.contains("afade=t=out:st=3.5000:d=1.5000"));
+    }
+
+
+    #[test]
+    fn multi_asset_audio_filter_uses_each_segments_own_input() {
+        let mut p = project_with_segments(vec![
+            seg("a", 0.0, 2.0),
+            seg("b", 0.0, 3.0),
+        ]);
+        p.assets = vec![
+            p.asset.clone(),
+            Asset { file: "source_2.mp4".into(), name: "第二条".into(), width: 1920, height: 1080, duration: 3.0, fps: 30.0, has_audio: true },
+        ];
+        p.segments[1].asset_index = 1;
+        // 输入 2 对应素材 1，输入 5 对应素材 2
+        let (filter, label) = build_audio_filter_multi(&p, &[Some(2), Some(5)]).unwrap();
+        assert_eq!(label, "[aout]");
+        assert!(filter.contains("[2:a]atrim=start=0.0000:end=2.0000"));
+        assert!(filter.contains("[5:a]atrim=start=0.0000:end=3.0000"));
+        assert!(filter.contains("amix=inputs=2:duration=longest"));
+        assert!(filter.contains("adelay=delays=2000:all=1"));
+
+        // 第二条素材没有音轨时，只保留第一条素材的片段，不借用其他素材的音轨
+        let (solo, solo_label) = build_audio_filter_multi(&p, &[Some(2), None]).unwrap();
+        assert_eq!(solo_label, "[aout]");
+        assert!(solo.contains("[2:a]atrim=start=0.0000:end=2.0000"));
+        assert!(!solo.contains("[5:a]"));
+        assert!(!solo.contains("3.0000"));
     }
 
 }
