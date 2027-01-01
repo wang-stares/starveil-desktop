@@ -201,13 +201,20 @@ pub async fn ensure_project_preview(app: AppHandle, project_id: String) -> Resul
                 cmd.args(["-map", "0:v:0", "-map", "0:a:0?", "-c", "copy", "-movflags", "+faststart"]);
             }
             PreviewPlan::Transcode | PreviewPlan::Playable => {
+                // 预览代理只用于画面预览：缩到 1280 宽以内、高帧率压到 30fps，编码用 ultrafast，
+                // 4K 长视频也能明显加快生成速度；导出仍使用原素材不变。
+                let vf = if meta.fps > 31.0 {
+                    "fps=30,scale='min(1280,iw)':-2"
+                } else {
+                    "scale='min(1280,iw)':-2"
+                };
                 cmd.args([
                     "-map", "0:v:0", "-map", "0:a:0?",
-                    "-vf", "scale=trunc(iw/2)*2:trunc(ih/2)*2",
-                    "-c:v", "libx264", "-preset", "veryfast", "-crf", "19", "-pix_fmt", "yuv420p",
+                    "-vf", vf,
+                    "-c:v", "libx264", "-preset", "ultrafast", "-crf", "22", "-pix_fmt", "yuv420p",
                     // 关键帧密一点，WebView 拖动播放头时不用从很久以前的关键帧重新解码。
                     "-g", "30", "-keyint_min", "30",
-                    "-c:a", "aac", "-b:a", "160k",
+                    "-c:a", "aac", "-b:a", "128k",
                     "-movflags", "+faststart",
                 ]);
             }
@@ -307,6 +314,8 @@ fn extract_video_frame(
     cmd.args(["-y", "-hide_banner", "-loglevel", "error"]);
     if offset.is_finite() && offset > 0.0 {
         cmd.arg("-ss").arg(format!("{offset:.3}"));
+        // 预览图不需要帧级精准：落在最近的关键帧即可，长视频/高码率素材能省去大量回解帧时间
+        cmd.arg("-noaccurate_seek");
     }
     cmd.arg("-i").arg(src);
     let side = max_side.max(64);
@@ -473,17 +482,35 @@ pub async fn asset_thumbs(
         let cache = previews_root(&app)?;
         let key = preview_key(&src);
         let offsets = strip_offsets(asset.duration, n);
-        let mut out = Vec::with_capacity(offsets.len());
-        let mut last_err: Option<String> = None;
-        for (i, offset) in offsets.iter().enumerate() {
-            let path = cache.join(format!("asset-{key}-n{n}-s{:02}.jpg", i + 1));
-            match extract_video_frame(&ffmpeg, &src, &path, *offset, 240, 5) {
-                Ok(()) => out.push(path.to_string_lossy().to_string()),
-                Err(err) => last_err = Some(err),
+        // 限制并发 4 路：多帧同时抽，长视频也能在较短时间内出完整胶片条，同时不过度抢占 CPU
+        let workers = offsets.len().min(4).max(1);
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let slots: Vec<Mutex<Option<String>>> = (0..offsets.len()).map(|_| Mutex::new(None)).collect();
+        let first_err: Mutex<Option<String>> = Mutex::new(None);
+        std::thread::scope(|scope| {
+            for _ in 0..workers {
+                scope.spawn(|| loop {
+                    let i = next.fetch_add(1, Ordering::Relaxed);
+                    if i >= offsets.len() {
+                        break;
+                    }
+                    let path = cache.join(format!("asset-{key}-n{n}-s{:02}.jpg", i + 1));
+                    match extract_video_frame(&ffmpeg, &src, &path, offsets[i], 240, 5) {
+                        Ok(()) => *slots[i].lock() = Some(path.to_string_lossy().to_string()),
+                        Err(err) => {
+                            let mut slot = first_err.lock();
+                            if slot.is_none() {
+                                *slot = Some(err);
+                            }
+                        }
+                    }
+                });
             }
-        }
+        });
+        let out: Vec<String> = slots.into_iter().filter_map(|slot| slot.lock().take()).collect();
         if out.is_empty() {
-            return Err(last_err.unwrap_or_else(|| "无法生成时间线预览图".into()));
+            let err = first_err.lock().take();
+            return Err(err.unwrap_or_else(|| "无法生成时间线预览图".into()));
         }
         Ok(out)
     })

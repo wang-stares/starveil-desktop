@@ -53,6 +53,7 @@ export function Timeline() {
   const past = useEditor((s) => s.past.length);
   const future = useEditor((s) => s.future.length);
   const thumbsByAsset = useMedia((s) => s.thumbsByAsset);
+  const postersByAsset = useMedia((s) => s.postersByAsset);
   const assets = projectAssets(project);
 
   const [zoom, setZoom] = useState(1);
@@ -581,7 +582,9 @@ export function Timeline() {
               const selected = selectedSegmentId === seg.id;
               const segAssetIndex = Math.max(0, Math.floor(seg.assetIndex ?? 0));
               const segAsset = assets[segAssetIndex] ?? project.asset;
-              const thumbs = thumbsByAsset[segAssetIndex] ?? [];
+              const strip = thumbsByAsset[segAssetIndex] ?? [];
+              const poster = postersByAsset[segAssetIndex];
+              const thumbs = strip.length ? strip : poster ? [poster] : [];
               const count = Math.max(1, Math.min(thumbs.length || 1, Math.round(w / 76)));
               const blockThumbs: string[] = [];
               if (thumbs.length) {

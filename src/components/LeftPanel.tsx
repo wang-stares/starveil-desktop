@@ -61,34 +61,16 @@ function MediaPanel() {
   const project = useEditor((s) => s.project)!;
   const selectedSegmentId = useEditor((s) => s.selectedSegmentId);
   const thumbsByAsset = useMedia((s) => s.thumbsByAsset);
+  const postersByAsset = useMedia((s) => s.postersByAsset);
   const toast = useApp((s) => s.toast);
   const [adding, setAdding] = useState<{ done: number; total: number } | null>(null);
   const [previewOpen, setPreviewOpen] = useState(false);
   const [inspecting, setInspecting] = useState(false);
   const [importCandidates, setImportCandidates] = useState<ImportVideoCandidate[]>([]);
-  const [posters, setPosters] = useState<Record<string, string>>({});
 
   const assets = projectAssets(project);
   const selectedSeg = project.segments.find((s) => s.id === selectedSegmentId) ?? project.segments[0];
   const selectedAssetIndex = selectedSeg ? clampAssetIndex(selectedSeg.assetIndex ?? 0, assets) : 0;
-  const assetsKey = assets.map((a) => a.file).join("|");
-
-  useEffect(() => {
-    let alive = true;
-    const pid = project.id;
-    for (let i = 0; i < assets.length; i += 1) {
-      const file = assets[i].file;
-      const key = `${pid}:${file}`;
-      void api.assetPosterUrl(pid, i).then((url) => {
-        if (!alive || !url) return;
-        setPosters((prev) => (prev[key] === url ? prev : { ...prev, [key]: url }));
-      });
-    }
-    return () => {
-      alive = false;
-    };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [project.id, assetsKey]);
 
   const closeImportPreview = () => {
     if (inspecting) return;
@@ -210,8 +192,7 @@ function MediaPanel() {
 
       <div className="asset-list" aria-label="工程素材列表">
         {assets.map((asset, i) => {
-          const key = `${project.id}:${asset.file}`;
-          const thumb = thumbsByAsset[i]?.[0] ?? posters[key];
+          const thumb = thumbsByAsset[i]?.[0] ?? postersByAsset[i];
           const segCount = project.segments.filter((seg) => segmentAssetIndex(seg, assets) === i).length;
           const active = i === selectedAssetIndex;
           return (

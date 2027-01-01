@@ -270,3 +270,9 @@ GitHub Actions `.github/workflows/build.yml` 在 `windows-latest` 上依次执�
 - 抽帧函数 `extract_video_frame` 使用每次唯一的临时文件（`.out.<uuid8>.tmp.jpg`），写完后原子改名；若并发请求已写出目标文件则直接复用，避免读到半张图。
 - 前端 `Monitor` 载入素材时：桌面端并发请求 `asset_poster` 与 `asset_thumbs`，先以单张封面填充时间线，胶片条就绪后替换；若胶片条失败则保留封面，若仍为空才回退到浏览器 `generateThumbs`。浏览器演示模式继续使用 `<video>` + canvas 抽帧，并在失败时退回演示封面。
 - 时间线片段根据成片可见宽度决定显示张数（每约 76px 一张，最多 12 张），并按片段变速后的源时间区间从 12 张中均匀取样，转场重叠与修剪后仍对应真实画面。
+
+## 18. 预览速度优化（v0.18.3）
+
+- **大屏优先**：`Monitor` 载入工程只负责 `ensure_project_preview` 与并行解析各素材预览 URL；封面（`asset_poster`）与胶片条（`asset_thumbs`）统一等 `phase === "ready"` 后延迟 200ms 依次请求。封面先进 `media.postersByAsset` 共享，胶片条生成后进 `thumbsByAsset`；素材面板与时间线不再重复发起封面请求，胶片条未就绪时时间线用共享封面垫底。
+- **并行抽帧**：`asset_thumbs` 用 `std::thread::scope` 最多 4 个 worker 并发抽帧，按序号写入各自槽位保持返回顺序；`extract_video_frame` 带 `-noaccurate_seek`，预览图取最近关键帧，省去长视频回解帧。
+- **更轻的兼容预览代理**：`ensure_project_preview` 的 Transcode 分支缩放到宽不超过 1280（`scale='min(1280,iw)':-2`），源帧率高于 31fps 时先 `fps=30`，用 `libx264 -preset ultrafast -crf 22` 与 128k AAC 快速生成，关键帧仍保持 `-g 30 -keyint_min 30` 便于拖动播放头；导出继续直接读原素材。

@@ -165,51 +165,12 @@ export function Monitor() {
       try {
         const assetsNow = projectAssets(project);
         const nextUrls: Record<number, string> = {};
-        for (let i = 0; i < assetsNow.length; i += 1) {
-          nextUrls[i] = await api.projectVideoUrl(project, i);
-        }
+        const list = await Promise.all(assetsNow.map((_, i) => api.projectVideoUrl(project, i)));
+        list.forEach((u, i) => {
+          nextUrls[i] = u;
+        });
         if (!alive) return;
         useMedia.getState().setUrls(nextUrls);
-        const pid = project.id;
-        for (let i = 0; i < assetsNow.length; i += 1) {
-          const u = nextUrls[i];
-          const dur = Math.max(0.1, assetsNow[i].duration);
-          const cached = getCachedThumbs(u, dur, 12);
-          if (cached && cached.length) {
-            useMedia.getState().setThumbs(i, cached);
-            continue;
-          }
-          void (async () => {
-            const stillHere = () => alive && useMedia.getState().projectId === pid;
-            if (api.mode === "tauri") {
-              // 桌面端由 FFmpeg 抽帧：不受 WebView 编码支持与 canvas 跨源头限制影响。
-              // 先拿单张封面垫上，再换 12 张胶片条，让时间线尽快有画面。
-              let stripApplied = false;
-              let poster: string | null = null;
-              const posterP = api
-                .assetPosterUrl(pid, i)
-                .then((p) => {
-                  poster = p;
-                  if (p && !stripApplied && stillHere()) useMedia.getState().setThumbs(i, [p]);
-                  return p;
-                })
-                .catch(() => null);
-              const strip = await api.assetThumbUrls(pid, i, 12).catch(() => []);
-              if (strip.length) {
-                stripApplied = true;
-                if (stillHere()) useMedia.getState().setThumbs(i, strip);
-                return;
-              }
-              await posterP;
-              if (poster) return;
-            }
-            let thumbs = await generateThumbs(u, dur, 12);
-            if (!thumbs.length && api.mode === "browser") thumbs = ["/demo/demo-poster.jpg"];
-            if (thumbs.length && stillHere()) useMedia.getState().setThumbs(i, thumbs);
-          })().catch(() => {
-            /* 缩略图失败不影响预览 */
-          });
-        }
       } catch (err) {
         if (!alive) return;
         setPhase("error");
@@ -220,6 +181,60 @@ export function Monitor() {
       alive = false;
     };
   }, [project.id, assetsSig, retryTick]);
+
+  // 大屏首帧就绪后再依次补封面、逐条生成时间线胶片条：
+  // 打开工程时先把 CPU 全部留给预览首帧，避免封面/胶片条的 FFmpeg 抽帧把大屏拖慢。
+  useEffect(() => {
+    if (phase !== "ready") return;
+    let alive = true;
+    const pid = project.id;
+    const assetsNow = projectAssets(project);
+    const timer = window.setTimeout(() => {
+      void (async () => {
+        // 先补单张封面（素材列表与时间线先垫上），由 Monitor 统一加载到 store，避免重复请求
+        for (let i = 0; i < assetsNow.length; i += 1) {
+          if (!alive || useMedia.getState().projectId !== pid) return;
+          if (useMedia.getState().postersByAsset[i]) continue;
+          try {
+            const poster = await api.assetPosterUrl(pid, i);
+            if (poster && alive && useMedia.getState().projectId === pid) {
+              useMedia.getState().setPoster(i, poster);
+            }
+          } catch {
+            /* 单张封面失败不影响预览 */
+          }
+        }
+        for (let i = 0; i < assetsNow.length; i += 1) {
+          if (!alive || useMedia.getState().projectId !== pid) return;
+          if ((useMedia.getState().thumbsByAsset[i]?.length ?? 0) > 0) continue;
+          // 胶片条逐个素材生成，不和后续素材同时抢 CPU
+          try {
+            if (api.mode === "tauri") {
+              // 桌面端由 FFmpeg 抽帧：不受 WebView 编码支持与 canvas 跨源头限制影响
+              const strip = await api.assetThumbUrls(pid, i, 12);
+              if (strip.length && alive && useMedia.getState().projectId === pid) {
+                useMedia.getState().setThumbs(i, strip);
+              }
+            } else {
+              const u = useMedia.getState().urls[i];
+              if (!u) continue;
+              const dur = Math.max(0.1, assetsNow[i].duration);
+              const cached = getCachedThumbs(u, dur, 12);
+              let thumbs = cached && cached.length ? cached : await generateThumbs(u, dur, 12);
+              if (!thumbs.length) thumbs = ["/demo/demo-poster.jpg"];
+              if (alive && useMedia.getState().projectId === pid) useMedia.getState().setThumbs(i, thumbs);
+            }
+          } catch {
+            /* 缩略图失败不影响预览，时间线继续用封面 */
+          }
+        }
+      })();
+    }, 200);
+    return () => {
+      alive = false;
+      window.clearTimeout(timer);
+    };
+  }, [phase, project.id, assetsSig]);
 
   // 自定义背景图片：从工程目录加载，加载完成后重绘预览
   useEffect(() => {
