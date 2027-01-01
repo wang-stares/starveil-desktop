@@ -1,15 +1,15 @@
-//! 素材库、设置、更新与全局弹层。
+//! 设置弹窗、更新、公告与全局弹层。
 
-use crate::app::{paint_badge, paint_thumb_placeholder, Screen, StarVeilApp, Toast, APP_VERSION};
+use crate::app::{StarVeilApp, APP_VERSION};
 use crate::bus::AppEvent;
+use crate::icons;
 use crate::library::{self, LibraryItem};
 use crate::theme::{self, *};
 use crate::updater::{self, DownloadRequest, UpdateInfo, UpdateProgress};
-use eframe::egui::{self, Align, Align2, Color32, CornerRadius, FontId, Frame, Layout, Margin, RichText, ScrollArea, Sense, Stroke, Ui, Vec2};
-use std::path::PathBuf;
+use eframe::egui::{self, Align, Align2, Color32, CornerRadius, FontId, Frame, Layout, Margin, Rect, RichText, ScrollArea, Sense, Stroke, Ui, Vec2};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 pub struct UpdateUi {
     pub checking: bool,
@@ -35,199 +35,601 @@ impl UpdateUi {
     }
 }
 
+const TABS: [&str; 5] = ["通用", "素材库", "场景模板", "快捷键", "关于与更新"];
+
+fn divider(ui: &mut Ui) {
+    let w = ui.available_width();
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(w, 1.0), Sense::hover());
+    ui.painter().rect_filled(rect, 0.0, Color32::from_rgba_unmultiplied(24, 24, 22, 14));
+}
+
+fn group_label(ui: &mut Ui, text: &str) {
+    ui.add_space(10.0);
+    ui.label(theme::bold(text, 11.5, Color32::from_rgb(107, 112, 128)));
+    ui.add_space(5.0);
+}
+
+fn group_card(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
+    Frame::new()
+        .fill(SURFACE)
+        .stroke(Stroke::new(1.0, BORDER))
+        .corner_radius(CornerRadius::same(18))
+        .inner_margin(Margin::symmetric(16, 8))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            add(ui);
+        });
+}
+
+fn setting_row(ui: &mut Ui, title: &str, desc: &str, add_right: impl FnOnce(&mut Ui)) {
+    ui.add_space(4.0);
+    ui.horizontal(|ui| {
+        ui.vertical(|ui| {
+            ui.label(theme::bold(title, 12.5, TEXT));
+            if !desc.is_empty() {
+                ui.add_space(1.0);
+                ui.label(RichText::new(desc).size(11.0).color(Color32::from_rgb(138, 141, 153)));
+            }
+        });
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            add_right(ui);
+        });
+    });
+    ui.add_space(4.0);
+}
+
+fn choice_seg(ui: &mut Ui, value: &mut String, options: &[(&str, &str)], item_w: f32) -> bool {
+    let mut changed = false;
+    let n = options.len();
+    let w = item_w * n as f32 + 4.0;
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(w, 28.0), Sense::hover());
+    ui.painter().rect_filled(rect, CornerRadius::same(14), Color32::from_rgb(237, 240, 245));
+    for (i, (id, label)) in options.iter().enumerate() {
+        let r = Rect::from_min_size(rect.min + Vec2::new(2.0 + i as f32 * item_w, 2.0), Vec2::new(item_w - 2.0, 24.0));
+        let resp = ui.interact(r, ui.id().with(("cseg", rect.min.x as i32, rect.min.y as i32, i)), Sense::click());
+        let sel = value.as_str() == *id;
+        if sel {
+            ui.painter().rect_filled(r, CornerRadius::same(11), SURFACE);
+            ui.painter().rect_stroke(r, CornerRadius::same(11), Stroke::new(1.0, Color32::from_rgba_unmultiplied(20, 28, 46, 20)), egui::StrokeKind::Inside);
+        }
+        ui.painter().text(r.center(), Align2::CENTER_CENTER, *label, if sel { theme::bold_font(11.0) } else { FontId::proportional(11.0) }, if sel { TEXT } else { TEXT2 });
+        if resp.clicked() && !sel {
+            *value = (*id).to_string();
+            changed = true;
+        }
+    }
+    changed
+}
+
+fn keycap(ui: &mut Ui, label: &str) {
+    Frame::new()
+        .fill(Color32::from_rgb(247, 248, 251))
+        .stroke(Stroke::new(1.0, BORDER_STRONG))
+        .corner_radius(CornerRadius::same(7))
+        .inner_margin(Margin::symmetric(8, 3))
+        .show(ui, |ui| {
+            ui.label(theme::bold(label, 11.0, TEXT));
+        });
+}
+
 impl StarVeilApp {
-    pub fn show_library_page(&mut self, ui: &mut Ui, _frame: &eframe::Frame) {
-        ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-            ui.add_space(22.0);
-            let w = 980.0_f32.min(ui.available_width() - 40.0);
-            let left = ((ui.available_width() - w) * 0.5).max(20.0);
-            ui.horizontal(|ui| {
-                ui.add_space(left);
-                ui.vertical(|ui| {
-                    ui.set_width(w);
-                    ui.horizontal(|ui| {
-                        ui.vertical(|ui| {
-                            ui.label(RichText::new("素材库").strong().size(25.0).color(TEXT));
-                            ui.label(RichText::new("把常用视频、配乐收进来，随时拿去开工程或配乐。").size(13.0).color(MUTED));
-                        });
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if theme::soft_button(ui, "扫描本地媒体").clicked() {
-                                self.scan_local();
-                            }
-                            if theme::primary_button(ui, "＋ 导入素材").clicked() {
-                                self.import_library_files();
-                            }
-                            if ui.add(egui::Button::new(RichText::new("刷新").color(MUTED)).frame(false)).clicked() {
-                                self.refresh_library();
-                            }
-                        });
-                    });
-                    ui.add_space(12.0);
-                    ui.horizontal(|ui| {
-                        let mut f = self.library_filter.clone();
-                        if theme::segmented(ui, &mut f, &[("all", "全部"), ("video", "视频"), ("audio", "配乐")]) {
-                            self.library_filter = f;
-                        }
-                        ui.add_space(10.0);
-                        egui::ComboBox::from_id_salt("library_sort")
-                            .selected_text(match self.library_sort.as_str() {
-                                "name" => "名称 A→Z",
-                                "name_desc" => "名称 Z→A",
-                                "dur_long" => "时长最长",
-                                "dur_short" => "时长最短",
-                                "size_big" => "文件最大",
-                                "size_small" => "文件最小",
-                                _ => "最近添加",
-                            })
-                            .width(126.0)
-                            .show_ui(ui, |ui| {
-                                ui.selectable_value(&mut self.library_sort, "recent".into(), "最近添加");
-                                ui.selectable_value(&mut self.library_sort, "name".into(), "名称 A→Z");
-                                ui.selectable_value(&mut self.library_sort, "name_desc".into(), "名称 Z→A");
-                                ui.selectable_value(&mut self.library_sort, "dur_long".into(), "时长最长");
-                                ui.selectable_value(&mut self.library_sort, "dur_short".into(), "时长最短");
-                                ui.selectable_value(&mut self.library_sort, "size_big".into(), "文件最大");
-                                ui.selectable_value(&mut self.library_sort, "size_small".into(), "文件最小");
-                            });
-                    });
-                    ui.add_space(12.0);
+    pub fn show_settings_modal(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        let Some(mut tab) = self.settings_modal else { return };
+        let screen = ctx.content_rect();
+        let w = 860.0_f32.min(screen.width() - 80.0);
+        let h = 680.0_f32.min(screen.height() - 80.0);
+        let mut close = false;
+        let mut changed = false;
 
-                    if self.library_loading {
-                        ui.horizontal(|ui| {
-                            ui.spinner();
-                            ui.label(RichText::new("正在读取素材库…").color(MUTED));
-                        });
-                    }
-                    if self.library_items.is_empty() && !self.library_loading {
-                        theme::card().inner_margin(Margin::same(26)).show(ui, |ui| {
-                            ui.vertical_centered(|ui| {
-                                ui.label(RichText::new("素材库还是空的").strong().size(16.0).color(TEXT));
-                                ui.add_space(4.0);
-                                ui.label(RichText::new("导入一段视频或一首配乐，之后开新工程时就不必反复找文件。").size(13.0).color(MUTED));
-                                ui.add_space(12.0);
-                                if theme::primary_button(ui, "＋ 导入素材").clicked() {
-                                    self.import_library_files();
-                                }
-                            });
-                        });
-                    }
+        egui::Area::new(egui::Id::new("settings_backdrop"))
+            .order(egui::Order::Middle)
+            .fixed_pos(screen.min)
+            .show(ctx, |ui| {
+                let (rect, resp) = ui.allocate_exact_size(screen.size(), Sense::click());
+                ui.painter().rect_filled(rect, 0.0, Color32::from_black_alpha(120));
+                if resp.clicked() {
+                    close = true;
+                }
+            });
 
-                    let mut items: Vec<LibraryItem> = self.library_items.iter()
-                        .filter(|it| self.library_filter == "all" || it.kind == self.library_filter)
-                        .cloned().collect();
-                    match self.library_sort.as_str() {
-                        "name" => items.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase())),
-                        "name_desc" => items.sort_by(|a, b| b.name.to_lowercase().cmp(&a.name.to_lowercase())),
-                        "dur_long" => items.sort_by(|a, b| b.duration.partial_cmp(&a.duration).unwrap_or(std::cmp::Ordering::Equal)),
-                        "dur_short" => items.sort_by(|a, b| a.duration.partial_cmp(&b.duration).unwrap_or(std::cmp::Ordering::Equal)),
-                        "size_big" => items.sort_by(|a, b| b.size.cmp(&a.size)),
-                        "size_small" => items.sort_by(|a, b| a.size.cmp(&b.size)),
-                        _ => items.sort_by(|a, b| b.added_at.cmp(&a.added_at)),
+        egui::Area::new(egui::Id::new("settings_modal"))
+            .order(egui::Order::Foreground)
+            .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
+            .show(ctx, |ui| {
+                let (rect, _) = ui.allocate_exact_size(Vec2::new(w, h), Sense::hover());
+                let bg = Color32::from_rgb(247, 248, 250);
+                theme::soft_shadow(ui.painter(), rect, 24, 68);
+                ui.painter().rect(rect, CornerRadius::same(24), bg, Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 180)), egui::StrokeKind::Inside);
+                ui.painter().rect_stroke(rect, CornerRadius::same(24), Stroke::new(1.0, BORDER_STRONG), egui::StrokeKind::Inside);
+
+                // 头部
+                let p = ui.painter();
+                p.text(rect.min + Vec2::new(26.0, 16.0), Align2::LEFT_TOP, "设置", theme::bold_font(24.0), Color32::from_rgb(20, 22, 28));
+                p.text(rect.min + Vec2::new(26.0, 53.0), Align2::LEFT_TOP, "录制与导出、素材库、场景模板、快捷键与关于 · 改动即时保存在本机", FontId::proportional(11.5), Color32::from_rgb(138, 141, 153));
+
+                let close_rect = Rect::from_min_size(egui::pos2(rect.right() - 26.0 - 32.0, rect.top() + 16.0), Vec2::splat(32.0));
+                let close_resp = ui.allocate_rect(close_rect, Sense::click());
+                let ch = close_resp.hovered();
+                ui.painter().circle_filled(close_rect.center(), 16.0, if ch { Color32::from_rgb(222, 226, 234) } else { Color32::from_rgb(233, 236, 241) });
+                icons::close(ui.painter(), Rect::from_center_size(close_rect.center(), Vec2::splat(14.0)), if ch { TEXT } else { TEXT2 });
+                if close_resp.clicked() {
+                    close = true;
+                }
+
+                // 顶部胶囊 tab
+                let tab_rect = Rect::from_min_size(egui::pos2(rect.left() + 26.0, rect.top() + 82.0), Vec2::new(w - 52.0, 34.0));
+                ui.painter().rect_filled(tab_rect, CornerRadius::same(17), Color32::from_rgb(233, 236, 241));
+                let item_w = (tab_rect.width() - 8.0) / TABS.len() as f32;
+                let tab_icons: [theme::IconFn; 5] = [icons::sliders, icons::video, icons::layers, icons::flag, icons::shield];
+                for (i, label) in TABS.iter().enumerate() {
+                    let r = Rect::from_min_size(tab_rect.min + Vec2::new(4.0 + i as f32 * item_w, 4.0), Vec2::new(item_w - 2.0, 26.0));
+                    let resp = ui.interact(r, ui.id().with(("settings_tab", i)), Sense::click());
+                    let sel = tab == i;
+                    if sel {
+                        ui.painter().rect_filled(r, CornerRadius::same(13), SURFACE);
+                        ui.painter().rect_stroke(r, CornerRadius::same(13), Stroke::new(1.0, Color32::from_rgba_unmultiplied(20, 28, 46, 18)), egui::StrokeKind::Inside);
                     }
-                    let mut to_remove: Option<String> = None;
-                    let mut to_open: Option<String> = None;
-                    let mut to_attach: Option<String> = None;
-                    let cols = 3usize.max((w / 300.0).floor() as usize);
-                    let gap = 12.0;
-                    let cw = (w - gap * (cols as f32 - 1.0)) / cols as f32;
-                    let mut idx = 0;
-                    while idx < items.len() {
-                        ui.horizontal(|ui| {
-                            for _ in 0..cols {
-                                if idx >= items.len() {
-                                    break;
-                                }
-                                let it = &items[idx];
-                                let frame_resp = Frame::new()
-                                    .fill(SURFACE)
-                                    .stroke(Stroke::new(1.0, BORDER))
-                                    .corner_radius(CornerRadius::same(14))
-                                    .inner_margin(Margin::same(14))
-                                    .show(ui, |ui| {
-                                        ui.set_width(cw - 28.0);
-                                        let is_video = it.kind == "video";
-                                        let (rect, _) = ui.allocate_exact_size(Vec2::new(cw - 28.0, 92.0), Sense::hover());
-                                        ui.painter().rect_filled(rect, CornerRadius::same(10), if is_video { Color32::from_rgb(226, 234, 248) } else { Color32::from_rgb(232, 242, 238) });
-                                        let icon = if is_video { "▶" } else { "♪" };
-                                        ui.painter().text(rect.center(), Align2::CENTER_CENTER, icon, FontId::proportional(30.0), if is_video { Color32::from_rgb(74, 120, 210) } else { Color32::from_rgb(48, 144, 102) });
-                                        ui.add_space(8.0);
-                                        ui.label(RichText::new(theme::truncate(&it.name, 22)).strong().size(14.0).color(TEXT));
-                                        let meta = if is_video {
-                                            format!("{}×{} · {} · {}", it.width, it.height, format_duration_short(it.duration), fmt_size(it.size))
-                                        } else {
-                                            format!("{} · {}", format_duration_short(it.duration), fmt_size(it.size))
-                                        };
-                                        ui.label(RichText::new(meta).size(11.5).color(MUTED));
-                                        ui.add_space(6.0);
-                                        ui.horizontal(|ui| {
-                                            if is_video {
-                                                if theme::soft_button(ui, "开新工程").clicked() {
-                                                    to_open = Some(it.id.clone());
-                                                }
-                                            } else {
-                                                let in_editor = self.editor.is_some();
-                                                ui.add_enabled_ui(in_editor, |ui| {
-                                                    if theme::soft_button(ui, "加入当前工程").clicked() {
-                                                        to_attach = Some(it.id.clone());
-                                                    }
-                                                });
-                                            }
-                                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                                if ui.add(egui::Button::new(RichText::new("移除").size(12.0).color(DANGER)).frame(false)).clicked() {
-                                                    to_remove = Some(it.id.clone());
-                                                }
-                                            });
-                                        });
-                                    });
-                                let _ = frame_resp;
-                                ui.add_space(gap);
-                                idx += 1;
-                            }
-                        });
-                        ui.add_space(gap);
+                    let color = if sel { Color32::from_rgb(36, 84, 199) } else { Color32::from_rgb(102, 107, 123) };
+                    let g = ui.painter().layout_no_wrap((*label).to_string(), if sel { theme::bold_font(11.5) } else { FontId::proportional(11.5) }, color);
+                    let content_w = 14.0 + 5.0 + g.size().x;
+                    let x0 = r.center().x - content_w * 0.5;
+                    tab_icons[i](ui.painter(), Rect::from_center_size(egui::pos2(x0 + 7.0, r.center().y), Vec2::splat(14.0)), color);
+                    ui.painter().galley(egui::pos2(x0 + 19.0, r.center().y - g.size().y * 0.5), g, color);
+                    if resp.clicked() {
+                        tab = i;
                     }
-                    if let Some(id) = to_remove {
-                        match library::remove_library_item(&self.paths, &id) {
-                            Ok(_) => {
-                                self.toast("已从素材库移除", true);
-                                self.refresh_library();
-                            }
-                            Err(e) => self.toast(format!("移除失败：{e}"), false),
+                }
+
+                // 内容区
+                let body_rect = Rect::from_min_max(
+                    egui::pos2(rect.left() + 26.0, tab_rect.bottom() + 12.0),
+                    egui::pos2(rect.right() - 26.0, rect.bottom() - 50.0),
+                );
+                let ctx_clone = ui.ctx().clone();
+                ui.scope_builder(egui::UiBuilder::new().max_rect(body_rect).layout(Layout::top_down(Align::Min)), |ui| {
+                    ui.set_clip_rect(body_rect);
+                    ScrollArea::vertical().id_salt(("settings_body", tab)).auto_shrink([false, false]).max_height(body_rect.height()).show(ui, |ui| {
+                        ui.set_width(body_rect.width() - 6.0);
+                        match tab {
+                            0 => changed |= self.settings_general_tab(ui),
+                            1 => self.settings_library_tab(ui),
+                            2 => self.settings_scenes_tab(ui),
+                            3 => self.settings_shortcuts_tab(ui),
+                            _ => changed |= self.settings_about_tab(ui, &ctx_clone),
                         }
-                    }
-                    if let Some(id) = to_open {
-                        match library::create_project_from_library(&self.paths, &id) {
-                            Ok(p) => {
-                                self.screen = Screen::Home;
-                                self.open_editor(p);
-                                self.reload_projects();
-                            }
-                            Err(e) => self.toast(format!("创建工程失败：{e}"), false),
-                        }
-                    }
-                    if let Some(id) = to_attach {
-                        if let Some(ed) = self.editor.as_mut() {
-                            match library::attach_library_music(&self.paths, &ed.project.id, &id) {
-                                Ok(track) => {
-                                    ed.apply_music(track);
-                                    self.toast("已设为当前工程配乐", true);
-                                }
-                                Err(e) => self.toast(format!("设置配乐失败：{e}"), false),
-                            }
-                        }
-                    }
-                    ui.add_space(24.0);
+                        ui.add_space(14.0);
+                    });
                 });
+
+                // 底部状态栏
+                let foot_y = rect.bottom() - 25.0;
+                ui.painter().line_segment([egui::pos2(rect.left(), rect.bottom() - 50.0), egui::pos2(rect.right(), rect.bottom() - 50.0)], Stroke::new(1.0, Color32::from_rgba_unmultiplied(24, 24, 22, 16)));
+                icons::shield(ui.painter(), Rect::from_center_size(egui::pos2(rect.left() + 32.0, foot_y), Vec2::splat(13.0)), Color32::from_rgb(12, 140, 86));
+                ui.painter().text(egui::pos2(rect.left() + 44.0, foot_y), Align2::LEFT_CENTER, "数据仅保存在本机 · 无联网遥测", FontId::proportional(11.0), Color32::from_rgb(138, 141, 153));
+                let ver = format!("StarVeil Desktop v{}", APP_VERSION);
+                let vg = ui.painter().layout_no_wrap(ver, FontId::monospace(11.0), Color32::from_rgb(138, 141, 153));
+                ui.painter().galley(egui::pos2(rect.right() - 26.0 - vg.size().x, foot_y - vg.size().y * 0.5), vg, Color32::from_rgb(138, 141, 153));
+            });
+
+        if close {
+            self.settings_modal = None;
+        } else if self.settings_modal.is_some() {
+            self.settings_modal = Some(tab);
+        }
+        if changed {
+            self.settings.save(&self.paths);
+        }
+    }
+
+    fn settings_general_tab(&mut self, ui: &mut Ui) -> bool {
+        let mut changed = false;
+        group_label(ui, "启动与窗口");
+        group_card(ui, |ui| {
+            let mut auto = self.settings.autostart;
+            if theme::switch_row(ui, "开机自启动", "登录 Windows 后自动启动星幕，默认开启。", &mut auto) {
+                match crate::autostart::set_autostart(auto) {
+                    Ok(_) => { self.settings.autostart = auto; changed = true; }
+                    Err(e) => self.toast(format!("设置开机自启动失败：{e}"), false),
+                }
+            }
+            divider(ui);
+            let mut au = self.settings.auto_update;
+            if theme::switch_row(ui, "自动检查并下载更新", "启动时静默检查新版本，发现后在后台下载安装包，下载完成再提示安装。", &mut au) {
+                self.settings.auto_update = au; changed = true;
+            }
+            divider(ui);
+            let mut ctt = self.settings.close_to_tray;
+            if theme::switch_row(ui, "关闭时留在系统托盘", "点右上角关闭只隐藏主窗口，录制、导出和下载继续运行；从托盘菜单可彻底退出。", &mut ctt) {
+                self.settings.close_to_tray = ctt; changed = true;
+            }
+            divider(ui);
+            let mut hide = self.settings.record_hide_window;
+            if theme::switch_row(ui, "录制时收起主窗口", "开始录制后隐藏主窗口，只保留小悬浮岛，避免把星幕自己录进画面；可在录制页随时改回。", &mut hide) {
+                self.settings.record_hide_window = hide; self.record.hide_window = hide; changed = true;
+            }
+        });
+
+        group_label(ui, "默认导出设置");
+        group_card(ui, |ui| {
+            let mut codec = self.settings.export_codec.clone();
+            if setting_row_changed(ui, "编码格式", "H.264 兼容性最好，H.265 / HEVC 体积更小。", || {
+            }, &mut codec, &[("h264", "H.264"), ("hevc", "H.265 / HEVC")], 92.0) {
+                self.settings.export_codec = codec; changed = true;
+            }
+            divider(ui);
+            let mut h = self.settings.export_height.to_string();
+            setting_row(ui, "输出高度", "导出对话框会以这里的值作为默认，单个工程仍可单独调整。", |ui| {
+                if choice_seg(ui, &mut h, &[("720", "720p"), ("1080", "1080p"), ("1440", "2K"), ("2160", "4K")], 58.0) {
+                    if let Ok(v) = h.parse::<u32>() { self.settings.export_height = v; changed = true; }
+                }
+            });
+            divider(ui);
+            let mut f = self.settings.export_fps.to_string();
+            setting_row(ui, "帧率上限", "按源素材帧率取上限，不会强行补帧。", |ui| {
+                if choice_seg(ui, &mut f, &[("30", "30"), ("60", "60"), ("120", "120")], 50.0) {
+                    if let Ok(v) = f.parse::<u32>() { self.settings.export_fps = v; changed = true; }
+                }
+            });
+            divider(ui);
+            let mut q = self.settings.export_quality.to_string();
+            setting_row(ui, "编码质量", "数值越小越清晰、文件越大；18 为推荐值。", |ui| {
+                if choice_seg(ui, &mut q, &[("14", "极佳"), ("18", "高质量"), ("22", "标准"), ("26", "更小")], 50.0) {
+                    if let Ok(v) = q.parse::<u32>() { self.settings.export_quality = v; changed = true; }
+                }
             });
         });
 
-        self.show_scan_modal(ui.ctx());
+        group_label(ui, "默认录制设置");
+        group_card(ui, |ui| {
+            let mut f = self.settings.record_fps.to_string();
+            setting_row(ui, "录制帧率", "常用 30 / 60 fps，高帧率适合录游戏或快速滚动。", |ui| {
+                if choice_seg(ui, &mut f, &[("30", "30"), ("60", "60"), ("90", "90"), ("120", "120"), ("144", "144")], 42.0) {
+                    if let Ok(v) = f.parse::<u32>() { self.settings.record_fps = v; self.record.fps = v; changed = true; }
+                }
+            });
+            divider(ui);
+            let mut q = self.settings.record_crf.to_string();
+            setting_row(ui, "录制画质", "标准体积小，无损适合需要二次调色的素材。", |ui| {
+                if choice_seg(ui, &mut q, &[("22", "标准"), ("18", "精细"), ("14", "无损")], 54.0) {
+                    if let Ok(v) = q.parse::<u32>() { self.settings.record_crf = v; self.record.crf = v; changed = true; }
+                }
+            });
+            divider(ui);
+            let mut mic = self.settings.record_mic;
+            if theme::switch_row(ui, "麦克风讲解", "同时录下麦克风声音。", &mut mic) { self.settings.record_mic = mic; self.record.mic = mic; changed = true; }
+            divider(ui);
+            let mut sys = self.settings.record_system_audio;
+            if theme::switch_row(ui, "系统声音", "录下正在播放的电脑声音。", &mut sys) { self.settings.record_system_audio = sys; self.record.system_audio = sys; changed = true; }
+            divider(ui);
+            let mut clicks = self.settings.record_clicks;
+            if theme::switch_row(ui, "点击自动运镜", "记录鼠标点击位置，自动生成推近运镜与点击涟漪。", &mut clicks) { self.settings.record_clicks = clicks; self.record.clicks = clicks; changed = true; }
+            divider(ui);
+            let mut pos = self.settings.island_position.clone();
+            setting_row(ui, "悬浮岛位置", "录制时小岛停靠的位置。", |ui| {
+                if choice_seg(ui, &mut pos, &[("top-center", "顶部"), ("top-left", "左上"), ("top-right", "右上"), ("bottom-center", "底部")], 46.0) {
+                    self.settings.island_position = pos.clone(); self.record.island_position = pos.clone(); changed = true;
+                }
+            });
+        });
+
+        group_label(ui, "FFmpeg 与合成引擎");
+        group_card(ui, |ui| {
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                if self.ffmpeg_ok {
+                    theme::chip(ui, "就绪", SUCCESS, SUCCESS_SOFT);
+                } else {
+                    theme::chip(ui, "不可用", DANGER, DANGER_SOFT);
+                }
+                ui.label(RichText::new(theme::truncate(&self.ffmpeg_version, 64)).size(11.5).color(MUTED));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if theme::soft_button(ui, "重新检测").clicked() {
+                        let st = crate::ffmpeg::ffmpeg_status(&self.paths);
+                        self.ffmpeg_ok = st.ok;
+                        self.ffmpeg_version = st.version;
+                    }
+                });
+            });
+            ui.add_space(6.0);
+            Frame::new().fill(Color32::from_rgb(240, 244, 252)).corner_radius(CornerRadius::same(10)).inner_margin(Margin::symmetric(10, 8)).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.label(RichText::new("libx264 / hevc_nvenc / aac  ·  原生 D3D11 + Media Foundation 预览  ·  FFmpeg 逐帧合成导出").family(egui::FontFamily::Monospace).size(10.5).color(Color32::from_rgb(66, 86, 132)));
+            });
+            ui.add_space(6.0);
+        });
+        changed
+    }
+
+    fn settings_library_tab(&mut self, ui: &mut Ui) {
+        ui.add_space(6.0);
+        ui.label(theme::bold("素材库", 16.0, TEXT));
+        ui.add_space(2.0);
+        ui.label(RichText::new("把常用视频、配乐收进来，随时拿去开工程或配乐。").size(11.5).color(MUTED));
+        ui.add_space(10.0);
+        let mut filter = if self.library_filter == "audio" { "audio".to_string() } else { "video".to_string() };
+        group_card(ui, |ui| {
+            ui.add_space(4.0);
+            theme::segmented_pill(ui, &mut filter, &[("video".to_string(), "视频素材"), ("audio".to_string(), "音乐素材")]);
+            ui.add_space(8.0);
+            let cw = (ui.available_width() - 10.0) * 0.5;
+            ui.horizontal(|ui| {
+                if theme::action_pill(ui, "一键扫描本地视频", Some(icons::search), Some(cw), 38.0, PillKind::Primary).clicked() {
+                    self.scan_local();
+                }
+                ui.add_space(10.0);
+                if theme::action_pill(ui, "导入本地视频", Some(icons::upload), Some(cw), 38.0, PillKind::Ghost).clicked() {
+                    self.import_library_files();
+                }
+            });
+            ui.add_space(2.0);
+            if let Some(list) = self.scan_candidates.clone() {
+                ui.label(RichText::new(format!("扫描到 {} 个本地视频，可在弹窗中挑选加入素材库。", list.len())).size(11.0).color(MUTED));
+            } else {
+                ui.label(RichText::new("扫描会查找视频、下载、桌面等常用目录；导入则按你的选择加入，不会改动原文件。").size(11.0).color(MUTED));
+            }
+            ui.add_space(4.0);
+        });
+        ui.add_space(10.0);
+        if filter != self.library_filter {
+            self.library_filter = filter.clone();
+        }
+        ui.horizontal(|ui| {
+            let count = self.library_items.iter().filter(|it| it.kind == filter).count();
+            ui.label(theme::bold(&format!("素材库 · {}", count), 12.5, TEXT));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                egui::ComboBox::from_id_salt("library_sort_modal")
+                    .selected_text(match self.library_sort.as_str() {
+                        "name" => "名称 A→Z",
+                        "name_desc" => "名称 Z→A",
+                        "dur_long" => "时长最长",
+                        "dur_short" => "时长最短",
+                        "size_big" => "文件最大",
+                        "size_small" => "文件最小",
+                        _ => "最近添加",
+                    })
+                    .width(118.0)
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut self.library_sort, "recent".into(), "最近添加");
+                        ui.selectable_value(&mut self.library_sort, "name".into(), "名称 A→Z");
+                        ui.selectable_value(&mut self.library_sort, "name_desc".into(), "名称 Z→A");
+                        ui.selectable_value(&mut self.library_sort, "dur_long".into(), "时长最长");
+                        ui.selectable_value(&mut self.library_sort, "dur_short".into(), "时长最短");
+                        ui.selectable_value(&mut self.library_sort, "size_big".into(), "文件最大");
+                        ui.selectable_value(&mut self.library_sort, "size_small".into(), "文件最小");
+                    });
+            });
+        });
+        ui.add_space(6.0);
+        let mut items: Vec<LibraryItem> = self.library_items.iter().filter(|it| it.kind == filter).cloned().collect();
+        match self.library_sort.as_str() {
+            "name" => items.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase())),
+            "name_desc" => items.sort_by(|a, b| b.name.to_lowercase().cmp(&a.name.to_lowercase())),
+            "dur_long" => items.sort_by(|a, b| b.duration.partial_cmp(&a.duration).unwrap_or(std::cmp::Ordering::Equal)),
+            "dur_short" => items.sort_by(|a, b| a.duration.partial_cmp(&b.duration).unwrap_or(std::cmp::Ordering::Equal)),
+            "size_big" => items.sort_by(|a, b| b.size.cmp(&a.size)),
+            "size_small" => items.sort_by(|a, b| a.size.cmp(&b.size)),
+            _ => items.sort_by(|a, b| b.added_at.cmp(&a.added_at)),
+        }
+        if self.library_loading {
+            ui.horizontal(|ui| { ui.spinner(); ui.label(RichText::new("正在读取素材库…").size(12.0).color(MUTED)); });
+        }
+        if items.is_empty() && !self.library_loading {
+            let (r, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 120.0), Sense::hover());
+            theme::soft_shadow(ui.painter(), r, 16, 12);
+            ui.painter().rect(r, CornerRadius::same(16), SURFACE, Stroke::new(1.0, BORDER), egui::StrokeKind::Inside);
+            ui.painter().text(r.center() - Vec2::new(0.0, 12.0), Align2::CENTER_CENTER, "素材库还是空的。", theme::bold_font(13.5), TEXT);
+            ui.painter().text(r.center() + Vec2::new(0.0, 12.0), Align2::CENTER_CENTER, "导入一段视频或一首配乐，之后开新工程时就不必反复找文件。", FontId::proportional(11.5), MUTED);
+            return;
+        }
+        let mut to_remove: Option<String> = None;
+        let mut to_open: Option<String> = None;
+        let mut to_attach: Option<String> = None;
+        Frame::new().fill(SURFACE).stroke(Stroke::new(1.0, BORDER)).corner_radius(CornerRadius::same(16)).inner_margin(Margin::symmetric(14, 6)).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            let total = items.len();
+            for (idx, it) in items.iter().enumerate() {
+                ui.add_space(5.0);
+                ui.horizontal(|ui| {
+                    let is_video = it.kind == "video";
+                    let (thumb, _) = ui.allocate_exact_size(Vec2::splat(42.0), Sense::hover());
+                    ui.painter().rect_filled(thumb, CornerRadius::same(10), if is_video { Color32::from_rgb(232, 239, 255) } else { Color32::from_rgb(232, 244, 238) });
+                    if is_video { icons::video(ui.painter(), Rect::from_center_size(thumb.center(), Vec2::splat(18.0)), PRIMARY_DARK); } else { icons::music(ui.painter(), Rect::from_center_size(thumb.center(), Vec2::splat(18.0)), SUCCESS); }
+                    ui.add_space(4.0);
+                    ui.vertical(|ui| {
+                        ui.label(theme::bold(&theme::truncate(&it.name, 34), 12.5, TEXT));
+                        let meta = if is_video {
+                            format!("{}×{} · {} · {}", it.width, it.height, theme::format_duration_short(it.duration), fmt_size(it.size))
+                        } else {
+                            format!("{} · {}", theme::format_duration_short(it.duration), fmt_size(it.size))
+                        };
+                        ui.label(RichText::new(meta).size(11.0).color(MUTED));
+                    });
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui.add(egui::Button::new(RichText::new("移除").size(11.0).color(MUTED)).frame(false)).clicked() {
+                            to_remove = Some(it.id.clone());
+                        }
+                        if is_video {
+                            if theme::soft_button(ui, "开新工程").clicked() { to_open = Some(it.id.clone()); }
+                        } else {
+                            let in_editor = self.editor.is_some();
+                            ui.add_enabled_ui(in_editor, |ui| {
+                                if theme::soft_button(ui, "加入当前工程").clicked() { to_attach = Some(it.id.clone()); }
+                            });
+                        }
+                    });
+                });
+                ui.add_space(5.0);
+                if idx + 1 < total { divider(ui); }
+            }
+        });
+        if let Some(id) = to_remove {
+            match library::remove_library_item(&self.paths, &id) {
+                Ok(_) => { self.toast("已从素材库移除", true); self.refresh_library(); }
+                Err(e) => self.toast(format!("移除失败：{e}"), false),
+            }
+        }
+        if let Some(id) = to_open {
+            match library::create_project_from_library(&self.paths, &id) {
+                Ok(p) => {
+                    self.settings_modal = None;
+                    self.screen = crate::app::Screen::Home;
+                    self.open_editor(p);
+                    self.reload_projects();
+                }
+                Err(e) => self.toast(format!("创建工程失败：{e}"), false),
+            }
+        }
+        if let Some(id) = to_attach {
+            if let Some(ed) = self.editor.as_mut() {
+                match library::attach_library_music(&self.paths, &ed.project.id, &id) {
+                    Ok(track) => { ed.apply_music(track); self.toast("已设为当前工程配乐", true); }
+                    Err(e) => self.toast(format!("设置配乐失败：{e}"), false),
+                }
+            }
+        }
+    }
+
+    fn settings_scenes_tab(&mut self, ui: &mut Ui) {
+        ui.add_space(6.0);
+        ui.label(theme::bold("场景模板", 16.0, TEXT));
+        ui.add_space(2.0);
+        ui.label(RichText::new("给成片换一套舞台底色与留白；应用到当前工程后仍可在右侧「画布」里细调。").size(11.5).color(MUTED));
+        ui.add_space(12.0);
+        let presets: [(&str, &str, &str, &str, &str, f64); 4] = [
+            ("雾光蓝", "适合日常记录与口播，清爽的蓝紫渐变。", "#12224A", "#3C6DF0", "#0A1024", 135.0),
+            ("深夜墨", "低亮度深蓝背景，让画面本身更突出。", "#07090F", "#1B2A4A", "#05070C", 160.0),
+            ("奶油晨光", "暖纸色舞台，适合书信、手作与生活片段。", "#F5EEE5", "#E3D2BF", "#8C6F52", 135.0),
+            ("纯黑留白", "纯黑背景配细窄边距，接近影院画幅。", "#050507", "#15161B", "#000000", 180.0),
+        ];
+        let cw = (ui.available_width() - 12.0) * 0.5;
+        for chunk in presets.chunks(2) {
+            ui.horizontal(|ui| {
+                for (name, desc, from, to, text_col, angle) in chunk {
+                    let (r, resp) = ui.allocate_exact_size(Vec2::new(cw, 164.0), Sense::click());
+                    let hovered = resp.hovered();
+                    theme::soft_shadow(ui.painter(), r, 18, if hovered { 36 } else { 16 });
+                    ui.painter().rect(r, CornerRadius::same(18), SURFACE, Stroke::new(1.0, if hovered { Color32::from_rgba_unmultiplied(46, 107, 255, 110) } else { BORDER }), egui::StrokeKind::Inside);
+                    let prev = Rect::from_min_size(r.min + Vec2::new(12.0, 12.0), Vec2::new(cw - 24.0, 82.0));
+                    let c1 = parse_hex(from).unwrap_or(Color32::BLACK);
+                    let c2 = parse_hex(to).unwrap_or(Color32::BLACK);
+                    paint_gradient(ui.painter(), prev, c1, c2, *angle);
+                    ui.painter().rect_stroke(prev, CornerRadius::same(12), Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 60)), egui::StrokeKind::Inside);
+                    if let Some(tc) = parse_hex(text_col) {
+                        let center = prev.center();
+                        let fr = Rect::from_center_size(center, Vec2::new(prev.width() * 0.42, prev.height() * 0.56));
+                        ui.painter().rect_filled(fr, CornerRadius::same(6), Color32::from_rgba_unmultiplied(255, 255, 255, 28));
+                        ui.painter().text(center, Align2::CENTER_CENTER, "星幕", theme::bold_font(13.0), tc);
+                    }
+                    ui.painter().text(r.min + Vec2::new(14.0, 108.0), Align2::LEFT_CENTER, *name, theme::bold_font(13.0), TEXT);
+                    ui.painter().text(r.min + Vec2::new(14.0, 130.0), Align2::LEFT_CENTER, *desc, FontId::proportional(10.5), MUTED);
+                    let can_apply = self.editor.is_some();
+                    let apply_txt = if can_apply { "应用" } else { "打开工程后可用" };
+                    ui.painter().text(r.right_bottom() + Vec2::new(-14.0, -16.0), Align2::RIGHT_CENTER, apply_txt, theme::bold_font(10.5), if can_apply { PRIMARY_DARK } else { FAINT });
+                    if resp.clicked() && hovered && self.editor.is_some() {
+                        self.apply_scene_preset(name, from, to, *angle);
+                    }
+                }
+                ui.add_space(12.0);
+            });
+            ui.add_space(12.0);
+        }
+    }
+
+    fn apply_scene_preset(&mut self, name: &str, from: &str, to: &str, angle: f64) {
+        let paths = self.paths.clone();
+        if let Some(ed) = self.editor.as_mut() {
+            ed.project.scene.bg_name = name.to_string();
+            ed.project.scene.bg_from = from.to_string();
+            ed.project.scene.bg_to = to.to_string();
+            ed.project.scene.bg_angle = angle;
+            ed.project.scene.bg_image.clear();
+            if let Ok(saved) = crate::services::save_project(&paths, ed.project.clone()) {
+                ed.project = saved;
+                self.toast(format!("已应用场景模板「{name}」"), true);
+            } else {
+                self.toast("保存场景模板失败", false);
+            }
+        }
+    }
+
+    fn settings_shortcuts_tab(&mut self, ui: &mut Ui) {
+        ui.add_space(6.0);
+        ui.label(theme::bold("快捷键", 16.0, TEXT));
+        ui.add_space(2.0);
+        ui.label(RichText::new("剪辑台常用操作；在输入框打字时不会触发单键快捷键。").size(11.5).color(MUTED));
+        ui.add_space(10.0);
+        group_card(ui, |ui| {
+            let rows: [(&[&str], &str); 9] = [
+                (&["空格"], "播放 / 暂停预览"),
+                (&["S"], "在播放头处分割所选片段"),
+                (&["D", "Delete"], "删除所选片段、字幕或标题"),
+                (&["M"], "在播放头处添加标记"),
+                (&["Ctrl", "Z"], "撤销上一步操作"),
+                (&["Ctrl", "Shift", "Z"], "重做"),
+                (&["Ctrl", "S"], "保存当前工程"),
+                (&["Ctrl", "E"], "打开导出面板"),
+                (&["Esc"], "取消选择 / 关闭当前弹窗"),
+            ];
+            for (i, (keys, desc)) in rows.iter().enumerate() {
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(*desc).size(12.0).color(TEXT));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        for k in keys.iter().rev() {
+                            keycap(ui, k);
+                        }
+                    });
+                });
+                ui.add_space(6.0);
+                if i + 1 < rows.len() { divider(ui); }
+            }
+        });
+    }
+
+    fn settings_about_tab(&mut self, ui: &mut Ui, ctx: &egui::Context) -> bool {
+        let mut changed = false;
+        ui.add_space(6.0);
+        ui.label(theme::bold("关于与更新", 16.0, TEXT));
+        ui.add_space(10.0);
+        group_card(ui, |ui| {
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                let (logo, _) = ui.allocate_exact_size(Vec2::splat(46.0), Sense::hover());
+                theme::draw_logo_at(ui.painter(), logo);
+                ui.add_space(6.0);
+                ui.vertical(|ui| {
+                    ui.label(theme::bold(&format!("星幕 StarVeil v{}", APP_VERSION), 15.0, TEXT));
+                    ui.label(RichText::new("原生桌面剪辑 · 本地运行 · 无联网遥测").size(11.0).color(MUTED));
+                });
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if self.update.checking {
+                        ui.spinner();
+                        ui.label(RichText::new("正在检查…").size(11.5).color(MUTED));
+                    } else if theme::soft_button(ui, "检查更新").clicked() {
+                        self.check_update_now();
+                    }
+                    if theme::soft_button(ui, "查看本次更新").clicked() {
+                        self.announcement_open = true;
+                    }
+                });
+            });
+            ui.add_space(10.0);
+            divider(ui);
+            ui.add_space(8.0);
+            self.show_update_block(ui, ctx);
+            ui.add_space(8.0);
+        });
+        ui.add_space(12.0);
+        ui.vertical_centered(|ui| {
+            ui.label(RichText::new("感谢使用星幕。把每个瞬间，剪成想留下的样子。").size(11.0).color(FAINT));
+        });
+        changed = false;
+        changed
     }
 
     fn import_library_files(&mut self) {
         let files = crate::import_ui::pick_video_audio_files();
         if files.is_empty() {
-            // Linux 或无对话框环境：打开一个简单路径输入弹层
             self.import = Some(crate::import_ui::ImportState::new_library());
             return;
         }
@@ -265,7 +667,7 @@ impl StarVeilApp {
         }
     }
 
-    fn show_scan_modal(&mut self, ctx: &egui::Context) {
+    pub fn show_scan_modal(&mut self, ctx: &egui::Context) {
         let Some(list) = self.scan_candidates.clone() else { return };
         let screen = ctx.content_rect();
         let mut close = false;
@@ -275,7 +677,7 @@ impl StarVeilApp {
             .fixed_pos(screen.min)
             .show(ctx, |ui| {
                 let (rect, resp) = ui.allocate_exact_size(screen.size(), Sense::click());
-                ui.painter().rect_filled(rect, 0.0, Color32::from_black_alpha(80));
+                ui.painter().rect_filled(rect, 0.0, Color32::from_black_alpha(86));
                 if resp.clicked() {
                     close = true;
                 }
@@ -284,10 +686,10 @@ impl StarVeilApp {
             .order(egui::Order::Foreground)
             .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
             .show(ctx, |ui| {
-                Frame::new().fill(SURFACE).corner_radius(CornerRadius::same(16)).inner_margin(Margin::same(20)).stroke(Stroke::new(1.0, BORDER)).show(ui, |ui| {
+                Frame::new().fill(SURFACE).corner_radius(CornerRadius::same(20)).inner_margin(Margin::same(22)).stroke(Stroke::new(1.0, BORDER)).show(ui, |ui| {
                     ui.set_width(600.0);
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new("本地视频").strong().size(17.0).color(TEXT));
+                        ui.label(theme::bold("本地视频", 17.0, TEXT));
                         ui.label(RichText::new(format!("发现 {} 个", list.len())).size(12.0).color(MUTED));
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             if ui.add(egui::Button::new(RichText::new("关闭").color(MUTED)).frame(false)).clicked() {
@@ -342,236 +744,6 @@ impl StarVeilApp {
         }
     }
 
-    pub fn show_settings_page(&mut self, ui: &mut Ui, _frame: &eframe::Frame) {
-        let mut changed = false;
-        ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-            ui.add_space(22.0);
-            let w = 860.0_f32.min(ui.available_width() - 40.0);
-            let left = ((ui.available_width() - w) * 0.5).max(20.0);
-            ui.horizontal(|ui| {
-                ui.add_space(left);
-                ui.vertical(|ui| {
-                    ui.set_width(w);
-                    ui.label(RichText::new("设置").strong().size(25.0).color(TEXT));
-                    ui.label(RichText::new("设置会自动保存。").size(12.5).color(MUTED));
-                    ui.add_space(14.0);
-
-                    // 通用
-                    theme::card().show(ui, |ui| {
-                        ui.set_width(w - 30.0);
-                        theme::section_title(ui, "通用");
-                        ui.add_space(6.0);
-                        let mut auto = self.settings.autostart;
-                        if theme::switch_row(ui, "开机自启动", "登录 Windows 后自动启动星幕，默认开启。", &mut auto) {
-                            match crate::autostart::set_autostart(auto) {
-                                Ok(_) => {
-                                    self.settings.autostart = auto;
-                                    changed = true;
-                                }
-                                Err(e) => self.toast(format!("设置开机自启动失败：{e}"), false),
-                            }
-                        }
-                        let mut au = self.settings.auto_update;
-                        if theme::switch_row(ui, "自动检查并下载更新", "启动时静默检查新版本，发现后自动在后台下载安装包，下载完成再提示安装。", &mut au) {
-                            self.settings.auto_update = au;
-                            changed = true;
-                        }
-                        let mut ctt = self.settings.close_to_tray;
-                        if theme::switch_row(ui, "关闭时留在系统托盘", "点右上角关闭只隐藏主窗口，录制、导出和下载继续运行；从托盘菜单可彻底退出。", &mut ctt) {
-                            self.settings.close_to_tray = ctt;
-                            changed = true;
-                        }
-                        let mut hide = self.settings.record_hide_window;
-                        if theme::switch_row(ui, "录制时收起主窗口", "开始录制后只保留小悬浮岛，避免把星幕自己录进画面。", &mut hide) {
-                            self.settings.record_hide_window = hide;
-                            self.record.hide_window = hide;
-                            changed = true;
-                        }
-                    });
-                    ui.add_space(12.0);
-
-                    // 导出默认值
-                    theme::card().show(ui, |ui| {
-                        ui.set_width(w - 30.0);
-                        theme::section_title(ui, "默认导出设置");
-                        ui.add_space(6.0);
-                        ui.horizontal(|ui| {
-                            ui.label(RichText::new("编码").size(13.5).color(TEXT));
-                            ui.add_space(6.0);
-                            let mut codec = self.settings.export_codec.clone();
-                            if theme::segmented(ui, &mut codec, &[("h264", "H.264"), ("hevc", "H.265 / HEVC")]) && codec != self.settings.export_codec {
-                                self.settings.export_codec = codec;
-                                changed = true;
-                            }
-                            ui.add_space(16.0);
-                            ui.label(RichText::new("高度").size(13.5).color(TEXT));
-                            ui.add_space(6.0);
-                            let mut h = self.settings.export_height.to_string();
-                            if theme::segmented(ui, &mut h, &[("720", "720p"), ("1080", "1080p"), ("1440", "2K"), ("2160", "4K")]) {
-                                if let Ok(v) = h.parse::<u32>() {
-                                    self.settings.export_height = v;
-                                    changed = true;
-                                }
-                            }
-                        });
-                        ui.add_space(8.0);
-                        ui.horizontal(|ui| {
-                            ui.label(RichText::new("帧率上限").size(13.5).color(TEXT));
-                            ui.add_space(6.0);
-                            let mut f = self.settings.export_fps.to_string();
-                            if theme::segmented(ui, &mut f, &[("30", "30"), ("60", "60"), ("120", "120")]) {
-                                if let Ok(v) = f.parse::<u32>() {
-                                    self.settings.export_fps = v;
-                                    changed = true;
-                                }
-                            }
-                            ui.add_space(16.0);
-                            ui.label(RichText::new("质量").size(13.5).color(TEXT));
-                            ui.add_space(6.0);
-                            let mut q = self.settings.export_quality.to_string();
-                            if theme::segmented(ui, &mut q, &[("14", "极佳"), ("18", "高质量"), ("22", "标准"), ("26", "更小")]) {
-                                if let Ok(v) = q.parse::<u32>() {
-                                    self.settings.export_quality = v;
-                                    changed = true;
-                                }
-                            }
-                        });
-                        ui.add_space(4.0);
-                        ui.label(RichText::new("导出对话框会以这里的值作为默认，单个工程仍可单独调整。").size(12.0).color(FAINT));
-                    });
-                    ui.add_space(12.0);
-
-                    // 录制默认值
-                    theme::card().show(ui, |ui| {
-                        ui.set_width(w - 30.0);
-                        theme::section_title(ui, "默认录制设置");
-                        ui.add_space(6.0);
-                        ui.horizontal(|ui| {
-                            ui.label(RichText::new("帧率").size(13.5).color(TEXT));
-                            ui.add_space(6.0);
-                            let mut f = self.settings.record_fps.to_string();
-                            if theme::segmented(ui, &mut f, &[("30", "30 fps"), ("60", "60 fps"), ("90", "90"), ("120", "120"), ("144", "144")]) {
-                                if let Ok(v) = f.parse::<u32>() {
-                                    self.settings.record_fps = v;
-                                    self.record.fps = v;
-                                    changed = true;
-                                }
-                            }
-                            ui.add_space(16.0);
-                            ui.label(RichText::new("画质").size(13.5).color(TEXT));
-                            ui.add_space(6.0);
-                            let mut q = self.settings.record_crf.to_string();
-                            if theme::segmented(ui, &mut q, &[("22", "标准"), ("18", "精细"), ("14", "无损")]) {
-                                if let Ok(v) = q.parse::<u32>() {
-                                    self.settings.record_crf = v;
-                                    self.record.crf = v;
-                                    changed = true;
-                                }
-                            }
-                        });
-                        ui.add_space(6.0);
-                        let mut mic = self.settings.record_mic;
-                        if theme::switch_row(ui, "麦克风", "同时录下麦克风声音。", &mut mic) {
-                            self.settings.record_mic = mic;
-                            self.record.mic = mic;
-                            changed = true;
-                        }
-                        let mut sys = self.settings.record_system_audio;
-                        if theme::switch_row(ui, "系统声音", "录下正在播放的电脑声音。", &mut sys) {
-                            self.settings.record_system_audio = sys;
-                            self.record.system_audio = sys;
-                            changed = true;
-                        }
-                        let mut clicks = self.settings.record_clicks;
-                        if theme::switch_row(ui, "记录鼠标点击", "自动记录点击，供运镜与点击涟漪使用。", &mut clicks) {
-                            self.settings.record_clicks = clicks;
-                            self.record.clicks = clicks;
-                            changed = true;
-                        }
-                        ui.add_space(4.0);
-                        ui.horizontal(|ui| {
-                            ui.label(RichText::new("悬浮岛位置").size(13.5).color(TEXT));
-                            ui.add_space(8.0);
-                            let cur = match self.settings.island_position.as_str() {
-                                "top-left" => "左上角",
-                                "top-right" => "右上角",
-                                "bottom-center" => "底部居中",
-                                _ => "顶部居中",
-                            };
-                            egui::ComboBox::from_id_salt("settings_island_pos")
-                                .selected_text(cur)
-                                .width(140.0)
-                                .show_ui(ui, |ui| {
-                                    for (v, l) in [("top-center", "顶部居中"), ("top-left", "左上角"), ("top-right", "右上角"), ("bottom-center", "底部居中")] {
-                                        if ui.selectable_label(self.settings.island_position == v, l).clicked() {
-                                            self.settings.island_position = v.to_string();
-                                            self.record.island_position = v.to_string();
-                                            changed = true;
-                                        }
-                                    }
-                                });
-                        });
-                    });
-                    ui.add_space(12.0);
-
-                    // FFmpeg
-                    theme::card().show(ui, |ui| {
-                        ui.set_width(w - 30.0);
-                        theme::section_title(ui, "FFmpeg 与合成引擎");
-                        ui.add_space(6.0);
-                        ui.horizontal(|ui| {
-                            if self.ffmpeg_ok {
-                                theme::chip(ui, "● 可用", SUCCESS, SUCCESS_SOFT);
-                            } else {
-                                theme::chip(ui, "● 不可用", DANGER, DANGER_SOFT);
-                            }
-                            ui.label(RichText::new(theme::truncate(&self.ffmpeg_version, 70)).size(12.5).color(MUTED));
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                if theme::soft_button(ui, "重新检测").clicked() {
-                                    let st = crate::ffmpeg::ffmpeg_status(&self.paths);
-                                    self.ffmpeg_ok = st.ok;
-                                    self.ffmpeg_version = st.version;
-                                }
-                            });
-                        });
-                        ui.add_space(4.0);
-                        ui.label(RichText::new("预览由原生 D3D11 + Media Foundation 解码渲染；导出由内置逐帧合成器 + FFmpeg 编码，画质与预览一致。").size(12.0).color(FAINT));
-                    });
-                    ui.add_space(12.0);
-
-                    // 关于与更新
-                    theme::card().show(ui, |ui| {
-                        ui.set_width(w - 30.0);
-                        theme::section_title(ui, "关于与更新");
-                        ui.add_space(4.0);
-                        ui.horizontal(|ui| {
-                            ui.label(RichText::new(format!("星幕 StarVeil v{APP_VERSION}")).strong().size(15.0).color(TEXT));
-                            ui.label(RichText::new("原生桌面剪辑").size(12.0).color(FAINT));
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                if self.update.checking {
-                                    ui.spinner();
-                                    ui.label(RichText::new("正在检查…").size(12.0).color(MUTED));
-                                } else if theme::soft_button(ui, "检查更新").clicked() {
-                                    self.check_update_now();
-                                }
-                                if theme::soft_button(ui, "更新公告").clicked() {
-                                    self.announcement_open = true;
-                                }
-                            });
-                        });
-                        ui.add_space(8.0);
-                        let c = ui.ctx().clone();
-                        self.show_update_block(ui, &c);
-                    });
-                    ui.add_space(26.0);
-                });
-            });
-        });
-        if changed {
-            self.settings.save(&self.paths);
-        }
-    }
-
     pub fn check_update_now(&mut self) {
         self.update.checking = true;
         self.update.error = None;
@@ -605,7 +777,7 @@ impl StarVeilApp {
         }
         ui.horizontal(|ui| {
             theme::chip(ui, "发现新版本", PRIMARY, PRIMARY_SOFT);
-            ui.label(RichText::new(format!("v{} → v{}", info.current_version, info.latest_version)).strong().size(14.0).color(TEXT));
+            ui.label(theme::bold(&format!("v{} → v{}", info.current_version, info.latest_version), 14.0, TEXT));
         });
         if !info.release_name.is_empty() {
             ui.label(RichText::new(&info.release_name).size(13.0).color(TEXT));
@@ -621,8 +793,8 @@ impl StarVeilApp {
         ui.add_space(8.0);
         if let Some(prog) = self.update.progress.clone() {
             if self.update.downloading {
-                let ratio = if prog.total > 0 { (prog.downloaded as f32 / prog.total as f32).clamp(0.0, 1.0) } else { 0.0 };
-                ui.add(egui::ProgressBar::new(ratio).animate(true).text(format!("{}  {:.1} MB / {:.1} MB", prog.phase, prog.downloaded as f64 / 1048576.0, prog.total as f64 / 1048576.0)));
+                let ratio = if prog.total > 0 { (prog.downloaded as f32 / prog.total as f32).clamp(0.0, 1.5) } else { 0.0 };
+                ui.add(egui::ProgressBar::new(ratio.min(1.0)).animate(true).text(format!("{}  {:.1} MB / {:.1} MB", prog.phase, prog.downloaded as f64 / 1048576.0, prog.total as f64 / 1048576.0)));
                 ui.add_space(4.0);
                 if !prog.source_label.is_empty() {
                     ui.label(RichText::new(format!("线路：{} · {:.1} MB/s", prog.source_label, prog.speed_bps as f64 / 1048576.0)).size(12.0).color(MUTED));
@@ -643,17 +815,15 @@ impl StarVeilApp {
                         c.store(true, Ordering::SeqCst);
                     }
                 }
-            } else {
-                if info.asset.is_some() {
-                    if theme::primary_button(ui, "下载更新").clicked() {
-                        self.start_update_download(&info, ctx);
-                    }
-                } else {
-                    ui.label(RichText::new("该版本没有匹配的 Windows 安装包，请前往发布页下载。").size(12.5).color(WARN));
+            } else if info.asset.is_some() {
+                if theme::primary_button(ui, "下载更新").clicked() {
+                    self.start_update_download(&info, ctx);
                 }
+            } else {
+                ui.label(RichText::new("该版本没有匹配的 Windows 安装包，请前往发布页下载。").size(12.5).color(WARN));
             }
             if !info.release_url.is_empty() {
-                ui.label(RichText::new("发布页：" ).size(12.0).color(FAINT));
+                ui.label(RichText::new("发布页：").size(12.0).color(FAINT));
                 ui.hyperlink_to(RichText::new("查看说明").size(12.0).color(PRIMARY), &info.release_url);
             }
         });
@@ -700,82 +870,94 @@ impl StarVeilApp {
         // 删除工程确认
         if let Some(id) = self.pending_delete.clone() {
             let name = self.projects.iter().find(|p| p.id == id).map(|p| p.name.clone()).unwrap_or_else(|| "该工程".into());
-            let screen = ctx.content_rect();
-            egui::Area::new(egui::Id::new("delete_backdrop")).order(egui::Order::Middle).fixed_pos(screen.min).show(ctx, |ui| {
-                let (rect, resp) = ui.allocate_exact_size(screen.size(), Sense::click());
-                ui.painter().rect_filled(rect, 0.0, Color32::from_black_alpha(86));
-                if resp.clicked() {
-                    self.pending_delete = None;
-                }
+            let mut confirm = false;
+            modal_shell(ctx, "delete_modal", 420.0, 190.0, |ui, rect| {
+                ui.painter().text(rect.min + Vec2::new(24.0, 22.0), Align2::LEFT_TOP, "删除工程", theme::bold_font(18.0), TEXT);
+                ui.painter().text(rect.min + Vec2::new(24.0, 58.0), Align2::LEFT_TOP, format!("确定删除「{}」吗？", theme::truncate(&name, 24)), FontId::proportional(13.0), TEXT);
+                ui.painter().text(rect.min + Vec2::new(24.0, 82.0), Align2::LEFT_TOP, "工程里的素材、配乐与已导出文件都会一并移除，无法恢复。", FontId::proportional(11.5), MUTED);
+                let cancel_rect = Rect::from_min_size(egui::pos2(rect.right() - 24.0 - 152.0, rect.bottom() - 54.0), Vec2::new(74.0, 32.0));
+                let del_rect = Rect::from_min_size(egui::pos2(rect.right() - 24.0 - 72.0, rect.bottom() - 54.0), Vec2::new(72.0, 32.0));
+                let cr = ui.interact(cancel_rect, ui.id().with("del_cancel"), Sense::click());
+                let dr = ui.interact(del_rect, ui.id().with("del_ok"), Sense::click());
+                paint_btn(ui.painter(), cancel_rect, "取消", false, cr.hovered());
+                paint_btn(ui.painter(), del_rect, "删除", true, dr.hovered());
+                if cr.clicked() { self.pending_delete = None; }
+                if dr.clicked() { confirm = true; }
             });
-            egui::Area::new(egui::Id::new("delete_modal"))
-                .order(egui::Order::Foreground)
-                .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
-                .show(ctx, |ui| {
-                    Frame::new().fill(SURFACE).corner_radius(CornerRadius::same(16)).inner_margin(Margin::same(22)).stroke(Stroke::new(1.0, BORDER)).show(ui, |ui| {
-                        ui.set_width(420.0);
-                        ui.label(RichText::new("删除工程").strong().size(17.0).color(TEXT));
-                        ui.add_space(6.0);
-                        ui.label(RichText::new(format!("确定删除「{}」吗？工程里的素材、配乐与已导出文件都会一并移除，无法恢复。", name)).size(13.0).color(MUTED));
-                        ui.add_space(14.0);
-                        ui.horizontal(|ui| {
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                if theme::danger_button(ui, "删除").clicked() {
-                                    match crate::services::delete_project(&self.paths, &id) {
-                                        Ok(_) => {
-                                            self.toast("工程已删除", true);
-                                            self.reload_projects();
-                                        }
-                                        Err(e) => self.toast(format!("删除失败：{e}"), false),
-                                    }
-                                    self.pending_delete = None;
-                                }
-                                if theme::secondary_button(ui, "取消").clicked() {
-                                    self.pending_delete = None;
-                                }
-                            });
-                        });
-                    });
+            if confirm {
+                match crate::services::delete_project(&self.paths, &id) {
+                    Ok(_) => { self.toast("工程已删除", true); self.reload_projects(); }
+                    Err(e) => self.toast(format!("删除失败：{e}"), false),
+                }
+                self.pending_delete = None;
+            }
+        }
+        // 重命名项目
+        if let Some((id, mut name)) = self.pending_rename.clone() {
+            let mut save = false;
+            modal_shell(ctx, "rename_modal", 440.0, 210.0, |ui, rect| {
+                ui.painter().text(rect.min + Vec2::new(24.0, 22.0), Align2::LEFT_TOP, "重命名项目", theme::bold_font(18.0), TEXT);
+                ui.painter().text(rect.min + Vec2::new(24.0, 54.0), Align2::LEFT_TOP, "给工程起一个更容易认出来的名字。", FontId::proportional(11.5), MUTED);
+                let input_rect = Rect::from_min_size(rect.min + Vec2::new(24.0, 88.0), Vec2::new(rect.width() - 48.0, 40.0));
+                ui.painter().rect(input_rect, CornerRadius::same(11), Color32::from_rgb(247, 248, 250), Stroke::new(1.0, Color32::from_rgba_unmultiplied(46, 107, 255, 110)), egui::StrokeKind::Inside);
+                ui.scope_builder(egui::UiBuilder::new().max_rect(input_rect.shrink2(Vec2::new(10.0, 6.0))).layout(Layout::left_to_right(Align::Center)), |ui| {
+                    let te = egui::TextEdit::singleline(&mut name).frame(egui::Frame::new().fill(Color32::TRANSPARENT)).desired_width(f32::INFINITY).font(theme::bold_font(13.0)).text_color(TEXT);
+                    let resp = ui.add(te);
+                    if self.rename_focus {
+                        resp.request_focus();
+                        self.rename_focus = false;
+                    }
                 });
+                let cancel_rect = Rect::from_min_size(egui::pos2(rect.right() - 24.0 - 152.0, rect.bottom() - 54.0), Vec2::new(74.0, 32.0));
+                let ok_rect = Rect::from_min_size(egui::pos2(rect.right() - 24.0 - 72.0, rect.bottom() - 54.0), Vec2::new(72.0, 32.0));
+                let cr = ui.interact(cancel_rect, ui.id().with("ren_cancel"), Sense::click());
+                let okr = ui.interact(ok_rect, ui.id().with("ren_ok"), Sense::click());
+                paint_btn(ui.painter(), cancel_rect, "取消", false, cr.hovered());
+                paint_btn(ui.painter(), ok_rect, "保存", true, okr.hovered());
+                if cr.clicked() { self.pending_rename = None; }
+                if okr.clicked() || ui.input(|i| i.key_pressed(egui::Key::Enter)) { save = true; }
+            });
+            if save {
+                let trimmed = name.trim().to_string();
+                if !trimmed.is_empty() {
+                    if let Some(p) = self.projects.iter_mut().find(|p| p.id == id) {
+                        p.name = trimmed;
+                        match crate::services::save_project(&self.paths, p.clone()) {
+                            Ok(_) => { self.toast("项目已重命名", true); }
+                            Err(e) => self.toast(format!("重命名失败：{e}"), false),
+                        }
+                    }
+                    self.pending_rename = None;
+                    self.reload_projects();
+                }
+            } else if self.pending_rename.is_some() {
+                self.pending_rename = Some((id, name));
+            }
         }
         // 安装更新确认
         if let Some(path) = self.pending_install.clone() {
-            let screen = ctx.content_rect();
-            egui::Area::new(egui::Id::new("install_backdrop")).order(egui::Order::Middle).fixed_pos(screen.min).show(ctx, |ui| {
-                let (rect, resp) = ui.allocate_exact_size(screen.size(), Sense::click());
-                ui.painter().rect_filled(rect, 0.0, Color32::from_black_alpha(86));
-                if resp.clicked() {
-                    self.pending_install = None;
-                }
+            let mut confirm = false;
+            let mut cancel = false;
+            modal_shell(ctx, "install_modal", 420.0, 190.0, |ui, rect| {
+                ui.painter().text(rect.min + Vec2::new(24.0, 22.0), Align2::LEFT_TOP, "安装更新", theme::bold_font(18.0), TEXT);
+                ui.painter().text(rect.min + Vec2::new(24.0, 58.0), Align2::LEFT_TOP, "星幕会退出并启动安装程序。", FontId::proportional(13.0), TEXT);
+                ui.painter().text(rect.min + Vec2::new(24.0, 82.0), Align2::LEFT_TOP, "安装完成后重新打开即可使用新版本。", FontId::proportional(11.5), MUTED);
+                let cancel_rect = Rect::from_min_size(egui::pos2(rect.right() - 24.0 - 176.0, rect.bottom() - 54.0), Vec2::new(74.0, 32.0));
+                let ok_rect = Rect::from_min_size(egui::pos2(rect.right() - 24.0 - 96.0, rect.bottom() - 54.0), Vec2::new(96.0, 32.0));
+                let cr = ui.interact(cancel_rect, ui.id().with("inst_cancel"), Sense::click());
+                let oke = ui.interact(ok_rect, ui.id().with("inst_ok"), Sense::click());
+                paint_btn(ui.painter(), cancel_rect, "取消", false, cr.hovered());
+                paint_btn(ui.painter(), ok_rect, "退出并安装", true, oke.hovered());
+                if cr.clicked() { cancel = true; }
+                if oke.clicked() { confirm = true; }
             });
-            egui::Area::new(egui::Id::new("install_modal"))
-                .order(egui::Order::Foreground)
-                .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
-                .show(ctx, |ui| {
-                    Frame::new().fill(SURFACE).corner_radius(CornerRadius::same(16)).inner_margin(Margin::same(22)).stroke(Stroke::new(1.0, BORDER)).show(ui, |ui| {
-                        ui.set_width(420.0);
-                        ui.label(RichText::new("安装更新").strong().size(17.0).color(TEXT));
-                        ui.add_space(6.0);
-                        ui.label(RichText::new("星幕会退出并启动安装程序。安装完成后重新打开即可使用新版本。").size(13.0).color(MUTED));
-                        ui.add_space(14.0);
-                        ui.horizontal(|ui| {
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                if theme::primary_button(ui, "退出并安装").clicked() {
-                                    match updater::install_update(&self.paths, &path) {
-                                        Ok(_) => std::process::exit(0),
-                                        Err(e) => {
-                                            self.toast(format!("启动安装失败：{e}"), false);
-                                            self.pending_install = None;
-                                        }
-                                    }
-                                }
-                                if theme::secondary_button(ui, "取消").clicked() {
-                                    self.pending_install = None;
-                                }
-                            });
-                        });
-                    });
-                });
+            if cancel { self.pending_install = None; }
+            if confirm {
+                match updater::install_update(&self.paths, &path) {
+                    Ok(_) => std::process::exit(0),
+                    Err(e) => { self.toast(format!("启动安装失败：{e}"), false); self.pending_install = None; }
+                }
+            }
         }
         self.show_announcement_modal(ctx);
     }
@@ -797,7 +979,7 @@ impl StarVeilApp {
             .fixed_pos(screen.min)
             .show(ctx, |ui| {
                 let (rect, _) = ui.allocate_exact_size(screen.size(), Sense::hover());
-                ui.painter().rect_filled(rect, 0.0, Color32::from_black_alpha(110));
+                ui.painter().rect_filled(rect, 0.0, Color32::from_black_alpha(120));
             });
         egui::Area::new(egui::Id::new("announcement_modal"))
             .order(egui::Order::Foreground)
@@ -805,25 +987,25 @@ impl StarVeilApp {
             .show(ctx, |ui| {
                 Frame::new()
                     .fill(SURFACE)
-                    .corner_radius(CornerRadius::same(18))
+                    .corner_radius(CornerRadius::same(22))
                     .inner_margin(Margin::same(24))
                     .stroke(Stroke::new(1.0, BORDER))
                     .show(ui, |ui| {
-                        ui.set_width(600.0);
+                        ui.set_width(620.0);
                         ui.horizontal(|ui| {
-                            theme::chip(ui, "版本更新公告", PRIMARY, PRIMARY_SOFT);
+                            theme::chip(ui, "版本更新公告", PRIMARY_DARK, PRIMARY_SOFT);
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                 ui.label(RichText::new(format!("当前版本 v{}", APP_VERSION)).size(12.0).color(FAINT));
                             });
                         });
                         ui.add_space(10.0);
-                        ui.label(RichText::new(format!("v{} · {}", note.version, note.title)).strong().size(20.0).color(TEXT));
+                        ui.label(theme::bold(&format!("v{} · {}", note.version, note.title), 21.0, TEXT));
                         ui.add_space(4.0);
                         ui.label(RichText::new("这一版带来以下变化，感谢继续使用星幕。").size(12.5).color(MUTED));
                         ui.add_space(12.0);
                         Frame::new()
                             .fill(SURFACE_SOFT)
-                            .corner_radius(CornerRadius::same(12))
+                            .corner_radius(CornerRadius::same(14))
                             .inner_margin(Margin::same(14))
                             .show(ui, |ui| {
                                 ScrollArea::vertical()
@@ -831,12 +1013,12 @@ impl StarVeilApp {
                                     .auto_shrink([false, true])
                                     .show(ui, |ui| {
                                         for sec in &note.sections {
-                                            ui.label(RichText::new(&sec.heading).strong().size(13.5).color(PRIMARY));
+                                            ui.label(theme::bold(&sec.heading, 13.0, PRIMARY_DARK));
                                             ui.add_space(4.0);
                                             for item in &sec.items {
                                                 ui.horizontal_wrapped(|ui| {
                                                     ui.label(RichText::new("•").size(12.5).color(FAINT));
-                                                    ui.add(egui::Label::new(RichText::new(item).size(12.8).color(TEXT)).wrap());
+                                                    ui.add(egui::Label::new(RichText::new(item).size(12.5).color(TEXT)).wrap());
                                                 });
                                                 ui.add_space(3.0);
                                             }
@@ -872,19 +1054,83 @@ impl StarVeilApp {
             .order(egui::Order::Tooltip)
             .anchor(Align2::CENTER_BOTTOM, [0.0, -36.0])
             .show(ctx, |ui| {
-                Frame::new()
-                    .fill(if t.ok { Color32::from_rgb(24, 30, 42) } else { Color32::from_rgb(120, 32, 38) })
-                    .corner_radius(CornerRadius::same(12))
-                    .inner_margin(Margin::symmetric(16, 10))
-                    .show(ui, |ui| {
-                        ui.label(RichText::new(&t.text).size(13.0).color(Color32::WHITE));
-                    });
+                theme::toast_frame().fill(if t.ok { Color32::from_rgb(24, 30, 42) } else { Color32::from_rgb(120, 32, 38) }).show(ui, |ui| {
+                    ui.label(RichText::new(&t.text).size(13.0).color(Color32::WHITE));
+                });
             });
     }
 }
 
-fn ctx_of(ui: &Ui) -> &egui::Context {
-    ui.ctx()
+fn setting_row_changed(ui: &mut Ui, title: &str, desc: &str, _unused: impl FnOnce(), value: &mut String, opts: &[(&str, &str)], item_w: f32) -> bool {
+    let mut changed = false;
+    let mut v = value.clone();
+    setting_row(ui, title, desc, |ui| {
+        if choice_seg(ui, &mut v, opts, item_w) {
+            changed = true;
+        }
+    });
+    if changed { *value = v; }
+    changed
+}
+
+fn modal_shell(ctx: &egui::Context, id: &str, w: f32, h: f32, add_contents: impl FnOnce(&mut Ui, Rect)) {
+    let screen = ctx.content_rect();
+    egui::Area::new(egui::Id::new((id, "backdrop")))
+        .order(egui::Order::Middle)
+        .fixed_pos(screen.min)
+        .show(ctx, |ui| {
+            let (rect, _) = ui.allocate_exact_size(screen.size(), Sense::hover());
+            ui.painter().rect_filled(rect, 0.0, Color32::from_black_alpha(120));
+        });
+    egui::Area::new(egui::Id::new(id))
+        .order(egui::Order::Foreground)
+        .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
+        .show(ctx, |ui| {
+            let (rect, _) = ui.allocate_exact_size(Vec2::new(w, h), Sense::hover());
+            theme::soft_shadow(ui.painter(), rect, 22, 64);
+            ui.painter().rect(rect, CornerRadius::same(22), Color32::from_rgb(250, 251, 253), Stroke::new(1.0, BORDER_STRONG), egui::StrokeKind::Inside);
+            add_contents(ui, rect);
+        });
+}
+
+fn paint_btn(painter: &egui::Painter, rect: Rect, label: &str, primary: bool, hovered: bool) {
+    let (bg, fg, stroke) = if primary {
+        (if hovered { Color32::from_rgb(37, 94, 235) } else { PRIMARY }, Color32::WHITE, Stroke::NONE)
+    } else {
+        (if hovered { Color32::from_rgb(241, 244, 250) } else { SURFACE }, TEXT, Stroke::new(1.0, BORDER_STRONG))
+    };
+    painter.rect(rect, CornerRadius::same(10), bg, stroke, egui::StrokeKind::Inside);
+    painter.text(rect.center(), Align2::CENTER_CENTER, label, theme::bold_font(12.0), fg);
+}
+
+fn parse_hex(hex: &str) -> Option<Color32> {
+    let h = hex.trim_start_matches('#');
+    if h.len() != 6 { return None; }
+    let r = u8::from_str_radix(&h[0..2], 16).ok()?;
+    let g = u8::from_str_radix(&h[2..4], 16).ok()?;
+    let b = u8::from_str_radix(&h[4..6], 16).ok()?;
+    Some(Color32::from_rgb(r, g, b))
+}
+
+fn paint_gradient(painter: &egui::Painter, rect: Rect, c1: Color32, c2: Color32, angle_deg: f64) {
+    let rad = (angle_deg as f32).to_radians();
+    let dir = Vec2::new(rad.cos(), rad.sin());
+    let center = rect.center();
+    let half = rect.size() * 0.5;
+    let proj = (half.x * dir.x.abs() + half.y * dir.y.abs()).max(1.0);
+    let corners = [rect.left_top(), rect.right_top(), rect.right_bottom(), rect.left_bottom()];
+    let colors = corners.map(|c| {
+        let t = (((c - center).dot(dir) / proj) * 0.5 + 0.5).clamp(0.0, 1.0);
+        let lerp = |a: u8, b: u8| (a as f32 + (b as f32 - a as f32) * t) as u8;
+        Color32::from_rgb(lerp(c1.r(), c2.r()), lerp(c1.g(), c2.g()), lerp(c1.b(), c2.b()))
+    });
+    let mut mesh = egui::Mesh::default();
+    for (pos, col) in corners.into_iter().zip(colors) {
+        mesh.colored_vertex(pos, col);
+    }
+    mesh.add_triangle(0, 1, 2);
+    mesh.add_triangle(0, 2, 3);
+    painter.add(egui::Shape::mesh(mesh));
 }
 
 fn fmt_size(bytes: u64) -> String {
@@ -898,6 +1144,3 @@ fn fmt_size(bytes: u64) -> String {
         format!("{:.2} GB", bytes as f64 / 1073741824.0)
     }
 }
-
-#[allow(dead_code)]
-fn _unused(_: &Toast, _: &Instant, _: &PathBuf, _: &LibraryItem) {}

@@ -1,6 +1,6 @@
 [package]
 name = "starveil"
-version = "0.19.3"
+version = "0.19.4"
 description = "星幕 StarVeil — 原生 Windows 自动运镜录屏与剪辑工作室"
 authors = ["wang-stares"]
 edition = "2021"

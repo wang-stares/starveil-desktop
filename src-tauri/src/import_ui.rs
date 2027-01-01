@@ -6,6 +6,7 @@ use crate::model::*;
 use crate::paths::AppPaths;
 use crate::preview::PreviewController;
 use crate::services::{self, ImportVideoCandidate};
+use crate::icons;
 use crate::theme::{self, *};
 use eframe::egui::{self, Align, Align2, Color32, CornerRadius, FontId, Frame, Layout, Margin, Rect, RichText, ScrollArea, Sense, Stroke, Ui, Vec2};
 use std::collections::HashMap;
@@ -299,52 +300,48 @@ pub fn show_import_modal(app: &mut StarVeilApp, frame: &eframe::Frame, ctx: &egu
         .fixed_pos(screen.min)
         .show(ctx, |ui| {
             let (rect, resp) = ui.allocate_exact_size(screen.size(), Sense::click());
-            ui.painter().rect_filled(rect, 0.0, Color32::from_black_alpha(92));
+            ui.painter().rect_filled(rect, 0.0, Color32::from_black_alpha(120));
             if resp.clicked() {
                 backdrop_clicked = true;
             }
         });
 
-    let modal_w = (screen.width() - 64.0).min(1120.0);
-    let modal_h = (screen.height() - 72.0).min(690.0);
+    let modal_w = (screen.width() - 64.0).min(904.0);
+    let modal_h = (screen.height() - 64.0).min(616.0);
     egui::Area::new(egui::Id::new("import_modal"))
         .order(egui::Order::Foreground)
         .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
         .show(ctx, |ui| {
-            Frame::new()
-                .fill(SURFACE)
-                .corner_radius(CornerRadius::same(18))
-                .inner_margin(Margin::same(18))
-                .stroke(Stroke::new(1.0, BORDER))
-                .show(ui, |ui| {
-                    ui.set_width(modal_w - 36.0);
-                    ui.set_height(modal_h - 36.0);
+            let (rect, _) = ui.allocate_exact_size(Vec2::new(modal_w, modal_h), Sense::hover());
+            theme::soft_shadow(ui.painter(), rect, 22, 64);
+            ui.painter().rect(rect, CornerRadius::same(22), Color32::from_rgb(250, 251, 253), Stroke::new(1.0, BORDER_STRONG), egui::StrokeKind::Inside);
 
-                    // 顶栏
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new(if imp.library_mode { "加入素材库" } else { "导入视频" }).strong().size(19.0).color(TEXT));
-                        ui.add_space(8.0);
-                        if imp.append_to_editor && !imp.library_mode {
-                            theme::chip(ui, "接到当前工程时间线末尾", PRIMARY, PRIMARY_SOFT);
-                        } else if imp.library_mode {
-                            theme::chip(ui, "可一次多选", PRIMARY, PRIMARY_SOFT);
-                        } else {
-                            theme::chip(ui, "可一次多选 · 顺序接成片", PRIMARY, PRIMARY_SOFT);
-                        }
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if ui.add(egui::Button::new(RichText::new("✕").size(16.0).color(MUTED)).frame(false)).clicked() {
-                                close = true;
-                            }
-                        });
-                    });
-                    ui.add_space(10.0);
+            let title = if imp.library_mode { "导入素材到素材库" } else { "选择要导入的视频" };
+            let desc = if imp.library_mode {
+                "先预览画面，再勾选要收进素材库的视频；原文件不会被改动。"
+            } else if imp.append_to_editor {
+                "先预览画面，再勾选要接到当前工程的视频；确认后会按列表顺序接在时间线末尾。"
+            } else {
+                "先预览画面，再勾选要加入工程的视频；确认后会按列表顺序接在时间线末尾。"
+            };
+            ui.painter().text(rect.min + Vec2::new(26.0, 16.0), Align2::LEFT_TOP, title, theme::bold_font(19.0), TEXT);
+            ui.painter().text(rect.min + Vec2::new(26.0, 48.0), Align2::LEFT_TOP, desc, FontId::proportional(11.5), MUTED);
+            let close_rect = Rect::from_min_size(egui::pos2(rect.right() - 26.0 - 32.0, rect.top() + 16.0), Vec2::splat(32.0));
+            let close_resp = ui.interact(close_rect, ui.id().with("import_close"), Sense::click());
+            ui.painter().circle_filled(close_rect.center(), 16.0, if close_resp.hovered() { Color32::from_rgb(226, 230, 238) } else { Color32::from_rgb(236, 238, 243) });
+            icons::close(ui.painter(), Rect::from_center_size(close_rect.center(), Vec2::splat(14.0)), TEXT2);
+            if close_resp.clicked() {
+                close = true;
+            }
 
-                    if imp.candidates.is_empty() {
-                        draw_pick_stage(ui, &mut imp, app, ctx, modal_w - 36.0, modal_h - 110.0);
-                    } else {
-                        draw_candidates_stage(ui, &mut imp, app, frame, ctx, modal_w - 36.0, modal_h - 100.0);
-                    }
-                });
+            let body_rect = Rect::from_min_max(egui::pos2(rect.left() + 24.0, rect.top() + 76.0), egui::pos2(rect.right() - 24.0, rect.bottom() - 62.0));
+            ui.scope_builder(egui::UiBuilder::new().max_rect(body_rect).layout(Layout::top_down(Align::Min)), |ui| {
+                if imp.candidates.is_empty() {
+                    draw_pick_stage(ui, &mut imp, app, ctx, body_rect.width(), body_rect.height());
+                } else {
+                    draw_candidates_stage(ui, &mut imp, app, frame, ctx, body_rect.width(), body_rect.height());
+                }
+            });
         });
 
     if imp.importing && !close {
@@ -360,10 +357,10 @@ pub fn show_import_modal(app: &mut StarVeilApp, frame: &eframe::Frame, ctx: &egu
             .order(egui::Order::Tooltip)
             .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
             .show(ctx, |ui| {
-                Frame::new().fill(SURFACE).corner_radius(CornerRadius::same(14)).inner_margin(Margin::symmetric(26, 20)).show(ui, |ui| {
+                Frame::new().fill(SURFACE).corner_radius(CornerRadius::same(16)).inner_margin(Margin::symmetric(26, 20)).show(ui, |ui| {
                     ui.horizontal(|ui| {
                         ui.spinner();
-                        ui.label(RichText::new("正在导入视频并写入工程…").size(14.0).color(TEXT));
+                        ui.label(RichText::new("正在导入视频并写入工程…").size(13.5).color(TEXT));
                     });
                 });
             });
@@ -383,19 +380,19 @@ pub fn show_import_modal(app: &mut StarVeilApp, frame: &eframe::Frame, ctx: &egu
 }
 
 fn draw_pick_stage(ui: &mut Ui, imp: &mut ImportState, app: &mut StarVeilApp, ctx: &egui::Context, w: f32, h: f32) {
-    Frame::new().fill(SURFACE_SOFT).corner_radius(CornerRadius::same(14)).stroke(Stroke::new(1.0, BORDER)).inner_margin(Margin::same(24)).show(ui, |ui| {
+    Frame::new().fill(SURFACE).corner_radius(CornerRadius::same(18)).stroke(Stroke::new(1.0, BORDER)).inner_margin(Margin::same(24)).show(ui, |ui| {
         ui.set_width(w - 48.0);
         ui.set_min_height((h - 48.0).max(280.0));
         ui.vertical_centered(|ui| {
-            ui.add_space(26.0);
-            let (rect, _) = ui.allocate_exact_size(Vec2::new(64.0, 64.0), Sense::hover());
-            ui.painter().circle_filled(rect.center(), 32.0, PRIMARY_SOFT);
-            ui.painter().text(rect.center(), Align2::CENTER_CENTER, "⬇", FontId::proportional(28.0), PRIMARY);
-            ui.add_space(10.0);
-            ui.label(RichText::new("选择要导入的视频").strong().size(18.0).color(TEXT));
-            ui.label(RichText::new("支持 MP4 / MOV / MKV / WebM 等常见格式；导入前会先生成预览缩略图和可直接播放的预览文件。").size(12.5).color(MUTED));
-            ui.add_space(14.0);
-            if theme::primary_button_sized(ui, "选择视频文件…", 190.0, 40.0).clicked() {
+            ui.add_space(13.0);
+            let (rect, _) = ui.allocate_exact_size(Vec2::new(60.0, 60.0), Sense::hover());
+            ui.painter().rect_filled(rect, CornerRadius::same(18), PRIMARY_SOFT);
+            icons::upload(ui.painter(), Rect::from_center_size(rect.center(), Vec2::splat(26.0)), PRIMARY);
+            ui.add_space(9.0);
+            ui.label(theme::bold("选择要导入的视频", 18.0, TEXT));
+            ui.label(RichText::new("支持 MP4 / MOV / MKV / WebM 等常见格式；导入前会先生成预览缩略图和可直接播放的预览文件。").size(11.5).color(MUTED));
+            ui.add_space(11.0);
+            if theme::action_pill(ui, "选择视频文件…", Some(icons::upload), Some(190.0), 40.0, PillKind::Primary).clicked() {
                 let files = crate::import_ui::pick_video_files();
                 if !files.is_empty() {
                     if imp.library_mode {
@@ -413,21 +410,25 @@ fn draw_pick_stage(ui: &mut Ui, imp: &mut ImportState, app: &mut StarVeilApp, ct
             if imp.inspecting {
                 ui.add_space(10.0);
                 ui.horizontal(|ui| {
-                    ui.add_space((ui.available_width() - 150.0) * 0.5);
+                    ui.add_space((ui.available_width() - 180.0) * 0.5);
                     ui.spinner();
-                    ui.label(RichText::new("正在读取视频信息并生成缩略图…").size(12.5).color(MUTED));
+                    ui.label(RichText::new("正在读取视频信息并生成缩略图…").size(11.5).color(MUTED));
                 });
             }
-            ui.add_space(16.0);
-            ui.label(RichText::new("也可以粘贴本地视频路径（每行一个）：").size(12.5).color(MUTED));
+            ui.add_space(10.0);
+            ui.label(RichText::new("也可以粘贴本地视频路径（每行一个）：").size(11.5).color(MUTED));
             ui.add_space(4.0);
-            ScrollArea::vertical().id_salt("manual_paths_scroll").auto_shrink([false, false]).max_height(90.0).show(ui, |ui| {
-                ui.add(
-                    egui::TextEdit::multiline(&mut imp.manual_paths)
-                        .hint_text("D:\\Videos\\clip1.mp4")
-                        .desired_rows(3)
-                        .desired_width((w - 140.0).max(320.0)),
-                );
+            ScrollArea::vertical().id_salt("manual_paths_scroll").auto_shrink([false, false]).max_height(84.0).show(ui, |ui| {
+                Frame::new().fill(Color32::from_rgb(247, 248, 251)).stroke(Stroke::new(1.0, BORDER)).corner_radius(CornerRadius::same(10)).inner_margin(Margin::same(8)).show(ui, |ui| {
+                    ui.add(
+                        egui::TextEdit::multiline(&mut imp.manual_paths)
+                            .frame(egui::Frame::new().fill(Color32::TRANSPARENT))
+                            .hint_text("D:\\Videos\\clip1.mp4")
+                            .desired_rows(3)
+                            .font(FontId::monospace(11.5))
+                            .desired_width((w - 180.0).max(320.0)),
+                    );
+                });
             });
             ui.add_space(8.0);
             let paths: Vec<String> = imp
@@ -439,7 +440,7 @@ fn draw_pick_stage(ui: &mut Ui, imp: &mut ImportState, app: &mut StarVeilApp, ct
             ui.horizontal(|ui| {
                 let bw = 150.0;
                 ui.add_space((ui.available_width() - bw * 2.0 - 10.0).max(0.0) * 0.5);
-                if theme::primary_button_sized(ui, "读取这些路径", 150.0, 36.0).clicked() {
+                if theme::action_pill(ui, "读取这些路径", None, Some(150.0), 34.0, PillKind::Primary).clicked() {
                     if imp.library_mode {
                         if paths.is_empty() {
                             imp.error = Some("请先粘贴文件路径".into());
@@ -451,108 +452,152 @@ fn draw_pick_stage(ui: &mut Ui, imp: &mut ImportState, app: &mut StarVeilApp, ct
                         imp.start_inspect(&paths, &app.paths, &app.bus, ctx);
                     }
                 }
-                if theme::soft_button(ui, "清空路径").clicked() {
+                if theme::action_pill(ui, "清空路径", None, Some(100.0), 34.0, PillKind::Ghost).clicked() {
                     imp.manual_paths.clear();
                 }
             });
             if let Some(e) = imp.error.clone() {
-                ui.add_space(10.0);
-                ui.colored_label(DANGER, RichText::new(e).size(12.5));
+                ui.add_space(8.0);
+                ui.colored_label(DANGER, RichText::new(e).size(11.5));
             }
         });
     });
 }
 
+fn blue_check(ui: &mut Ui, checked: &mut bool) -> bool {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(16.0), Sense::click());
+    let center = rect.center();
+    let r = Rect::from_center_size(center, Vec2::splat(15.0));
+    if *checked {
+        ui.painter().rect_filled(r, CornerRadius::same(4), PRIMARY);
+        icons::check(ui.painter(), Rect::from_center_size(center, Vec2::splat(11.0)), Color32::WHITE);
+    } else {
+        ui.painter().rect(r, CornerRadius::same(4), SURFACE, Stroke::new(1.2, Color32::from_rgb(184, 190, 202)), egui::StrokeKind::Inside);
+    }
+    if resp.clicked() {
+        *checked = !*checked;
+        true
+    } else {
+        false
+    }
+}
+
 fn draw_candidates_stage(ui: &mut Ui, imp: &mut ImportState, app: &mut StarVeilApp, frame: &eframe::Frame, ctx: &egui::Context, w: f32, h: f32) {
-    // 用户点击左侧卡片切换时，延后到布局之后请求预览
     let mut switch_to: Option<usize> = None;
     let mut remove_index: Option<usize> = None;
 
-    let body_h = (h - 58.0).max(320.0);
-    ui.horizontal(|ui| {
-        // 左列：候选列表
-        let left_w = 300.0_f32.min(w * 0.34);
-        ui.allocate_ui_with_layout(Vec2::new(left_w, body_h), Layout::top_down(Align::LEFT), |ui| {
+    // 列表卡片
+    let left_w = 306.0_f32.min(w * 0.36);
+    let right_w = (w - left_w - 16.0).max(300.0);
+    ui.horizontal_top(|ui| {
+        ui.spacing_mut().item_spacing.x = 16.0;
+        // ===== 左：候选列表 =====
+        let (card_rect, _) = ui.allocate_exact_size(Vec2::new(left_w, h), Sense::hover());
+        ui.painter().rect(card_rect, CornerRadius::same(16), SURFACE, Stroke::new(1.0, BORDER), egui::StrokeKind::Inside);
+        let inner = card_rect.shrink(12.0);
+        ui.scope_builder(egui::UiBuilder::new().max_rect(inner).layout(Layout::top_down(Align::Min)), |ui| {
+            ui.set_width(inner.width());
             ui.horizontal(|ui| {
                 let selectable: Vec<usize> = (0..imp.candidates.len()).filter(|i| imp.candidates.get(*i).map(|c| c.error.is_none()).unwrap_or(false)).collect();
                 let all_selected = !selectable.is_empty() && selectable.iter().all(|i| imp.selected[*i]);
-                let mut all = all_selected;
-                if ui.checkbox(&mut all, if all_selected { "取消全选" } else { "全选" }).changed() {
-                    for i in selectable {
-                        imp.selected[i] = all;
-                    }
-                }
+                ui.label(theme::bold(&format!("已选 {}/{} 个", selectable.iter().filter(|i| imp.selected[**i]).count(), imp.candidates.len()), 12.5, TEXT));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.label(RichText::new(format!("{} 个视频", imp.candidates.len())).size(12.0).color(MUTED));
+                    if ui.add(egui::Button::new(RichText::new(if all_selected { "取消全选" } else { "全选" }).size(11.5).color(PRIMARY_DARK)).frame(false)).clicked() {
+                        for i in selectable.clone() {
+                            imp.selected[i] = !all_selected;
+                        }
+                    }
                 });
             });
-            ui.add_space(4.0);
-            ScrollArea::vertical().id_salt("import_list_scroll").auto_shrink([false, false]).max_height(body_h - 34.0).show(ui, |ui| {
+            ui.add_space(6.0);
+            ScrollArea::vertical().id_salt("import_list_scroll").auto_shrink([false, false]).max_height((h - 52.0).max(160.0)).show(ui, |ui| {
                 for i in 0..imp.candidates.len() {
                     let c = imp.candidates[i].clone();
                     let is_active = imp.active == i;
-                    let frame_bg = if is_active { PRIMARY_SOFT } else { SURFACE_SOFT };
-                    let stroke = Stroke::new(if is_active { 1.5 } else { 1.0 }, if is_active { PRIMARY } else { BORDER });
-                    Frame::new().fill(frame_bg).corner_radius(CornerRadius::same(10)).stroke(stroke).inner_margin(Margin::symmetric(8, 8)).show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            let (thumb_rect, thumb_resp) = ui.allocate_exact_size(Vec2::new(66.0, 40.0), if c.error.is_none() { Sense::click() } else { Sense::hover() });
-                            if let Some(tex) = imp.texture_for(ctx, i) {
-                                let p = ui.painter();
-                                let uv = Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
-                                p.rect_filled(thumb_rect, CornerRadius::same(6), Color32::from_rgb(18, 21, 28));
-                                p.add(egui::Shape::image(tex.id(), fit_rect(tex.size_vec2(), thumb_rect), uv, Color32::WHITE));
-                            } else {
-                                let p = ui.painter();
-                                p.rect_filled(thumb_rect, CornerRadius::same(6), Color32::from_rgb(226, 234, 248));
-                                p.text(thumb_rect.center(), Align2::CENTER_CENTER, if c.error.is_some() { "!" } else { "▶" }, FontId::proportional(15.0), if c.error.is_some() { DANGER } else { Color32::from_rgb(74, 120, 210) });
-                            }
-                            ui.add_space(2.0);
-                            ui.vertical(|ui| {
-                                ui.set_width((left_w - 66.0 - 62.0 - 24.0).max(70.0));
-                                if c.error.is_some() {
-                                    ui.add(egui::Label::new(RichText::new(theme::truncate(&c.name, 18)).size(12.5).color(TEXT)).wrap());
-                                    ui.add(egui::Label::new(RichText::new("无法读取，可移除").size(10.5).color(DANGER)).wrap());
-                                } else {
-                                    let name_resp = ui.add(egui::Label::new(RichText::new(theme::truncate(&c.name, 18)).size(12.5).color(TEXT)).sense(Sense::click()));
-                                    let meta = format!("{}×{} · {}", c.width, c.height, format_time(c.duration));
-                                    let meta_resp = ui.add(egui::Label::new(RichText::new(meta).size(10.5).color(MUTED)).sense(Sense::click()));
-                                    if name_resp.clicked() || meta_resp.clicked() || thumb_resp.clicked() {
-                                        switch_to = Some(i);
-                                    }
-                                }
-                            });
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                if c.error.is_some() {
-                                    if ui.add(egui::Button::new(RichText::new("×").color(DANGER)).frame(false)).clicked() {
-                                        remove_index = Some(i);
-                                    }
-                                } else {
-                                    ui.checkbox(&mut imp.selected[i], "");
-                                }
-                            });
-                        });
-                    });
-                    ui.add_space(6.0);
+                    let sel = imp.selected[i];
+                    let (row, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 64.0), Sense::hover());
+                    let bg = if is_active { Color32::from_rgb(246, 250, 255) } else { SURFACE };
+                    let bd = if is_active { Color32::from_rgba_unmultiplied(46, 107, 255, 110) } else { BORDER };
+                    ui.painter().rect(row, CornerRadius::same(12), bg, Stroke::new(1.0, bd), egui::StrokeKind::Inside);
+                    let cb_rect = Rect::from_center_size(row.left_center() + Vec2::new(16.0, 0.0), Vec2::splat(24.0));
+                    let cb_resp = ui.interact(cb_rect, ui.id().with(("imp_cb", i)), Sense::click());
+                    if c.error.is_none() {
+                        let cr = Rect::from_center_size(cb_rect.center(), Vec2::splat(15.0));
+                        if sel {
+                            ui.painter().rect_filled(cr, CornerRadius::same(4), PRIMARY);
+                            icons::check(ui.painter(), Rect::from_center_size(cr.center(), Vec2::splat(11.0)), Color32::WHITE);
+                        } else {
+                            ui.painter().rect(cr, CornerRadius::same(4), SURFACE, Stroke::new(1.2, Color32::from_rgb(184, 190, 202)), egui::StrokeKind::Inside);
+                        }
+                    } else {
+                        icons::close(ui.painter(), Rect::from_center_size(cb_rect.center(), Vec2::splat(12.0)), DANGER);
+                    }
+                    let thumb_rect = Rect::from_min_size(row.min + Vec2::new(36.0, 10.0), Vec2::new(74.0, 44.0));
+                    if let Some(tex) = imp.texture_for(ctx, i).cloned() {
+                        let uv = Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
+                        ui.painter().rect_filled(thumb_rect, CornerRadius::same(7), Color32::from_rgb(18, 21, 28));
+                        ui.painter().with_clip_rect(thumb_rect).add(egui::Shape::image(tex.id(), fit_rect(tex.size_vec2(), thumb_rect), uv, Color32::WHITE));
+                    } else {
+                        ui.painter().rect_filled(thumb_rect, CornerRadius::same(7), Color32::from_rgb(226, 234, 248));
+                        ui.painter().text(thumb_rect.center(), Align2::CENTER_CENTER, if c.error.is_some() { "!" } else { "▶" }, FontId::proportional(14.0), if c.error.is_some() { DANGER } else { Color32::from_rgb(74, 120, 210) });
+                    }
+                    let text_x = row.left() + 120.0;
+                    let max_w = (row.right() - 10.0 - text_x).max(60.0);
+                    let name = truncate_to_width(ui, &c.name, max_w, 12.5);
+                    ui.painter().text(egui::pos2(text_x, row.center().y - 11.0), Align2::LEFT_CENTER, name, theme::bold_font(12.5), TEXT);
+                    let meta = if c.error.is_some() { "无法读取，可移除".to_string() } else { format!("{} · {}×{} · {} fps", format_time(c.duration), c.width, c.height, if c.fps > 0.5 { c.fps.round() as i32 } else { 30 }) };
+                    ui.painter().text(egui::pos2(text_x, row.center().y + 11.0), Align2::LEFT_CENTER, theme::truncate(&meta, 28), FontId::proportional(10.5), if c.error.is_some() { DANGER } else { MUTED });
+                    let row_resp = ui.interact(row, ui.id().with(("imp_row", i)), Sense::click());
+                    if cb_resp.clicked() && c.error.is_none() {
+                        imp.selected[i] = !imp.selected[i];
+                    } else if row_resp.clicked() {
+                        if c.error.is_some() {
+                            // 移除坏文件
+                        } else {
+                            switch_to = Some(i);
+                        }
+                    }
+                    ui.add_space(5.0);
                 }
             });
         });
 
-        ui.add_space(12.0);
-        ui.separator();
-        ui.add_space(12.0);
-
-        // 右列：预览 + 信息
-        ui.allocate_ui_with_layout(Vec2::new((w - left_w - 36.0).max(300.0), body_h), Layout::top_down(Align::LEFT), |ui| {
+        // ===== 右：预览卡片 =====
+        let (card_rect, _) = ui.allocate_exact_size(Vec2::new(right_w, h), Sense::hover());
+        ui.painter().rect(card_rect, CornerRadius::same(16), SURFACE, Stroke::new(1.0, BORDER), egui::StrokeKind::Inside);
+        let inner = card_rect.shrink(12.0);
+        ui.scope_builder(egui::UiBuilder::new().max_rect(inner).layout(Layout::top_down(Align::Min)), |ui| {
+            ui.set_width(inner.width());
             let cand = imp.candidates.get(imp.active).cloned();
             let Some(c) = cand else {
                 ui.label(RichText::new("选择左侧视频查看预览").color(MUTED));
                 return;
             };
+            // 顶部文件信息
+            ui.horizontal(|ui| {
+                ui.vertical(|ui| {
+                    ui.add(egui::Label::new(theme::bold(&theme::truncate(&c.name, 36), 13.5, TEXT)).wrap());
+                    let info = if let Some(e) = &c.error {
+                        format!("无法读取：{e}")
+                    } else {
+                        format!("{}×{} · {:.2} fps · {}", c.width, c.height, if c.fps > 0.5 { c.fps } else { 30.0 }, format_time(c.duration))
+                    };
+                    ui.label(RichText::new(info).size(10.5).color(if c.error.is_some() { DANGER } else { MUTED }));
+                });
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if c.has_audio {
+                        theme::chip(ui, "含原声", PRIMARY_DARK, PRIMARY_SOFT);
+                    } else {
+                        theme::chip(ui, "无原声", MUTED, Color32::from_rgb(241, 243, 247));
+                    }
+                });
+            });
+            ui.add_space(8.0);
             let pw = ui.available_width();
-            let ph = ((pw * 9.0 / 16.0).min(body_h - 150.0)).max(180.0);
+            let ph = (pw * 9.0 / 16.0).min(h - 138.0).max(150.0);
             let (rect, _) = ui.allocate_exact_size(Vec2::new(pw, ph), Sense::hover());
             ui.painter().rect_filled(rect, CornerRadius::same(12), Color32::from_rgb(12, 14, 19));
-            let inner = rect.shrink(2.0);
+            let inner_prev = rect.shrink(1.0);
             if let Some(proxy) = imp.preview_proxy.clone() {
                 let dur = c.duration.max(0.01);
                 if imp.playing {
@@ -560,60 +605,53 @@ fn draw_candidates_stage(ui: &mut Ui, imp: &mut ImportState, app: &mut StarVeilA
                     let dt = now.duration_since(imp.last_tick).as_secs_f64();
                     imp.last_tick = now;
                     imp.time += dt;
-                    if imp.time >= dur {
-                        imp.time = 0.0;
-                    }
+                    if imp.time >= dur { imp.time = 0.0; }
                     ctx.request_repaint_after(Duration::from_millis(16));
                 } else {
                     imp.last_tick = Instant::now();
                 }
                 let proj = fake_project(&c);
                 let paths = vec![proxy];
-                let scale = (inner.width() / 16.0).max(1.0);
-                let _ = scale;
-                imp.preview.show(ui, frame, inner, &proj, &paths, imp.time, imp.playing);
+                imp.preview.show(ui, frame, inner_prev, &proj, &paths, imp.time, imp.playing);
                 if let Some(err) = imp.preview.error.clone() {
-                    ui.painter_at(inner).text(inner.center(), Align2::CENTER_CENTER, err, FontId::proportional(13.0), Color32::from_rgb(230, 120, 120));
+                    ui.painter_at(inner_prev).text(inner_prev.center(), Align2::CENTER_CENTER, err, FontId::proportional(13.0), Color32::from_rgb(230, 120, 120));
                 }
             } else {
-                let painter = ui.painter_at(inner);
+                let painter = ui.painter_at(inner_prev);
                 if imp.preview_loading {
-                    painter.text(inner.center() - Vec2::new(0.0, 12.0), Align2::CENTER_CENTER, "正在生成预览…", FontId::proportional(15.0), Color32::from_rgb(180, 190, 210));
-                    painter.text(inner.center() + Vec2::new(0.0, 14.0), Align2::CENTER_CENTER, "首次打开会生成 720p 代理，之后秒开", FontId::proportional(12.0), Color32::from_rgb(120, 130, 150));
+                    painter.text(inner_prev.center() - Vec2::new(0.0, 12.0), Align2::CENTER_CENTER, "正在生成预览…", FontId::proportional(14.0), Color32::from_rgb(180, 190, 210));
+                    painter.text(inner_prev.center() + Vec2::new(0.0, 14.0), Align2::CENTER_CENTER, "首次打开会生成 720p 代理，之后秒开", FontId::proportional(11.5), Color32::from_rgb(120, 130, 150));
                 } else if let Some(e) = imp.preview_error.clone() {
-                    painter.text(inner.center(), Align2::CENTER_CENTER, format!("无法预览：{e}"), FontId::proportional(13.0), Color32::from_rgb(230, 120, 120));
+                    painter.text(inner_prev.center(), Align2::CENTER_CENTER, format!("无法预览：{e}"), FontId::proportional(13.0), Color32::from_rgb(230, 120, 120));
                 } else {
-                    painter.text(inner.center(), Align2::CENTER_CENTER, "点击左侧视频加载预览", FontId::proportional(13.0), Color32::from_rgb(130, 140, 160));
+                    painter.text(inner_prev.center(), Align2::CENTER_CENTER, "点击左侧视频加载预览", FontId::proportional(13.0), Color32::from_rgb(130, 140, 160));
                 }
             }
-            // 预览区右下角时间
             if c.error.is_none() {
                 let badge = format!("{} / {}", format_time(imp.time), format_time(c.duration));
-                let galley = ui.painter().layout_no_wrap(badge, FontId::proportional(11.0), Color32::WHITE);
-                let br = Rect::from_center_size(rect.right_bottom() - Vec2::new(46.0, 14.0), galley.size() + Vec2::new(12.0, 4.0));
+                let galley = ui.painter().layout_no_wrap(badge, FontId::proportional(10.5), Color32::WHITE);
+                let br = Rect::from_center_size(rect.right_bottom() - Vec2::new(44.0, 14.0), galley.size() + Vec2::new(12.0, 4.0));
                 ui.painter().rect_filled(br, CornerRadius::same(6), Color32::from_black_alpha(150));
                 ui.painter().galley(br.center() - galley.size() * 0.5, galley, Color32::WHITE);
             }
             ui.add_space(8.0);
-            // 播放控制
             ui.horizontal(|ui| {
                 let ready = imp.preview_proxy.is_some() && c.error.is_none();
+                let label = if imp.playing { "暂停" } else { "播放" };
                 ui.add_enabled_ui(ready, |ui| {
-                    let label = if imp.playing { "⏸ 暂停" } else { "▶ 播放" };
-                    if theme::primary_button_sized(ui, label, 92.0, 30.0).clicked() {
+                    if theme::action_pill(ui, label, Some(if imp.playing { icons::pause } else { icons::play }), Some(76.0), 30.0, PillKind::Primary).clicked() {
                         imp.playing = !imp.playing;
                         imp.last_tick = Instant::now();
                     }
                 });
                 ui.add_space(4.0);
-                if theme::soft_button(ui, "回到开头").clicked() {
+                if ui.add_enabled(ready, egui::Button::new(RichText::new("回到开头").size(11.5).color(PRIMARY_DARK)).fill(Color32::TRANSPARENT).stroke(Stroke::NONE)).clicked() {
                     imp.time = 0.0;
                     imp.last_tick = Instant::now();
                 }
-                ui.add_space(8.0);
                 let dur = c.duration.max(0.01) as f32;
                 let mut t = imp.time as f32;
-                ui.spacing_mut().slider_width = (ui.available_width() - 12.0).max(120.0);
+                ui.spacing_mut().slider_width = (ui.available_width() - 8.0).max(80.0);
                 let slider = egui::Slider::new(&mut t, 0.0..=dur).show_value(false);
                 if ui.add_enabled(ready, slider).changed() {
                     imp.time = t as f64;
@@ -621,24 +659,13 @@ fn draw_candidates_stage(ui: &mut Ui, imp: &mut ImportState, app: &mut StarVeilA
                 }
             });
             ui.add_space(4.0);
-            ui.horizontal(|ui| {
-                ui.label(RichText::new(theme::truncate(&c.name, 46)).strong().size(14.0).color(TEXT));
-            });
-            let info = if let Some(e) = &c.error {
-                format!("无法读取：{e}")
-            } else {
-                format!(
-                    "{}×{} · {:.2} fps · {} · {}",
-                    c.width,
-                    c.height,
-                    if c.fps > 0.5 { c.fps } else { 30.0 },
-                    format_time(c.duration),
-                    if c.has_audio { "含原声" } else { "无原声" }
-                )
-            };
-            ui.label(RichText::new(info).size(12.5).color(if c.error.is_some() { DANGER } else { MUTED }));
-            ui.label(RichText::new(format!("源文件：{}", c.path)).size(11.0).color(FAINT));
-            let _ = (remove_index, &c);
+            ui.label(RichText::new(theme::truncate(&format!("源文件：{}", c.path), 72)).size(10.5).color(FAINT));
+            if c.error.is_some() {
+                ui.add_space(4.0);
+                if ui.add(egui::Button::new(RichText::new("移除这个文件").size(11.5).color(DANGER)).frame(false)).clicked() {
+                    remove_index = Some(imp.active);
+                }
+            }
         });
     });
 
@@ -650,7 +677,7 @@ fn draw_candidates_stage(ui: &mut Ui, imp: &mut ImportState, app: &mut StarVeilA
             imp.preview_error = None;
             imp.playing = false;
             imp.time = 0.0;
-            imp.preview_token += 1; // 作废进行中的旧请求
+            imp.preview_token += 1;
             imp.preview.hide(frame);
             start_preview_for_active(imp, &app.paths, &app.bus, ctx);
         }
@@ -676,23 +703,21 @@ fn draw_candidates_stage(ui: &mut Ui, imp: &mut ImportState, app: &mut StarVeilA
     }
 
     ui.add_space(8.0);
-    ui.separator();
-    ui.add_space(6.0);
     ui.horizontal(|ui| {
+        let count = imp.candidates.iter().zip(imp.selected.iter()).filter(|(c, s)| **s && c.error.is_none()).count();
         if let Some(e) = imp.error.clone() {
-            ui.label(RichText::new(e).size(12.5).color(DANGER));
+            ui.label(RichText::new(e).size(11.5).color(DANGER));
         } else if imp.library_mode {
-            ui.label(RichText::new("确认后会复制到素材库，之后可随时开工程或配乐。").size(12.0).color(MUTED));
+            ui.label(RichText::new(format!("将加入素材库 {} 个视频，原文件不会被改动。", count)).size(11.0).color(MUTED));
         } else if imp.append_to_editor {
-            ui.label(RichText::new("新视频会按顺序接在当前工程时间线末尾。").size(12.0).color(MUTED));
+            ui.label(RichText::new(format!("将导入 {} 个视频，按列表顺序接在当前时间线末尾。", count)).size(11.0).color(MUTED));
         } else {
-            ui.label(RichText::new("多选的视频会按列表顺序接成一个工程，打开后就是完整成片。").size(12.0).color(MUTED));
+            ui.label(RichText::new(format!("将导入 {} 个视频，顺序与列表一致，打开后就是完整成片。", count)).size(11.0).color(MUTED));
         }
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            let count = imp.candidates.iter().zip(imp.selected.iter()).filter(|(c, s)| **s && c.error.is_none()).count();
-            let label = if imp.library_mode { format!("加入素材库（{count}）") } else if imp.append_to_editor { format!("导入并接到末尾（{count}）") } else { format!("导入并创建工程（{count}）") };
+            let label = if imp.library_mode { format!("导入所选 ({count})") } else { format!("导入所选 ({count})") };
             ui.add_enabled_ui(count > 0, |ui| {
-                if theme::primary_button(ui, &label).clicked() {
+                if theme::action_pill(ui, &label, None, Some(108.0), 34.0, PillKind::Primary).clicked() {
                     if imp.library_mode {
                         let files: Vec<String> = imp.candidates.iter().zip(imp.selected.iter()).filter(|(c, s)| **s && c.error.is_none()).map(|(c, _)| c.path.clone()).collect();
                         app.add_files_to_library(files, "video");
@@ -703,15 +728,38 @@ fn draw_candidates_stage(ui: &mut Ui, imp: &mut ImportState, app: &mut StarVeilA
                 }
             });
             ui.add_space(6.0);
-            if theme::secondary_button(ui, "重新选择").clicked() {
-                imp.candidates.clear();
-                imp.selected.clear();
-                imp.preview_token += 1;
-                imp.preview_proxy = None;
-                imp.preview.hide(frame);
+            if theme::action_pill(ui, "取消", None, Some(68.0), 34.0, PillKind::Ghost).clicked() {
+                if imp.candidates.is_empty() {
+                    app.import = None;
+                } else {
+                    imp.candidates.clear();
+                    imp.selected.clear();
+                    imp.preview_token += 1;
+                    imp.preview_proxy = None;
+                    imp.preview.hide(frame);
+                }
             }
         });
     });
+}
+
+fn truncate_to_width(ui: &Ui, text: &str, max_w: f32, size: f32) -> String {
+    let font = theme::bold_font(size);
+    if ui.painter().layout_no_wrap(text.to_string(), font.clone(), TEXT).size().x <= max_w {
+        return text.to_string();
+    }
+    let mut out = String::new();
+    for ch in text.chars() {
+        let mut test = out.clone();
+        test.push(ch);
+        test.push('…');
+        if ui.painter().layout_no_wrap(test.clone(), font.clone(), TEXT).size().x > max_w {
+            break;
+        }
+        out.push(ch);
+    }
+    out.push('…');
+    out
 }
 
 fn start_preview_for_active(imp: &mut ImportState, paths: &AppPaths, bus: &Bus, ctx: &egui::Context) {

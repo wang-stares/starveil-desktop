@@ -7,6 +7,7 @@ pub mod bus;
 pub mod editor;
 pub mod exporter;
 pub mod ffmpeg;
+pub mod icons;
 pub mod import_ui;
 pub mod input_hook;
 pub mod library;

@@ -11,6 +11,7 @@ use crate::recorder;
 use crate::services;
 use crate::settings::AppSettings;
 use crate::theme::{self, *};
+use crate::icons;
 use crate::app_pages::UpdateUi;
 use crate::import_ui::ImportState;
 use crate::record_ui::{self, RecordPhase, RecordState};
@@ -69,6 +70,9 @@ pub struct StarVeilApp {
     pub quitting: bool,
     pub tray: Option<crate::tray_native::TrayHandle>,
     pub announcement_open: bool,
+    pub settings_modal: Option<usize>,
+    pub pending_rename: Option<(String, String)>,
+    pub rename_focus: bool,
     pub egui_ctx: egui::Context,
 }
 
@@ -79,8 +83,9 @@ pub fn run() {
         viewport: egui::ViewportBuilder::default()
             .with_title(APP_TITLE)
             .with_app_id("cn.wangstares.starveil")
-            .with_inner_size([1320.0, 840.0])
-            .with_min_inner_size([1100.0, 700.0])
+            .with_inner_size([1440.0, 900.0])
+            .with_min_inner_size([1120.0, 700.0])
+            .with_decorations(false)
             .with_visible(!start_hidden)
             .with_icon(app_icon()),
         ..Default::default()
@@ -176,6 +181,9 @@ impl StarVeilApp {
             quitting: false,
             tray: None,
             announcement_open,
+            settings_modal: None,
+            pending_rename: None,
+            rename_focus: false,
             egui_ctx,
         };
         let icon = app_icon();
@@ -411,231 +419,267 @@ impl StarVeilApp {
         }
     }
 
-    fn show_top_nav(&mut self, ui: &mut Ui) {
-        egui::Panel::top("main_nav")
-            .exact_size(64.0)
-            .frame(
-                egui::Frame::new()
-                    .fill(SURFACE)
-                    .inner_margin(Margin::symmetric(22, 10))
-                    .stroke(Stroke::new(1.0, BORDER)),
-            )
+    fn show_titlebar(&mut self, ui: &mut Ui, ctx: &egui::Context) {
+        let mut minimize = false;
+        let mut toggle_max = false;
+        let mut close = false;
+        let bar_rect = egui::Panel::top("app_titlebar")
+            .exact_size(38.0)
+            .frame(egui::Frame::new().fill(TITLEBAR).inner_margin(Margin::symmetric(0, 0)))
             .show_inside(ui, |ui| {
+                let rect = ui.max_rect();
+                ui.painter().line_segment([rect.left_bottom(), rect.right_bottom()], Stroke::new(1.0, Color32::from_rgba_unmultiplied(24, 24, 22, 12)));
+                let drag_rect = Rect::from_min_max(egui::pos2(rect.left() + 150.0, rect.top()), egui::pos2(rect.right() - 132.0, rect.bottom()));
+                let drag = ui.interact(drag_rect, ui.id().with("titlebar_drag"), Sense::click_and_drag());
+                if drag.drag_started() {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
+                }
+                if drag.double_clicked() {
+                    let maxed = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!maxed));
+                }
                 ui.horizontal_centered(|ui| {
-                    draw_logo(ui, 34.0);
+                    ui.add_space(14.0);
+                    let (logo_rect, _) = ui.allocate_exact_size(Vec2::splat(20.0), Sense::hover());
+                    theme::draw_logo_at(ui.painter(), logo_rect);
+                    ui.add_space(5.0);
+                    ui.label(theme::bold("StarVeil", 19.0, PRIMARY_DARK));
+                    ui.add_space(3.0);
+                    let (sep, _) = ui.allocate_exact_size(Vec2::new(1.0, 13.0), Sense::hover());
+                    let p = ui.painter();
+                    p.line_segment([sep.left_center(), sep.right_center()], Stroke::new(1.0, Color32::from_rgba_unmultiplied(24, 24, 22, 30)));
                     ui.add_space(4.0);
-                    ui.vertical(|ui| {
-                        ui.label(RichText::new("星幕").strong().size(19.0).color(TEXT));
-                        ui.label(RichText::new("StarVeil · 原生剪辑").size(10.5).color(FAINT));
-                    });
-                    ui.add_space(22.0);
-                    let items = [
-                        (Screen::Home, "首页"),
-                        (Screen::Record, "录制"),
-                        (Screen::Library, "素材库"),
-                        (Screen::Settings, "设置"),
-                    ];
-                    for (s, label) in items {
-                        let sel = self.screen == s && self.editor.is_none();
-                        if theme::pill(ui, label, sel).clicked() {
-                            if self.editor.is_some() {
-                                self.close_editor();
-                            }
-                            self.screen = s;
-                            if s == Screen::Record {
-                                self.record.refresh_sources();
-                            }
-                            if s == Screen::Library && !self.library_scanned {
-                                self.refresh_library();
-                            }
-                        }
-                        ui.add_space(2.0);
-                    }
+                    let ctx_label = if self.screen == Screen::Record { "新建录制" } else { "创作台" };
+                    ui.label(RichText::new(ctx_label).size(11.5).color(MUTED));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if theme::soft_button(ui, "＋ 导入视频").clicked() {
-                            self.open_import_dialog(false);
-                        }
-                        if !self.ffmpeg_ok {
-                            theme::chip(ui, "FFmpeg 不可用", DANGER, DANGER_SOFT);
+                        for (idx, w) in [("close", 44.0_f32), ("max", 44.0), ("min", 44.0)] {
+                            let (r, resp) = ui.allocate_exact_size(Vec2::new(w, 38.0), Sense::click());
+                            let hover = resp.hovered();
+                            if hover {
+                                ui.painter().rect_filled(r, 0.0, if idx == "close" { DANGER } else { Color32::from_rgba_unmultiplied(24, 24, 22, 18) });
+                            }
+                            let c = if hover && idx == "close" { Color32::WHITE } else { Color32::from_rgb(95, 98, 110) };
+                            let ir = Rect::from_center_size(r.center(), Vec2::splat(14.0));
+                            match idx {
+                                "close" => icons::close(ui.painter(), ir, c),
+                                "max" => {
+                                    let maxed = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
+                                    if maxed { icons::restore(ui.painter(), ir, c) } else { icons::maximize(ui.painter(), ir, c) }
+                                }
+                                _ => icons::minus(ui.painter(), ir, c),
+                            }
+                            if resp.clicked() {
+                                match idx {
+                                    "close" => close = true,
+                                    "max" => toggle_max = true,
+                                    _ => minimize = true,
+                                }
+                            }
                         }
                     });
                 });
             });
+        let _ = bar_rect;
+        if minimize {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+        }
+        if toggle_max {
+            let maxed = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!maxed));
+        }
+        if close {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
     }
 
     fn show_home(&mut self, ui: &mut Ui, _frame: &eframe::Frame) {
         self.ensure_poster_textures(ui.ctx());
-        ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-            ui.add_space(24.0);
+        let mut open_settings = false;
+        let mut start_import = false;
+        let mut start_record = false;
+        let mut to_open: Option<String> = None;
+        let mut to_delete: Option<String> = None;
+        let mut to_rename: Option<Project> = None;
+
+        let mut list: Vec<Project> = self.projects.clone();
+        let _ = &self.home_query;
+        list.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+
+        ScrollArea::vertical().id_salt("home_scroll").auto_shrink([false, false]).show(ui, |ui| {
+            let outer_w = ui.available_width();
+            let inner_total = outer_w.min(1480.0);
+            let left_pad = (outer_w - inner_total) * 0.5 + 54.0;
+            let content_w = inner_total - 108.0;
+            ui.add_space(40.0);
             ui.horizontal(|ui| {
-                ui.add_space(28.0);
+                ui.add_space(left_pad);
                 ui.vertical(|ui| {
-                    ui.label(RichText::new("把每一段画面，剪成想要的样子。").strong().size(27.0).color(TEXT));
-                    ui.add_space(2.0);
-                    ui.label(RichText::new("原生解码、原生合成、原生时间线。导入视频就能开始。").size(13.5).color(MUTED));
-                });
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.add_space(28.0);
-                    if theme::secondary_button(ui, "● 录制屏幕 / 窗口").clicked() {
-                        self.screen = Screen::Record;
-                        self.record.refresh_sources();
-                    }
-                    if theme::primary_button(ui, "⬇ 导入视频").clicked() {
-                        self.open_import_dialog(false);
-                    }
-                });
-            });
-            ui.add_space(18.0);
-            ui.horizontal(|ui| {
-                ui.add_space(28.0);
-                let total_dur: f64 = self.projects.iter().map(|p| timeline_duration(p)).sum();
-                let total_clips: usize = self.projects.iter().map(|p| p.segments.len()).sum();
-                mini_stat(ui, "工程", &format!("{} 个", self.projects.len()));
-                mini_stat(ui, "成片总时长", &format_duration_short(total_dur));
-                mini_stat(ui, "片段", &format!("{} 段", total_clips));
-                mini_stat(ui, "素材库", &format!("{} 项", self.library_items.len()));
-            });
-            ui.add_space(16.0);
-            ui.horizontal(|ui| {
-                ui.add_space(28.0);
-                let mut query = self.home_query.clone();
-                let resp = ui.add(
-                    egui::TextEdit::singleline(&mut query)
-                        .hint_text("搜索工程名称…")
-                        .desired_width(260.0),
-                );
-                if resp.changed() {
-                    self.home_query = query;
-                }
-                ui.add_space(4.0);
-                egui::ComboBox::from_id_salt("home_sort")
-                    .selected_text(match self.home_sort.as_str() {
-                        "name" => "按名称",
-                        "duration" => "按时长",
-                        _ => "最近编辑",
-                    })
-                    .width(116.0)
-                    .show_ui(ui, |ui| {
-                        ui.selectable_value(&mut self.home_sort, "recent".into(), "最近编辑");
-                        ui.selectable_value(&mut self.home_sort, "name".into(), "按名称");
-                        ui.selectable_value(&mut self.home_sort, "duration".into(), "按时长");
-                    });
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.add_space(28.0);
-                    if theme::soft_button(ui, "刷新").clicked() {
-                        self.reload_projects();
-                    }
-                });
-            });
-            ui.add_space(14.0);
+                    ui.set_width(content_w);
+                    // 头部：文案 + 操作按钮
+                    let (head_rect, _) = ui.allocate_exact_size(Vec2::new(content_w, 106.0), Sense::hover());
+                    let p = ui.painter();
+                    p.text(head_rect.min + Vec2::new(2.0, 2.0), Align2::LEFT_TOP, "STARVEIL · 创作台", theme::bold_font(10.0), Color32::from_rgb(46, 110, 255));
+                    let title_galley = p.layout_no_wrap("我的项目".to_string(), theme::bold_font(38.0), Color32::from_rgb(20, 22, 28));
+                    p.galley(head_rect.min + Vec2::new(0.0, 20.0), title_galley, Color32::from_rgb(20, 22, 28));
+                    p.text(head_rect.min + Vec2::new(2.0, 80.0), Align2::LEFT_TOP, "继续上次的剪辑，或导入一段视频开始。", FontId::proportional(13.0), Color32::from_rgb(108, 112, 128));
 
-            let mut list: Vec<Project> = self
-                .projects
-                .iter()
-                .filter(|p| {
-                    self.home_query.trim().is_empty()
-                        || p.name.to_lowercase().contains(&self.home_query.trim().to_lowercase())
-                })
-                .cloned()
-                .collect();
-            match self.home_sort.as_str() {
-                "name" => list.sort_by(|a, b| a.name.cmp(&b.name)),
-                "duration" => list.sort_by(|a, b| timeline_duration(b).partial_cmp(&timeline_duration(a)).unwrap_or(std::cmp::Ordering::Equal)),
-                _ => list.sort_by(|a, b| b.updated_at.cmp(&a.updated_at)),
-            }
-
-            let mut to_open: Option<String> = None;
-            let mut to_delete: Option<String> = None;
-            ui.horizontal(|ui| {
-                ui.add_space(28.0);
-            });
-            let card_w = 250.0;
-            let card_h = 236.0;
-            let spacing = 16.0;
-            let avail = (ui.available_width() - 56.0).max(card_w);
-            let cols = (((avail + spacing) / (card_w + spacing)).floor() as usize).max(1);
-            let grid_w = cols as f32 * card_w + (cols.saturating_sub(1)) as f32 * spacing;
-            let left_pad = ((ui.available_width() - grid_w) * 0.5).max(24.0);
-            ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-                let mut idx = 0usize;
-                // 第一个格子是「导入视频」入口
-                let total_cells = list.len() + 1;
-                while idx < total_cells {
-                    ui.horizontal(|ui| {
-                        ui.add_space(left_pad);
-                        for _ in 0..cols {
-                            if idx >= total_cells {
-                                break;
-                            }
-                            if idx == 0 {
-                                let (rect, resp) = ui.allocate_exact_size(Vec2::new(card_w, card_h), Sense::click());
-                                let fill = if resp.hovered() { Color32::from_rgb(239, 246, 255) } else { SURFACE_SOFT };
-                                let stroke_col = if resp.hovered() { Color32::from_rgb(150, 188, 255) } else { BORDER_STRONG };
-                                ui.painter().rect(rect, CornerRadius::same(16), fill, Stroke::new(1.0, stroke_col), egui::StrokeKind::Inside);
-                                let c = rect.center() - Vec2::new(0.0, 18.0);
-                                ui.painter().circle_filled(c, 26.0, PRIMARY_SOFT);
-                                ui.painter().text(c, Align2::CENTER_CENTER, "＋", FontId::proportional(28.0), PRIMARY);
-                                ui.painter().text(rect.center() + Vec2::new(0.0, 30.0), Align2::CENTER_CENTER, "导入视频", FontId::proportional(16.0), TEXT);
-                                ui.painter().text(rect.center() + Vec2::new(0.0, 52.0), Align2::CENTER_CENTER, "可一次多选，顺序接在时间线上", FontId::proportional(12.0), MUTED);
-                                if resp.clicked() {
-                                    self.open_import_dialog(false);
-                                }
-                            } else {
-                                let p = &list[idx - 1];
-                                let (rect, resp) = ui.allocate_exact_size(Vec2::new(card_w, card_h), Sense::click());
-                                let hovered = resp.hovered();
-                                ui.painter().rect(rect, CornerRadius::same(16), SURFACE, Stroke::new(1.0, if hovered { Color32::from_rgb(150, 188, 255) } else { BORDER }), egui::StrokeKind::Inside);
-                                let thumb_rect = Rect::from_min_size(rect.min + Vec2::new(10.0, 10.0), Vec2::new(card_w - 20.0, 132.0));
-                                if let Some(tex) = self.poster_textures.get(&p.id) {
-                                    paint_cover(ui, thumb_rect, tex, 12);
-                                } else {
-                                    paint_thumb_placeholder(ui, thumb_rect, 12);
-                                }
-                                let dur = timeline_duration(p);
-                                paint_badge(ui, thumb_rect.right_bottom() - Vec2::new(8.0, 8.0), &format_duration_short(dur));
-                                ui.painter().text(rect.min + Vec2::new(14.0, 158.0), Align2::LEFT_CENTER, theme::truncate(&p.name, 15), FontId::proportional(15.0), TEXT);
-                                let info = format!(
-                                    "{}×{} · {} 段素材",
-                                    p.asset.width,
-                                    p.asset.height,
-                                    p.asset_list().len()
-                                );
-                                ui.painter().text(rect.min + Vec2::new(14.0, 181.0), Align2::LEFT_CENTER, info, FontId::proportional(12.0), MUTED);
-                                let date = p.updated_at.get(0..10).unwrap_or("");
-                                ui.painter().text(rect.min + Vec2::new(14.0, 211.0), Align2::LEFT_CENTER, date, FontId::proportional(11.5), FAINT);
-                                if resp.clicked() {
-                                    to_open = Some(p.id.clone());
-                                }
-                                // hover 时右上角删除
-                                if hovered {
-                                    let del_rect = Rect::from_center_size(rect.right_top() + Vec2::new(-26.0, 26.0), Vec2::new(26.0, 26.0));
-                                    let del_resp = ui.interact(del_rect, ui.id().with(("del", &p.id)), Sense::click());
-                                    ui.painter().circle_filled(del_rect.center(), 13.0, Color32::from_white_alpha(230));
-                                    ui.painter().text(del_rect.center(), Align2::CENTER_CENTER, "×", FontId::proportional(16.0), DANGER);
-                                    if del_resp.clicked() {
-                                        to_delete = Some(p.id.clone());
-                                        to_open = None;
-                                    }
-                                }
-                            }
-                            idx += 1;
+                    let actions_rect = Rect::from_min_max(
+                        egui::pos2(head_rect.right() - 430.0, head_rect.top() + 53.0),
+                        egui::pos2(head_rect.right(), head_rect.top() + 99.0),
+                    );
+                    ui.scope_builder(egui::UiBuilder::new().max_rect(actions_rect).layout(Layout::right_to_left(Align::Center)), |ui| {
+                        if theme::round_icon_button(ui, 42.0, icons::sliders).clicked() {
+                            open_settings = true;
+                        }
+                        if !self.ffmpeg_ok || self.update.info.as_ref().map(|i| i.available).unwrap_or(false) {
+                            let dot = actions_rect.right_top() + Vec2::new(-9.0, 9.0);
+                            ui.painter().circle_filled(dot, 5.0, Color32::from_rgb(46, 107, 255));
+                            ui.painter().circle_filled(dot, 3.0, SURFACE);
+                            ui.painter().circle_filled(dot, 2.0, Color32::from_rgb(46, 107, 255));
+                        }
+                        ui.add_space(10.0);
+                        if theme::action_pill(ui, "开始录制", Some(icons::video), None, 42.0, PillKind::Ghost).clicked() {
+                            start_record = true;
+                        }
+                        ui.add_space(10.0);
+                        if theme::action_pill(ui, "导入视频 · 可多选", Some(icons::upload), None, 42.0, PillKind::Primary).clicked() {
+                            start_import = true;
                         }
                     });
-                    ui.add_space(spacing);
-                }
-                if list.is_empty() && !self.home_query.is_empty() {
-                    ui.add_space(20.0);
-                    ui.vertical_centered(|ui| ui.label(RichText::new("没有匹配的工程").color(MUTED)));
-                }
-                ui.add_space(20.0);
+
+                    if !list.is_empty() {
+                        ui.add_space(18.0);
+                        let (lh, _) = ui.allocate_exact_size(Vec2::new(content_w, 24.0), Sense::hover());
+                        ui.painter().text(lh.left_center() + Vec2::new(2.0, 0.0), Align2::LEFT_CENTER, "全部项目", theme::bold_font(13.0), Color32::from_rgb(59, 63, 77));
+                        let count_txt = format!("共 {} 个项目", list.len());
+                        let cg = ui.painter().layout_no_wrap(count_txt, FontId::proportional(11.5), Color32::from_rgb(138, 141, 153));
+                        ui.painter().galley(lh.right_center() - Vec2::new(cg.size().x + 20.0, cg.size().y * 0.5), cg, Color32::from_rgb(138, 141, 153));
+                        let fr = Rect::from_center_size(lh.right_center() - Vec2::new(6.0, 0.0), Vec2::splat(14.0));
+                        icons::folder(ui.painter(), fr, Color32::from_rgb(138, 141, 153));
+                        ui.add_space(12.0);
+
+                        let gap = 20.0_f32;
+                        let cols = (((content_w + gap) / (292.0 + gap)).floor() as usize).max(1);
+                        let card_w = (content_w - gap * (cols.saturating_sub(1)) as f32) / cols as f32;
+                        let cover_h = (card_w * 9.0 / 16.0).round();
+                        let card_h = cover_h + 113.0;
+                        let total = list.len() + 1;
+                        let mut idx = 0usize;
+                        while idx < total {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = gap;
+                                for _ in 0..cols {
+                                    if idx >= total { break; }
+                                    if idx == 0 {
+                                        let (rect, resp) = ui.allocate_exact_size(Vec2::new(card_w, card_h), Sense::click());
+                                        let hovered = resp.hovered();
+                                        let painter = ui.painter().with_clip_rect(ui.clip_rect());
+                                        let fill = if hovered { Color32::from_rgb(247, 250, 255) } else { SURFACE };
+                                        let border = if hovered { PRIMARY } else { Color32::from_rgba_unmultiplied(24, 24, 22, 40) };
+                                        painter.rect_filled(rect, CornerRadius::same(20), fill);
+                                        paint_dashed_round_border(&painter, rect, 20.0, Stroke::new(1.5, border));
+                                        let c = rect.center() - Vec2::new(0.0, 20.0);
+                                        let (_, ic_resp_rect) = ((), Rect::from_center_size(c, Vec2::splat(44.0)));
+                                        painter.rect_filled(ic_resp_rect, CornerRadius::same(14), PRIMARY_SOFT);
+                                        icons::upload(&painter, Rect::from_center_size(c, Vec2::splat(20.0)), PRIMARY);
+                                        painter.text(c + Vec2::new(0.0, 42.0), Align2::CENTER_CENTER, "导入视频", theme::bold_font(14.0), TEXT);
+                                        painter.text(c + Vec2::new(0.0, 62.0), Align2::CENTER_CENTER, "多选视频 · 接到时间线", FontId::proportional(11.5), Color32::from_rgb(138, 141, 153));
+                                        if resp.clicked() {
+                                            start_import = true;
+                                        }
+                                    } else {
+                                        let pj = &list[idx - 1];
+                                        let card_rect = Rect::from_min_size(ui.cursor().min, Vec2::new(card_w, card_h));
+                                        let (rect, resp) = ui.allocate_exact_size(Vec2::new(card_w, card_h), Sense::click());
+                                        paint_project_card(ui, rect, card_w, cover_h, pj, self.poster_textures.get(&pj.id), resp.hovered(), &mut to_open, &mut to_delete, &mut to_rename);
+                                        let _ = card_rect;
+                                    }
+                                    idx += 1;
+                                }
+                            });
+                            ui.add_space(gap);
+                        }
+                    } else {
+                        ui.add_space(6.0);
+                        // 空态：引导卡与三步骤
+                        let center_w = content_w.min(980.0);
+                        let left = ((content_w - center_w) * 0.5).max(0.0);
+                        ui.horizontal(|ui| {
+                            ui.add_space(left);
+                            ui.vertical(|ui| {
+                                ui.set_width(center_w);
+                                ui.add_space(34.0);
+                                ui.horizontal(|ui| {
+                                    let (orb, _) = ui.allocate_exact_size(Vec2::splat(68.0), Sense::hover());
+                                    ui.painter().rect_filled(orb, CornerRadius::same(20), PRIMARY);
+                                    theme::draw_logo_at(ui.painter(), Rect::from_center_size(orb.center(), Vec2::splat(44.0)));
+                                    ui.add_space(14.0);
+                                    ui.vertical(|ui| {
+                                        ui.add_space(8.0);
+                                        ui.label(theme::bold("还没有项目", 24.0, TEXT));
+                                        ui.add_space(3.0);
+                                        ui.label(RichText::new("导入已有视频，或者录一段屏幕开始剪辑。").size(12.5).color(Color32::from_rgb(108, 112, 128)));
+                                    });
+                                });
+                                ui.add_space(28.0);
+                                ui.horizontal(|ui| {
+                                    let cw = (center_w - 16.0) * 0.5;
+                                    for (primary, title, desc, cta, is_import) in [
+                                        (true, "导入已有视频", "支持一次多选 MP4 / MOV / MKV / WebM 等格式，新视频会按顺序接在同一条时间线上。", "选择视频", true),
+                                        (false, "录制屏幕或窗口", "点击自动生成推近运镜，支持麦克风、系统声音与最高 240 fps。", "开始录制", false),
+                                    ] {
+                                        let (r, resp) = ui.allocate_exact_size(Vec2::new(cw, 190.0), Sense::click());
+                                        let bg = if primary { Color32::from_rgb(247, 250, 255) } else if resp.hovered() { Color32::from_rgb(248, 250, 255) } else { SURFACE };
+                                        let bd = if resp.hovered() || primary { Color32::from_rgba_unmultiplied(46, 107, 255, if primary { 46 } else { 70 }) } else { Color32::from_rgba_unmultiplied(24, 24, 22, 20) };
+                                        ui.painter().rect_filled(r, CornerRadius::same(22), bg);
+                                        ui.painter().rect_stroke(r, CornerRadius::same(22), Stroke::new(1.0, bd), egui::StrokeKind::Inside);
+                                        let icon_r = Rect::from_min_size(r.min + Vec2::new(22.0, 22.0), Vec2::splat(44.0));
+                                        ui.painter().rect_filled(icon_r, CornerRadius::same(14), if primary { PRIMARY } else { PRIMARY_SOFT });
+                                        let icol = if primary { Color32::WHITE } else { PRIMARY };
+                                        if is_import { icons::upload(ui.painter(), Rect::from_center_size(icon_r.center(), Vec2::splat(20.0)), icol); } else { icons::video(ui.painter(), Rect::from_center_size(icon_r.center(), Vec2::splat(20.0)), icol); }
+                                        ui.painter().text(r.min + Vec2::new(22.0, 84.0), Align2::LEFT_CENTER, title, theme::bold_font(16.0), TEXT);
+                                        ui.painter().text(r.min + Vec2::new(22.0, 112.0), Align2::LEFT_CENTER, desc, FontId::proportional(11.5), Color32::from_rgb(108, 112, 128));
+                                        ui.painter().text(r.left_bottom() + Vec2::new(22.0, -26.0), Align2::LEFT_CENTER, cta, theme::bold_font(12.0), PRIMARY_DARK);
+                                        icons::arrow_right(ui.painter(), Rect::from_center_size(r.left_bottom() + Vec2::new(22.0 + 72.0, -26.0), Vec2::splat(13.0)), PRIMARY_DARK);
+                                        if resp.clicked() {
+                                            if is_import { start_import = true; } else { start_record = true; }
+                                        }
+                                        ui.add_space(16.0);
+                                    }
+                                });
+                                ui.add_space(30.0);
+                                ui.vertical_centered(|ui| {
+                                    ui.label(RichText::new("01 导入或录制视频   ·   02 自动运镜、精剪与字幕   ·   03 导出 MP4 成片").size(11.5).color(Color32::from_rgb(138, 141, 153)));
+                                });
+                            });
+                        });
+                    }
+                    ui.add_space(64.0);
+                });
             });
-            if let Some(id) = to_delete {
-                self.pending_delete = Some(id);
-            }
-            if let Some(id) = to_open {
-                self.open_project_by_id(&id);
-            }
         });
+
+        if open_settings {
+            self.settings_modal = Some(0);
+            self.rename_focus = false;
+        }
+        if start_import {
+            self.open_import_dialog(false);
+        }
+        if start_record {
+            self.screen = Screen::Record;
+            self.record.refresh_sources();
+        }
+        if let Some(p) = to_rename {
+            self.pending_rename = Some((p.id.clone(), p.name.clone()));
+            self.rename_focus = true;
+        }
+        if let Some(id) = to_delete {
+            self.pending_delete = Some(id);
+        }
+        if let Some(id) = to_open {
+            self.open_project_by_id(&id);
+        }
     }
 
     // 其它页面在 app_pages.rs 中实现
@@ -727,25 +771,26 @@ impl eframe::App for StarVeilApp {
 
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
-        // 背景
-        ui.painter().rect_filled(ui.max_rect(), 0, BG);
+        theme::paint_backdrop(ui);
 
         // 编辑器弹层标记（原生子窗口会盖住 egui 弹层）
         if let Some(ed) = self.editor.as_mut() {
-            ed.modal_open = self.import.is_some() || self.pending_delete.is_some() || self.pending_install.is_some() || self.announcement_open;
+            ed.modal_open = self.import.is_some() || self.pending_delete.is_some() || self.pending_install.is_some() || self.announcement_open || self.pending_rename.is_some() || self.settings_modal.is_some();
             if ed.modal_open {
                 ed.suspend_preview(frame);
             }
         }
 
-        self.show_top_nav(ui);
+        let editor_open = self.editor.is_some();
+        if !editor_open {
+            self.show_titlebar(ui, &ctx);
+        }
 
         let mut ed_close = false;
         let mut ed_import = false;
         let mut ed_toast: Option<(String, bool)> = None;
-        let editor_open = self.editor.is_some();
         egui::CentralPanel::default()
-            .frame(egui::Frame::new().fill(BG))
+            .frame(egui::Frame::new().fill(Color32::TRANSPARENT))
             .show_inside(ui, |ui| {
                 if editor_open {
                     if let Some(ed) = self.editor.as_mut() {
@@ -753,6 +798,11 @@ impl eframe::App for StarVeilApp {
                         ed_close = ed.close_requested;
                         ed_import = ed.request_import;
                         ed.request_import = false;
+                        if ed.settings_requested {
+                            ed.settings_requested = false;
+                            ed.modal_open = true;
+                            self.settings_modal = Some(0);
+                        }
                         if let Some((msg, ok, born)) = ed.toast.take() {
                             if born.elapsed() < Duration::from_millis(2600) {
                                 ed_toast = Some((msg, ok));
@@ -763,10 +813,8 @@ impl eframe::App for StarVeilApp {
                     }
                 } else {
                     match self.screen {
-                        Screen::Home => self.show_home(ui, frame),
+                        Screen::Home | Screen::Library | Screen::Settings => self.show_home(ui, frame),
                         Screen::Record => self.show_record_page(ui, &ctx),
-                        Screen::Library => self.show_library_page(ui, frame),
-                        Screen::Settings => self.show_settings_page(ui, frame),
                     }
                 }
             });
@@ -784,10 +832,16 @@ impl eframe::App for StarVeilApp {
         // 录制悬浮岛
         record_ui::show_island(&ctx, self);
 
-        // 全局弹层
-        if self.editor.is_none() {
-            self.show_modals(&ctx);
+        // 设置弹窗
+        if self.settings_modal.is_some() {
+            self.show_settings_modal(&ctx, frame);
         }
+        if self.scan_candidates.is_some() {
+            self.show_scan_modal(&ctx);
+        }
+
+        // 全局弹层
+        self.show_modals(&ctx);
         if self.import.is_some() {
             if let Some(ed) = self.editor.as_mut() {
                 ed.suspend_preview(frame);
@@ -801,4 +855,183 @@ impl eframe::App for StarVeilApp {
             ctx.request_repaint();
         }
     }
+}
+
+fn paint_dashed_round_border(painter: &egui::Painter, rect: Rect, radius: f32, stroke: Stroke) {
+    // 沿圆角矩形周长采样，按固定间隔画虚线。
+    let mut pts: Vec<Rect> = Vec::new();
+    let _ = pts;
+    let r = radius.min(rect.width() * 0.5).min(rect.height() * 0.5);
+    let x0 = rect.left();
+    let x1 = rect.right();
+    let y0 = rect.top();
+    let y1 = rect.bottom();
+    let arc_steps = 16;
+    let mut path: Vec<egui::Pos2> = Vec::new();
+    // top edge left->right
+    let mut x = x0 + r;
+    while x <= x1 - r { path.push(egui::pos2(x, y0)); x += 4.0; }
+    // top-right corner
+    for i in 1..=arc_steps {
+        let a = -std::f32::consts::FRAC_PI_2 + std::f32::consts::FRAC_PI_2 * (i as f32 / arc_steps as f32);
+        path.push(egui::pos2(x1 - r + r * a.cos(), y0 + r + r * a.sin()));
+    }
+    // right edge
+    let mut y = y0 + r;
+    while y <= y1 - r { path.push(egui::pos2(x1, y)); y += 4.0; }
+    // bottom-right
+    for i in 1..=arc_steps {
+        let a = std::f32::consts::FRAC_PI_2 * (i as f32 / arc_steps as f32);
+        path.push(egui::pos2(x1 - r + r * a.cos(), y1 - r + r * a.sin()));
+    }
+    // bottom edge
+    let mut x = x1 - r;
+    while x >= x0 + r { path.push(egui::pos2(x, y1)); x -= 4.0; }
+    // bottom-left
+    for i in 1..=arc_steps {
+        let a = std::f32::consts::FRAC_PI_2 + std::f32::consts::FRAC_PI_2 * (i as f32 / arc_steps as f32);
+        path.push(egui::pos2(x0 + r + r * a.cos(), y1 - r + r * a.sin()));
+    }
+    // left edge
+    let mut y = y1 - r;
+    while y >= y0 + r { path.push(egui::pos2(x0, y)); y -= 4.0; }
+    // top-left
+    for i in 1..=arc_steps {
+        let a = std::f32::consts::PI + std::f32::consts::FRAC_PI_2 * (i as f32 / arc_steps as f32);
+        path.push(egui::pos2(x0 + r + r * a.cos(), y0 + r + r * a.sin()));
+    }
+    // dash pattern by cumulative length
+    let mut acc = 0.0f32;
+    let mut drawing = true;
+    for w in path.windows(2) {
+        let seg_len = (w[1] - w[0]).length();
+        if drawing {
+            painter.line_segment([w[0], w[1]], stroke);
+        }
+        acc += seg_len;
+        if acc >= 8.0 {
+            acc = 0.0;
+            drawing = !drawing;
+        }
+    }
+}
+
+fn paint_project_card(
+    ui: &mut Ui,
+    rect: Rect,
+    card_w: f32,
+    cover_h: f32,
+    pj: &Project,
+    poster: Option<&egui::TextureHandle>,
+    hovered: bool,
+    to_open: &mut Option<String>,
+    to_delete: &mut Option<String>,
+    to_rename: &mut Option<Project>,
+) {
+    let painter = ui.painter().with_clip_rect(ui.clip_rect());
+    if hovered {
+        theme::soft_shadow(&painter, rect, 20, 42);
+    } else {
+        theme::soft_shadow(&painter, rect, 20, 18);
+    }
+    painter.rect_filled(rect, CornerRadius::same(20), SURFACE);
+    let cover_rect = Rect::from_min_size(rect.min, Vec2::new(card_w, cover_h));
+    let top_radius = CornerRadius { nw: 20, ne: 20, sw: 0, se: 0 };
+    if let Some(tex) = poster {
+        paint_cover_corners(ui, cover_rect, tex, top_radius);
+    } else {
+        painter.rect_filled(cover_rect, top_radius, Color32::from_rgb(233, 239, 250));
+        theme::draw_logo_at(&painter, Rect::from_center_size(cover_rect.center() - Vec2::new(0.0, 12.0), Vec2::splat(40.0)));
+        painter.text(cover_rect.center() + Vec2::new(0.0, 22.0), Align2::CENTER_CENTER, theme::truncate(&pj.name, 18), theme::bold_font(12.0), PRIMARY_DARK);
+    }
+    // 顶部画幅 / 剪辑数
+    let ratio_txt = pj.scene.ratio.clone();
+    let rg = painter.layout_no_wrap(ratio_txt, FontId::proportional(10.5), Color32::from_rgb(36, 84, 199));
+    let ratio_rect = Rect::from_min_size(cover_rect.min + Vec2::new(10.0, 10.0), rg.size() + Vec2::new(14.0, 6.0));
+    painter.rect_filled(ratio_rect, CornerRadius::same(255), Color32::from_rgba_unmultiplied(255, 255, 255, 232));
+    painter.galley(ratio_rect.center() - rg.size() * 0.5, rg, PRIMARY_DARK);
+    let stops = pj.segments.len().saturating_sub(1);
+    if stops > 0 {
+        let txt = format!("{} 处剪辑", stops);
+        let g = painter.layout_no_wrap(txt, FontId::proportional(10.5), Color32::from_rgb(36, 84, 199));
+        let r = Rect::from_min_size(ratio_rect.right_top() + Vec2::new(6.0, 0.0), g.size() + Vec2::new(14.0, 6.0));
+        painter.rect_filled(r, CornerRadius::same(255), Color32::from_rgba_unmultiplied(255, 255, 255, 232));
+        painter.galley(r.center() - g.size() * 0.5, g, PRIMARY_DARK);
+    }
+    // 底部时长与播放圆钮
+    let dur_txt = theme::format_duration_short(timeline_duration(pj));
+    let dg = painter.layout_no_wrap(dur_txt, FontId::monospace(10.5), Color32::from_rgb(36, 84, 199));
+    let dur_rect = Rect::from_min_size(egui::pos2(cover_rect.left() + 12.0, cover_rect.bottom() - 28.0), dg.size() + Vec2::new(14.0, 7.0));
+    painter.rect_filled(dur_rect, CornerRadius::same(7), Color32::from_rgba_unmultiplied(238, 240, 244, 236));
+    painter.galley(dur_rect.center() - dg.size() * 0.5, dg, PRIMARY_DARK);
+    let play_rect = Rect::from_center_size(cover_rect.right_bottom() - Vec2::new(26.0, 24.0), Vec2::splat(30.0));
+    painter.circle_filled(play_rect.center(), 15.0, PRIMARY);
+    icons::play(&painter, Rect::from_center_size(play_rect.center() + Vec2::new(1.0, 0.0), Vec2::splat(14.0)), Color32::WHITE);
+
+    // 文本区域
+    let meta_top = cover_rect.bottom();
+    painter.text(egui::pos2(rect.left() + 14.0, meta_top + 14.0), Align2::LEFT_TOP, theme::truncate(&pj.name, 20), theme::bold_font(14.0), TEXT);
+    let sub_y = meta_top + 39.0;
+    icons::clock(&painter, Rect::from_center_size(egui::pos2(rect.left() + 21.0, sub_y), Vec2::splat(12.0)), Color32::from_rgb(138, 141, 153));
+    let click_n = pj.clicks.iter().filter(|c| c.enabled).count();
+    let date = pj.updated_at.get(0..10).unwrap_or("");
+    let sub = format!("{}  ·  {} 次点击运镜", date, click_n);
+    painter.text(egui::pos2(rect.left() + 31.0, sub_y), Align2::LEFT_CENTER, sub, FontId::proportional(11.0), Color32::from_rgb(138, 141, 153));
+    let line_y = meta_top + 70.0;
+    painter.line_segment([egui::pos2(rect.left() + 14.0, line_y), egui::pos2(rect.right() - 14.0, line_y)], Stroke::new(1.0, Color32::from_rgba_unmultiplied(24, 24, 22, 16)));
+    let foot_y = meta_top + 90.0;
+    painter.text(egui::pos2(rect.left() + 14.0, foot_y), Align2::LEFT_CENTER, "继续剪辑", theme::bold_font(11.5), PRIMARY_DARK);
+    icons::arrow_right(&painter, Rect::from_center_size(egui::pos2(rect.left() + 74.0, foot_y), Vec2::splat(12.0)), PRIMARY_DARK);
+
+    // 右下方工具按钮
+    let del_rect = Rect::from_min_size(egui::pos2(rect.right() - 14.0 - 44.0, foot_y - 13.0), Vec2::new(44.0, 26.0));
+    let ren_rect = Rect::from_min_size(egui::pos2(del_rect.left() - 54.0, foot_y - 13.0), Vec2::new(52.0, 26.0));
+    let ptr = ui.ctx().pointer_hover_pos().or_else(|| ui.ctx().pointer_interact_pos());
+    let del_hover = ptr.map(|q| del_rect.contains(q)).unwrap_or(false);
+    let ren_hover = ptr.map(|q| ren_rect.contains(q)).unwrap_or(false);
+    if del_hover {
+        painter.rect_filled(del_rect, CornerRadius::same(8), Color32::from_rgba_unmultiplied(194, 54, 41, 20));
+    }
+    if ren_hover {
+        painter.rect_filled(ren_rect, CornerRadius::same(8), Color32::from_rgb(241, 244, 250));
+    }
+    let tool_c = Color32::from_rgb(138, 141, 153);
+    icons::trash(&painter, Rect::from_center_size(egui::pos2(del_rect.left() + 11.0, foot_y), Vec2::splat(11.0)), if del_hover { DANGER } else { tool_c });
+    painter.text(egui::pos2(del_rect.left() + 19.0, foot_y), Align2::LEFT_CENTER, "删除", FontId::proportional(10.5), if del_hover { DANGER } else { tool_c });
+    icons::pencil(&painter, Rect::from_center_size(egui::pos2(ren_rect.left() + 11.0, foot_y), Vec2::splat(11.0)), if ren_hover { PRIMARY_DARK } else { tool_c });
+    painter.text(egui::pos2(ren_rect.left() + 19.0, foot_y), Align2::LEFT_CENTER, "重命名", FontId::proportional(10.5), if ren_hover { PRIMARY_DARK } else { tool_c });
+
+    let border = if hovered { Color32::from_rgba_unmultiplied(46, 107, 255, 72) } else { Color32::from_rgba_unmultiplied(24, 24, 22, 18) };
+    painter.rect_stroke(rect, CornerRadius::same(20), Stroke::new(1.0, border), egui::StrokeKind::Inside);
+
+    if ui.interact(rect, ui.id().with(("card_open", &pj.id)), Sense::click()).clicked() {
+        let pointer = ui.ctx().pointer_interact_pos();
+        if pointer.map(|q| del_rect.contains(q)).unwrap_or(false) {
+            *to_delete = Some(pj.id.clone());
+        } else if pointer.map(|q| ren_rect.contains(q)).unwrap_or(false) {
+            *to_rename = Some(pj.clone());
+        } else {
+            *to_open = Some(pj.id.clone());
+        }
+    }
+}
+
+fn paint_cover_corners(ui: &mut Ui, rect: Rect, tex: &egui::TextureHandle, corners: CornerRadius) {
+    let mut uv = Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
+    let img = tex.size_vec2();
+    let img_ratio = img.x / img.y.max(1.0);
+    let rect_ratio = rect.width() / rect.height().max(1.0);
+    if img_ratio > rect_ratio {
+        let visible = rect_ratio / img_ratio;
+        let pad = (1.0 - visible) * 0.5;
+        uv.min.x = pad;
+        uv.max.x = 1.0 - pad;
+    } else {
+        let visible = img_ratio / rect_ratio;
+        let pad = (1.0 - visible) * 0.5;
+        uv.min.y = pad;
+        uv.max.y = 1.0 - pad;
+    }
+    let image = egui::Image::new(egui::load::SizedTexture::new(tex.id(), rect.size())).uv(uv).corner_radius(corners);
+    ui.put(rect, image);
 }
