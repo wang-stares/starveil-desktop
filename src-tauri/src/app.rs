@@ -68,6 +68,7 @@ pub struct StarVeilApp {
     pub pending_install: Option<String>,
     pub quitting: bool,
     pub tray: Option<crate::tray_native::TrayHandle>,
+    pub announcement_open: bool,
     pub egui_ctx: egui::Context,
 }
 
@@ -143,6 +144,7 @@ impl StarVeilApp {
             settings.save(&paths);
         }
         let status = ffmpeg::ffmpeg_status(&paths);
+        let announcement_open = settings.last_seen_version != APP_VERSION && crate::announcements::current_release().is_some();
         let mut app = Self {
             paths,
             settings,
@@ -173,6 +175,7 @@ impl StarVeilApp {
             pending_install: None,
             quitting: false,
             tray: None,
+            announcement_open,
             egui_ctx,
         };
         let icon = app_icon();
@@ -729,7 +732,7 @@ impl eframe::App for StarVeilApp {
 
         // 编辑器弹层标记（原生子窗口会盖住 egui 弹层）
         if let Some(ed) = self.editor.as_mut() {
-            ed.modal_open = self.import.is_some() || self.pending_delete.is_some() || self.pending_install.is_some();
+            ed.modal_open = self.import.is_some() || self.pending_delete.is_some() || self.pending_install.is_some() || self.announcement_open;
             if ed.modal_open {
                 ed.suspend_preview(frame);
             }

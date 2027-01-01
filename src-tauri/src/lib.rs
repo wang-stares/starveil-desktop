@@ -1,3 +1,4 @@
+pub mod announcements;
 pub mod app;
 pub mod app_pages;
 pub mod audio;

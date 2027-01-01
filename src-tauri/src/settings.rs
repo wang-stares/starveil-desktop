@@ -30,6 +30,8 @@ pub struct AppSettings {
     pub auto_update: bool,
     /// 关闭主窗口时留在托盘继续运行。
     pub close_to_tray: bool,
+    /// 已经展示过更新公告的版本，用于升级后只弹一次公告。
+    pub last_seen_version: String,
     /// 最近一次打开过的工程。
     pub last_project: String,
 }
@@ -51,6 +53,7 @@ impl Default for AppSettings {
             island_position: "top-center".into(),
             auto_update: true,
             close_to_tray: true,
+            last_seen_version: String::new(),
             last_project: String::new(),
         }
     }

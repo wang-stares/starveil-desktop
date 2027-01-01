@@ -554,6 +554,9 @@ impl StarVeilApp {
                                 } else if theme::soft_button(ui, "检查更新").clicked() {
                                     self.check_update_now();
                                 }
+                                if theme::soft_button(ui, "更新公告").clicked() {
+                                    self.announcement_open = true;
+                                }
                             });
                         });
                         ui.add_space(8.0);
@@ -773,6 +776,88 @@ impl StarVeilApp {
                         });
                     });
                 });
+        }
+        self.show_announcement_modal(ctx);
+    }
+
+    fn show_announcement_modal(&mut self, ctx: &egui::Context) {
+        if !self.announcement_open {
+            return;
+        }
+        let Some(note) = crate::announcements::current_release() else {
+            self.announcement_open = false;
+            self.settings.last_seen_version = APP_VERSION.to_string();
+            self.settings.save(&self.paths);
+            return;
+        };
+        let mut close = false;
+        let screen = ctx.content_rect();
+        egui::Area::new(egui::Id::new("announcement_backdrop"))
+            .order(egui::Order::Middle)
+            .fixed_pos(screen.min)
+            .show(ctx, |ui| {
+                let (rect, _) = ui.allocate_exact_size(screen.size(), Sense::hover());
+                ui.painter().rect_filled(rect, 0.0, Color32::from_black_alpha(110));
+            });
+        egui::Area::new(egui::Id::new("announcement_modal"))
+            .order(egui::Order::Foreground)
+            .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
+            .show(ctx, |ui| {
+                Frame::new()
+                    .fill(SURFACE)
+                    .corner_radius(CornerRadius::same(18))
+                    .inner_margin(Margin::same(24))
+                    .stroke(Stroke::new(1.0, BORDER))
+                    .show(ui, |ui| {
+                        ui.set_width(600.0);
+                        ui.horizontal(|ui| {
+                            theme::chip(ui, "版本更新公告", PRIMARY, PRIMARY_SOFT);
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                ui.label(RichText::new(format!("当前版本 v{}", APP_VERSION)).size(12.0).color(FAINT));
+                            });
+                        });
+                        ui.add_space(10.0);
+                        ui.label(RichText::new(format!("v{} · {}", note.version, note.title)).strong().size(20.0).color(TEXT));
+                        ui.add_space(4.0);
+                        ui.label(RichText::new("这一版带来以下变化，感谢继续使用星幕。").size(12.5).color(MUTED));
+                        ui.add_space(12.0);
+                        Frame::new()
+                            .fill(SURFACE_SOFT)
+                            .corner_radius(CornerRadius::same(12))
+                            .inner_margin(Margin::same(14))
+                            .show(ui, |ui| {
+                                ScrollArea::vertical()
+                                    .max_height(420.0)
+                                    .auto_shrink([false, true])
+                                    .show(ui, |ui| {
+                                        for sec in &note.sections {
+                                            ui.label(RichText::new(&sec.heading).strong().size(13.5).color(PRIMARY));
+                                            ui.add_space(4.0);
+                                            for item in &sec.items {
+                                                ui.horizontal_wrapped(|ui| {
+                                                    ui.label(RichText::new("•").size(12.5).color(FAINT));
+                                                    ui.add(egui::Label::new(RichText::new(item).size(12.8).color(TEXT)).wrap());
+                                                });
+                                                ui.add_space(3.0);
+                                            }
+                                            ui.add_space(8.0);
+                                        }
+                                    });
+                            });
+                        ui.add_space(14.0);
+                        ui.horizontal(|ui| {
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if theme::primary_button(ui, "知道了").clicked() {
+                                    close = true;
+                                }
+                            });
+                        });
+                    });
+            });
+        if close {
+            self.announcement_open = false;
+            self.settings.last_seen_version = APP_VERSION.to_string();
+            self.settings.save(&self.paths);
         }
     }
 
