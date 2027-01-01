@@ -26,8 +26,10 @@ pub struct AppSettings {
     pub record_hide_window: bool,
     /// 悬浮岛位置：top-left / top-center / top-right / left-center（兼容旧 bottom-center）。
     pub island_position: String,
-    /// 启动时自动检查更新并下载新版本。
-    pub auto_update: bool,
+    /// 启动时自动检查更新。
+    pub auto_check: bool,
+    /// 发现新版本后自动后台下载。
+    pub auto_download: bool,
     /// 关闭主窗口时留在托盘继续运行。
     pub close_to_tray: bool,
     /// 已经展示过更新公告的版本，用于升级后只弹一次公告。
@@ -51,7 +53,8 @@ impl Default for AppSettings {
             record_clicks: true,
             record_hide_window: true,
             island_position: "top-center".into(),
-            auto_update: true,
+            auto_check: true,
+            auto_download: true,
             close_to_tray: true,
             last_seen_version: String::new(),
             last_project: String::new(),

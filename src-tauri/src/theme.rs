@@ -349,23 +349,25 @@ pub fn segmented(ui: &mut Ui, value: &mut String, options: &[(&str, &str)]) -> b
 
 /// 白底胶囊分段控件（旧版常用：浅灰槽 + 白色选中块）。
 pub fn segmented_pill<T: PartialEq + Clone>(ui: &mut Ui, value: &mut T, options: &[(T, &str)]) -> bool {
+    // v0.18.8 最终样式 .seg：浅灰胶囊轨道（#eef0f4 + 内阴影感）+ 选中蓝胶囊白字
     let mut changed = false;
     let total_w = ui.available_width();
     let h = 30.0;
     let (rect, _) = ui.allocate_exact_size(Vec2::new(total_w, h), Sense::hover());
-    ui.painter().rect_filled(rect, CornerRadius::same(15), Color32::from_rgb(243, 245, 249));
+    ui.painter().rect(rect, CornerRadius::same(15), Color32::from_rgb(238, 240, 244), Stroke::new(1.0, Color32::from_rgba_unmultiplied(24, 24, 22, 13)), egui::StrokeKind::Inside);
     let n = options.len().max(1) as f32;
     let item_w = (rect.width() - 4.0) / n;
     for (i, (val, label)) in options.iter().enumerate() {
-        let r = Rect::from_min_size(rect.min + Vec2::new(2.0 + i as f32 * item_w, 2.0), Vec2::new(item_w - 2.0, h - 4.0));
+        let r = Rect::from_min_size(rect.min + Vec2::new(2.0 + i as f32 * item_w, 2.0), Vec2::new(item_w - 1.0, h - 4.0));
         let sel = *value == *val;
         let resp = ui.interact(r, ui.id().with(("segpill", i, label)), Sense::click());
         if sel {
-            ui.painter().rect_filled(r, CornerRadius::same(12), SURFACE);
-            ui.painter().rect_stroke(r, CornerRadius::same(12), Stroke::new(1.0, Color32::from_rgba_unmultiplied(20, 28, 46, 16)), egui::StrokeKind::Inside);
+            ui.painter().rect_filled(r, CornerRadius::same(13), Color32::from_rgb(46, 107, 255));
+        } else if resp.hovered() {
+            ui.painter().rect_filled(r, CornerRadius::same(13), Color32::from_rgba_unmultiplied(24, 24, 22, 12));
         }
-        let color = if sel { TEXT } else { TEXT2 };
-        ui.painter().text(r.center(), egui::Align2::CENTER_CENTER, *label, bold_font(12.0), color);
+        let color = if sel { Color32::WHITE } else { Color32::from_rgb(96, 100, 114) };
+        ui.painter().text(r.center(), egui::Align2::CENTER_CENTER, *label, if sel { bold_font(11.5) } else { FontId::proportional(11.5) }, color);
         if resp.clicked() && !sel {
             *value = val.clone();
             changed = true;

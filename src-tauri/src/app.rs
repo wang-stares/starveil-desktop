@@ -190,7 +190,7 @@ impl StarVeilApp {
         app.tray = crate::tray_native::init(app.egui_ctx.clone(), icon.rgba, icon.width, icon.height);
         app.reload_projects();
         app.refresh_library();
-        if app.settings.auto_update {
+        if app.settings.auto_check {
             app.check_update_now();
         }
         app
@@ -355,7 +355,7 @@ impl StarVeilApp {
                 self.update.checking = false;
                 match res {
                     Ok(info) => {
-                        let auto = self.settings.auto_update && info.available && info.asset.is_some()
+                        let auto = self.settings.auto_download && info.available && info.asset.is_some()
                             && info.downloaded_path.is_none() && !self.update.downloading;
                         if auto {
                             self.start_update_download(&info, ctx);
@@ -419,7 +419,7 @@ impl StarVeilApp {
         }
     }
 
-    fn show_titlebar(&mut self, ui: &mut Ui, ctx: &egui::Context) {
+    fn show_titlebar(&mut self, ui: &mut Ui, ctx: &egui::Context, context: &str) {
         let mut minimize = false;
         let mut toggle_max = false;
         let mut close = false;
@@ -449,8 +449,7 @@ impl StarVeilApp {
                     let p = ui.painter();
                     p.line_segment([sep.left_center(), sep.right_center()], Stroke::new(1.0, Color32::from_rgba_unmultiplied(24, 24, 22, 30)));
                     ui.add_space(4.0);
-                    let ctx_label = if self.screen == Screen::Record { "新建录制" } else { "创作台" };
-                    ui.label(RichText::new(ctx_label).size(11.5).color(MUTED));
+                    ui.label(RichText::new(context).size(11.5).color(MUTED));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         for (idx, w) in [("close", 44.0_f32), ("max", 44.0), ("min", 44.0)] {
                             let (r, resp) = ui.allocate_exact_size(Vec2::new(w, 38.0), Sense::click());
@@ -505,6 +504,21 @@ impl StarVeilApp {
         let _ = &self.home_query;
         list.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
 
+        // 旧 .home-scroll 的柔和蓝光背景（右上 + 左下）
+        {
+            let hr = ui.max_rect();
+            let p = ui.painter();
+            let c1 = egui::pos2(hr.left() + hr.width() * 0.82, hr.top() - hr.height() * 0.10);
+            for i in (1..=10).rev() {
+                let t = i as f32 / 10.0;
+                p.add(egui::Shape::ellipse_filled(c1, Vec2::new(820.0 * t, 420.0 * t), Color32::from_rgba_unmultiplied(46, 107, 255, 2)));
+            }
+            let c2 = egui::pos2(hr.left() + hr.width() * 0.02, hr.bottom() + hr.height() * 0.04);
+            for i in (1..=8).rev() {
+                let t = i as f32 / 8.0;
+                p.add(egui::Shape::ellipse_filled(c2, Vec2::new(620.0 * t, 380.0 * t), Color32::from_rgba_unmultiplied(46, 107, 255, 1)));
+            }
+        }
         ScrollArea::vertical().id_salt("home_scroll").auto_shrink([false, false]).show(ui, |ui| {
             let outer_w = ui.available_width();
             let inner_total = outer_w.min(1480.0);
@@ -782,9 +796,14 @@ impl eframe::App for StarVeilApp {
         }
 
         let editor_open = self.editor.is_some();
-        if !editor_open {
-            self.show_titlebar(ui, &ctx);
-        }
+        let title_ctx = if let Some(ed) = self.editor.as_ref() {
+            if ed.project.name.starts_with("星幕") { ed.project.name.clone() } else { format!("星幕 · {}", ed.project.name) }
+        } else if self.screen == Screen::Record {
+            "新建录制".to_string()
+        } else {
+            "创作台".to_string()
+        };
+        self.show_titlebar(ui, &ctx, &title_ctx);
 
         let mut ed_close = false;
         let mut ed_import = false;

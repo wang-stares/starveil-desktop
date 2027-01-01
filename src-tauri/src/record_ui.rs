@@ -456,7 +456,7 @@ impl StarVeilApp {
             let outer = ui.available_width();
             let total = 1228.0_f32.min(outer - 72.0).max(880.0);
             let left_pad = ((outer - total) * 0.5).max(24.0);
-            ui.add_space(30.0);
+            ui.add_space(26.0);
             ui.horizontal(|ui| {
                 ui.add_space(left_pad);
                 ui.vertical(|ui| {
@@ -473,11 +473,12 @@ impl StarVeilApp {
                     }
                     ui.painter().text(back_rect.right_center() + Vec2::new(10.0, -9.0), Align2::LEFT_CENTER, "新建录制", theme::bold_font(24.0), TEXT);
                     ui.painter().text(back_rect.right_center() + Vec2::new(11.0, 13.0), Align2::LEFT_CENTER, "选好要录制的画面，星幕会在录屏时同步记录点击与光标位置。", FontId::proportional(11.5), MUTED);
-                    let ready_txt = if self.ffmpeg_ok { "● FFmpeg 就绪" } else { "● FFmpeg 不可用" };
-                    let rg = ui.painter().layout_no_wrap(ready_txt.to_string(), theme::bold_font(11.5), if self.ffmpeg_ok { SUCCESS } else { DANGER });
-                    let rr = Rect::from_min_size(egui::pos2(head_rect.right() - rg.size().x - 26.0, head_rect.top() + 15.0), rg.size() + Vec2::new(18.0, 12.0));
-                    ui.painter().rect_filled(rr, CornerRadius::same(255), if self.ffmpeg_ok { SUCCESS_SOFT } else { DANGER_SOFT });
-                    ui.painter().galley(rr.center() - rg.size() * 0.5, rg, if self.ffmpeg_ok { SUCCESS } else { DANGER });
+                    let ready_txt = if self.ffmpeg_ok { "FFmpeg 就绪" } else { "FFmpeg 不可用" };
+                    let rg = ui.painter().layout_no_wrap(ready_txt.to_string(), FontId::proportional(11.5), Color32::from_rgb(75, 78, 90));
+                    let rr = Rect::from_min_size(egui::pos2(head_rect.right() - rg.size().x - 42.0, head_rect.center().y - 15.0), rg.size() + Vec2::new(32.0, 12.0));
+                    ui.painter().rect(rr, CornerRadius::same(255), Color32::from_rgba_unmultiplied(24, 24, 22, 8), Stroke::new(1.0, Color32::from_rgba_unmultiplied(24, 24, 22, 14)), egui::StrokeKind::Inside);
+                    ui.painter().circle_filled(egui::pos2(rr.left() + 15.0, rr.center().y), 4.0, if self.ffmpeg_ok { Color32::from_rgb(36, 170, 96) } else { DANGER });
+                    ui.painter().galley(egui::pos2(rr.left() + 25.0, rr.center().y - rg.size().y * 0.5), rg, Color32::from_rgb(75, 78, 90));
 
                     if let Some(e) = self.record.error.clone() {
                         ui.add_space(6.0);
@@ -486,7 +487,7 @@ impl StarVeilApp {
                             ui.label(RichText::new(e).color(DANGER).size(12.5));
                         });
                     }
-                    ui.add_space(16.0);
+                    ui.add_space(8.0);
 
                     let left_w = 742.0_f32.min((total - 20.0) * 0.60);
                     let right_w = total - 20.0 - left_w;
@@ -498,7 +499,11 @@ impl StarVeilApp {
                             Frame::new().fill(SURFACE).stroke(Stroke::new(1.0, BORDER)).corner_radius(CornerRadius::same(20)).inner_margin(Margin::same(20)).show(ui, |ui| {
                                 ui.set_width(left_w - 40.0);
                                 ui.horizontal(|ui| {
-                                    ui.label(theme::bold("录制来源", 15.0, TEXT));
+                                    ui.vertical(|ui| {
+                                        ui.label(theme::bold("录制来源", 15.0, TEXT));
+                                        ui.add_space(1.0);
+                                        ui.label(RichText::new("选择整块屏幕或某个应用窗口").size(10.5).color(MUTED));
+                                    });
                                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                         let mut kind = self.record.kind.clone();
                                         ui.allocate_ui(Vec2::new(146.0, 30.0), |ui| {
@@ -519,39 +524,47 @@ impl StarVeilApp {
                                         ui.painter().rect(r, CornerRadius::same(14), SURFACE_SOFT, Stroke::new(1.0, BORDER), egui::StrokeKind::Inside);
                                         ui.painter().text(r.center(), Align2::CENTER_CENTER, "没有检测到可用显示器（屏幕捕获仅支持 Windows 桌面端）。", FontId::proportional(12.5), MUTED);
                                     } else {
-                                        for (i, m) in monitors.iter().enumerate() {
-                                            let sel = self.record.monitor_index == m.index;
-                                            let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 190.0), Sense::click());
-                                            let hovered = resp.hovered();
-                                            ui.painter().rect(rect, CornerRadius::same(16), if sel { Color32::from_rgb(242, 247, 255) } else if hovered { Color32::from_rgb(250, 251, 253) } else { SURFACE }, Stroke::new(if sel { 1.5 } else { 1.0 }, if sel { PRIMARY } else { BORDER_STRONG }), egui::StrokeKind::Inside);
-                                            let prev = Rect::from_min_size(rect.min + Vec2::new(10.0, 10.0), Vec2::new(rect.width() - 20.0, 122.0));
-                                            paint_monitor_preview(ui.painter(), prev, m.width, m.height);
-                                            ui.painter().rect_stroke(prev, CornerRadius::same(12), Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 90)), egui::StrokeKind::Inside);
-                                            if i == 0 {
-                                                let (pr, _) = (Rect::from_min_size(prev.min + Vec2::new(10.0, 10.0), Vec2::new(62.0, 22.0)), 0);
-                                                ui.painter().rect_filled(pr, CornerRadius::same(255), Color32::from_rgba_unmultiplied(36, 52, 86, 150));
-                                                ui.painter().text(pr.center(), Align2::CENTER_CENTER, "主显示器", theme::bold_font(10.0), Color32::WHITE);
-                                            }
-                                            let res_txt = format!("{} × {}", m.width, m.height);
-                                            let rg = ui.painter().layout_no_wrap(res_txt, FontId::proportional(10.5), Color32::WHITE);
-                                            let rrect = Rect::from_min_size(prev.right_bottom() - Vec2::new(rg.size().x + 24.0, 28.0), rg.size() + Vec2::new(14.0, 7.0));
-                                            ui.painter().rect_filled(rrect, CornerRadius::same(8), Color32::from_rgba_unmultiplied(20, 32, 58, 145));
-                                            ui.painter().galley(rrect.center() - rg.size() * 0.5, rg, Color32::WHITE);
-                                            if sel {
-                                                let cr = prev.right_top() + Vec2::new(-24.0, 24.0);
-                                                ui.painter().circle_filled(cr, 12.0, PRIMARY);
-                                                icons::check(ui.painter(), Rect::from_center_size(cr, Vec2::splat(14.0)), Color32::WHITE);
-                                            }
-                                            ui.painter().text(rect.left_bottom() + Vec2::new(18.0, -30.0), Align2::LEFT_CENTER, &m.name, theme::bold_font(13.0), TEXT);
-                                            let name_w = ui.painter().layout_no_wrap(m.name.clone(), theme::bold_font(13.0), TEXT).size().x;
-                                            let chip_rect = Rect::from_min_size(rect.left_bottom() + Vec2::new(18.0 + name_w + 8.0, -42.0), Vec2::new(58.0, 22.0));
-                                            ui.painter().rect_filled(chip_rect, CornerRadius::same(255), PRIMARY_SOFT);
-                                            ui.painter().text(chip_rect.center(), Align2::CENTER_CENTER, "主显示器", theme::bold_font(10.0), PRIMARY_DARK);
-                                            ui.painter().text(rect.left_bottom() + Vec2::new(18.0, -13.0), Align2::LEFT_CENTER, format!("{}×{}  ·  显示器 {}", m.width, m.height, m.index + 1), FontId::proportional(10.5), MUTED);
-                                            if resp.clicked() {
-                                                self.record.monitor_index = m.index;
-                                            }
-                                            ui.add_space(10.0);
+                                        let multi = monitors.len() > 1;
+                                        let cols = if multi { 2 } else { 1 };
+                                        let gap = 12.0_f32;
+                                        let cw = if multi { ((ui.available_width() - gap) / 2.0).max(180.0) } else { ui.available_width() };
+                                        let ch = if multi { 248.0_f32 } else { 248.0_f32 };
+                                        for chunk in monitors.chunks(cols) {
+                                            ui.horizontal(|ui| {
+                                                ui.spacing_mut().item_spacing.x = gap;
+                                                for m in chunk {
+                                                    let sel = self.record.monitor_index == m.index;
+                                                    let (rect, resp) = ui.allocate_exact_size(Vec2::new(cw, ch), Sense::click());
+                                                    let hovered = resp.hovered();
+                                                    ui.painter().rect(rect, CornerRadius::same(16), if sel { Color32::from_rgb(242, 247, 255) } else if hovered { Color32::from_rgb(250, 251, 253) } else { SURFACE }, Stroke::new(if sel { 1.5 } else { 1.0 }, if sel { PRIMARY } else { BORDER_STRONG }), egui::StrokeKind::Inside);
+                                                    let prev = Rect::from_min_size(rect.min + Vec2::new(10.0, 10.0), Vec2::new(rect.width() - 20.0, ch - 66.0));
+                                                    paint_monitor_preview(ui.painter(), prev, m.width, m.height);
+                                                    ui.painter().rect_stroke(prev, CornerRadius::same(12), Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 90)), egui::StrokeKind::Inside);
+                                                    let res_txt = format!("{} × {}", m.width, m.height);
+                                                    let rg = ui.painter().layout_no_wrap(res_txt, FontId::proportional(10.5), Color32::WHITE);
+                                                    let rrect = Rect::from_min_size(prev.right_bottom() - Vec2::new(rg.size().x + 24.0, 28.0), rg.size() + Vec2::new(14.0, 7.0));
+                                                    ui.painter().rect_filled(rrect, CornerRadius::same(8), Color32::from_rgba_unmultiplied(20, 32, 58, 145));
+                                                    ui.painter().galley(rrect.center() - rg.size() * 0.5, rg, Color32::WHITE);
+                                                    if sel {
+                                                        let cr = prev.right_top() + Vec2::new(-24.0, 24.0);
+                                                        ui.painter().circle_filled(cr, 12.0, PRIMARY);
+                                                        icons::check(ui.painter(), Rect::from_center_size(cr, Vec2::splat(14.0)), Color32::WHITE);
+                                                    }
+                                                    ui.painter().text(rect.left_bottom() + Vec2::new(14.0, -34.0), Align2::LEFT_CENTER, &m.name, theme::bold_font(13.0), TEXT);
+                                                    if m.primary {
+                                                        let name_w = ui.painter().layout_no_wrap(m.name.clone(), theme::bold_font(13.0), TEXT).size().x;
+                                                        let chip_rect = Rect::from_min_size(rect.left_bottom() + Vec2::new(14.0 + name_w + 8.0, -45.0), Vec2::new(56.0, 21.0));
+                                                        ui.painter().rect_filled(chip_rect, CornerRadius::same(255), PRIMARY_SOFT);
+                                                        ui.painter().text(chip_rect.center(), Align2::CENTER_CENTER, "主显示器", theme::bold_font(10.0), PRIMARY_DARK);
+                                                    }
+                                                    let meta = if m.device.is_empty() { format!("{} × {}", m.width, m.height) } else { format!("{} × {}  ·  {}", m.width, m.height, m.device) };
+                                                    ui.painter().text(rect.left_bottom() + Vec2::new(14.0, -15.0), Align2::LEFT_CENTER, meta, FontId::proportional(10.2), MUTED);
+                                                    if resp.clicked() {
+                                                        self.record.monitor_index = m.index;
+                                                    }
+                                                }
+                                            });
+                                            ui.add_space(gap);
                                         }
                                     }
                                 } else {
@@ -587,13 +600,11 @@ impl StarVeilApp {
                                 ui.painter().rect_filled(tip, CornerRadius::same(12), Color32::from_rgb(235, 242, 255));
                                 let ic = Rect::from_center_size(tip.left_center() + Vec2::new(24.0, 0.0), Vec2::splat(17.0));
                                 if self.record.kind == "monitor" {
-                                    icons::monitor(ui.painter(), ic, PRIMARY);
-                                    ui.painter().text(tip.min + Vec2::new(44.0, 18.0), Align2::LEFT_CENTER, "整屏录制", theme::bold_font(11.5), PRIMARY_DEEP);
-                                    ui.painter().text(tip.min + Vec2::new(44.0, 36.0), Align2::LEFT_CENTER, "屏幕上的所有窗口都会被录下；只想录一个窗口请切到「窗口」。", FontId::proportional(10.5), Color32::from_rgb(62, 92, 158));
+                                    icons::flag(ui.painter(), ic, PRIMARY);
+                                    ui.painter().text(tip.left_center() + Vec2::new(40.0, 0.0), Align2::LEFT_CENTER, "整屏录制会把屏幕内容（包括那条小小的录制悬浮岛）一起录进去；开始后星幕主窗口会自动收起，不再挡住要录的画面。", FontId::proportional(10.6), Color32::from_rgb(62, 92, 158));
                                 } else {
                                     icons::window(ui.painter(), ic, PRIMARY);
-                                    ui.painter().text(tip.min + Vec2::new(44.0, 18.0), Align2::LEFT_CENTER, "单窗口录制", theme::bold_font(11.5), PRIMARY_DEEP);
-                                    ui.painter().text(tip.min + Vec2::new(44.0, 36.0), Align2::LEFT_CENTER, "只录所选窗口的内容，其他窗口和桌面不会被录进去。", FontId::proportional(10.5), Color32::from_rgb(62, 92, 158));
+                                    ui.painter().text(tip.left_center() + Vec2::new(40.0, 0.0), Align2::LEFT_CENTER, "单窗口录制只录所选窗口的内容，其他窗口和桌面不会被录进去；开始后星幕主窗口会自动收起。", FontId::proportional(10.6), Color32::from_rgb(62, 92, 158));
                                 }
                                 ui.add_space(12.0);
                                 // 录制时收起星幕 + 悬浮岛位置
@@ -601,7 +612,7 @@ impl StarVeilApp {
                                     ui.set_width(ui.available_width());
                                     let old_hide = self.record.hide_window;
                                     let mut hide = self.record.hide_window;
-                                    theme::switch_row(ui, "录制时收起星幕", "开始录制后隐藏主窗口，只保留小悬浮岛，避免把星幕自己录进画面。", &mut hide);
+                                    theme::switch_row(ui, "录制时收起星幕", "开始后主窗口自动隐藏，只在屏幕上留一条小巧的录制悬浮岛，不再占屏幕。", &mut hide);
                                     self.record.hide_window = hide;
                                     if hide != old_hide { self.settings.record_hide_window = hide; dirty = true; }
                                     ui.add_space(6.0);
@@ -621,41 +632,25 @@ impl StarVeilApp {
                                     }
                                 });
                             });
-                            ui.add_space(16.0);
-                            // 左下方补充说明卡
-                            Frame::new().fill(Color32::from_rgb(244, 247, 252)).stroke(Stroke::new(1.0, Color32::from_rgba_unmultiplied(24, 24, 22, 18))).corner_radius(CornerRadius::same(16)).inner_margin(Margin::same(16)).show(ui, |ui| {
-                                ui.set_width(ui.available_width());
-                                ui.horizontal(|ui| {
-                                    icons::sparkle(ui.painter(), Rect::from_center_size(ui.cursor().min + Vec2::new(9.0, 10.0), Vec2::splat(16.0)), PRIMARY);
-                                    ui.add_space(16.0);
-                                    ui.label(theme::bold("录完直接进剪辑台", 12.0, TEXT));
-                                });
-                                ui.add_space(2.0);
-                                ui.label(RichText::new("保存后自动生成可编辑工程：点击位置会变成运镜与点击涟漪，还能继续加字幕、配乐和标题。").size(11.0).color(MUTED));
-                            });
                         });
-
                         // ============ 右列 ============
                         ui.vertical(|ui| {
                             ui.set_width(right_w);
                             Frame::new().fill(SURFACE).stroke(Stroke::new(1.0, BORDER)).corner_radius(CornerRadius::same(20)).inner_margin(Margin::same(20)).show(ui, |ui| {
                                 ui.set_width(right_w - 40.0);
-                                ui.horizontal(|ui| {
-                                    icons::sliders(ui.painter(), Rect::from_center_size(ui.cursor().min + Vec2::new(9.0, 10.0), Vec2::splat(17.0)), PRIMARY);
-                                    ui.add_space(18.0);
-                                    ui.vertical(|ui| {
-                                        ui.label(theme::bold("录制设置", 15.0, TEXT));
-                                        ui.label(RichText::new("帧率、画质与声音，都会写进录制原片。").size(10.5).color(MUTED));
-                                    });
+                                ui.vertical(|ui| {
+                                    ui.label(theme::bold("录制设置", 15.0, TEXT));
+                                    ui.add_space(1.0);
+                                    ui.label(RichText::new("所有处理都在本机完成").size(10.5).color(MUTED));
                                 });
-                                ui.add_space(12.0);
+                                ui.add_space(8.0);
                                 // 帧率
-                                ui.horizontal(|ui| {
-                                    ui.label(theme::bold("帧率", 12.5, TEXT));
-                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                        ui.label(theme::bold(&format!("{} fps", self.record.fps), 12.5, PRIMARY));
-                                    });
-                                });
+                                {
+                                    let fps_txt = format!("{} fps", self.record.fps);
+                                    rec_title_row(ui, icons::timer, "帧率", None, Some(&fps_txt));
+                                }
+                                ui.add_space(1.0);
+                                ui.label(RichText::new("越高越顺滑，文件也会更大").size(10.0).color(MUTED));
                                 ui.add_space(2.0);
                                 ui.spacing_mut().slider_width = ui.available_width();
                                 ui.add(egui::Slider::new(&mut self.record.fps, 15..=240).show_value(false));
@@ -674,31 +669,44 @@ impl StarVeilApp {
                                         }
                                     }
                                 });
-                                ui.add_space(10.0);
+                                ui.add_space(7.0);
                                 divider_row(ui);
-                                ui.add_space(10.0);
-                                ui.label(theme::bold("画质", 12.5, TEXT));
-                                ui.add_space(4.0);
-                                let mut q = self.record.crf.to_string();
-                                if theme::segmented_pill(ui, &mut q, &[("22".to_string(), "标准"), ("18".to_string(), "精细"), ("14".to_string(), "无损")]) {
-                                    if let Ok(v) = q.parse::<u32>() { self.record.crf = v; }
-                                }
+                                ui.add_space(7.0);
+                                ui.horizontal(|ui| {
+                                    let (ir, _) = ui.allocate_exact_size(Vec2::splat(19.0), Sense::hover());
+                                    icons::sparkle(ui.painter(), Rect::from_center_size(ir.center(), Vec2::splat(17.0)), PRIMARY);
+                                    ui.vertical(|ui| {
+                                        ui.label(theme::bold("画质", 12.5, TEXT));
+                                        ui.add_space(1.0);
+                                        ui.label(RichText::new("影响文字清晰度与最终文件大小").size(10.0).color(MUTED));
+                                    });
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        let mut q = self.record.crf.to_string();
+                                        ui.allocate_ui(Vec2::new(182.0, 30.0), |ui| {
+                                            if theme::segmented_pill(ui, &mut q, &[("22".to_string(), "标准"), ("18".to_string(), "精致"), ("14".to_string(), "原画")]) {
+                                                if let Ok(v) = q.parse::<u32>() { self.record.crf = v; }
+                                            }
+                                        });
+                                    });
+                                });
                                 ui.add_space(10.0);
                                 divider_row(ui);
                                 ui.add_space(8.0);
-                                theme::switch_row(ui, "麦克风讲解", "录制时同时采集麦克风声音并合成进成片。", &mut self.record.mic);
+                                rec_switch_row(ui, icons::mic, "麦克风讲解", "收录你的口播声音，与画面同步", &mut self.record.mic);
                                 ui.add_space(8.0);
                                 divider_row(ui);
                                 ui.add_space(8.0);
-                                theme::switch_row(ui, "系统声音", "采集电脑正在播放的声音（Windows 10 2004 及以上）。", &mut self.record.system_audio);
+                                rec_switch_row(ui, icons::speaker, "系统声音", "收录电脑正在播放的音乐与提示音", &mut self.record.system_audio);
                                 ui.add_space(8.0);
                                 divider_row(ui);
                                 ui.add_space(8.0);
                                 ui.horizontal(|ui| {
+                                    let (ir, _) = ui.allocate_exact_size(Vec2::splat(19.0), Sense::hover());
+                                    icons::wand(ui.painter(), Rect::from_center_size(ir.center(), Vec2::splat(17.0)), PRIMARY);
                                     ui.vertical(|ui| {
                                         ui.label(theme::bold("点击自动运镜", 12.5, TEXT));
                                         ui.add_space(2.0);
-                                        ui.label(RichText::new("记录每次点击的位置与时间，剪辑时生成推近运镜。").size(10.5).color(MUTED));
+                                        ui.label(RichText::new("记录点击位置，剪辑时自动生成镜头").size(10.0).color(MUTED));
                                     });
                                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                         if self.record.clicks {
@@ -716,46 +724,43 @@ impl StarVeilApp {
                                 divider_row(ui);
                                 ui.add_space(10.0);
                                 ui.horizontal(|ui| {
+                                    let (ir, _) = ui.allocate_exact_size(Vec2::splat(19.0), Sense::hover());
+                                    icons::clock(ui.painter(), Rect::from_center_size(ir.center(), Vec2::splat(17.0)), PRIMARY);
                                     ui.label(theme::bold("开始前倒计时", 12.5, TEXT));
-                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                        let mut cd = self.record.countdown_secs.to_string();
-                                        ui.allocate_ui(Vec2::new(186.0, 30.0), |ui| {
-                                            if theme::segmented_pill(ui, &mut cd, &[("0".to_string(), "关闭"), ("3".to_string(), "3 秒"), ("5".to_string(), "5 秒")]) {
-                                                if let Ok(v) = cd.parse::<u32>() { self.record.countdown_secs = v; }
-                                            }
-                                        });
-                                    });
                                 });
-                                ui.add_space(12.0);
-                                divider_row(ui);
-                                ui.add_space(10.0);
-                                ui.label(theme::bold("工程名称", 12.5, TEXT));
-                                ui.add_space(4.0);
-                                Frame::new().fill(Color32::from_rgb(248, 249, 252)).stroke(Stroke::new(1.0, BORDER)).corner_radius(CornerRadius::same(10)).inner_margin(Margin::symmetric(10, 7)).show(ui, |ui| {
-                                    ui.set_width(ui.available_width());
-                                    ui.add(egui::TextEdit::singleline(&mut self.record.title).frame(egui::Frame::new().fill(Color32::TRANSPARENT)).hint_text("留空自动生成，例如 录制_20270101_1530").desired_width(f32::INFINITY).font(FontId::proportional(12.0)));
-                                });
-                                ui.add_space(16.0);
-                                let (target, res, _, _) = self.record.selected_target();
-                                ui.horizontal(|ui| {
-                                    icons::monitor(ui.painter(), Rect::from_center_size(ui.cursor().min + Vec2::new(8.0, 10.0), Vec2::splat(14.0)), MUTED);
-                                    ui.add_space(16.0);
-                                    ui.label(RichText::new(theme::truncate(&format!("将录制：{} · {} · {} fps", target, res, self.record.fps), 34)).size(10.5).color(MUTED));
-                                });
+                                ui.add_space(2.0);
+                                ui.label(RichText::new("给自己一点时间摆好窗口").size(10.0).color(MUTED));
                                 ui.add_space(8.0);
+                                {
+                                    let mut cd = self.record.countdown_secs.to_string();
+                                    if theme::segmented_pill(ui, &mut cd, &[("0".to_string(), "关闭"), ("3".to_string(), "3 秒"), ("5".to_string(), "5 秒")]) {
+                                        if let Ok(v) = cd.parse::<u32>() { self.record.countdown_secs = v; }
+                                    }
+                                }
+                                ui.add_space(12.0);
                                 let enabled = self.record.sources.as_ref().map(|s| {
                                     if self.record.kind == "monitor" { !s.monitors.is_empty() } else { !s.windows.is_empty() }
                                 }).unwrap_or(false);
-                                let btn = egui::Button::new(theme::bold("● 开始录制", 14.0, Color32::WHITE))
-                                    .fill(if enabled { PRIMARY } else { Color32::from_rgb(154, 184, 250) })
-                                    .stroke(Stroke::NONE)
-                                    .corner_radius(CornerRadius::same(13))
-                                    .min_size(Vec2::new(ui.available_width(), 46.0));
-                                if ui.add_enabled(enabled, btn).clicked() {
-                                    start_now = true;
-                                }
+                                // 旧 03 页：大蓝按钮 + 红点，下居中原生信息行
+                                let (br, bresp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 48.0), if enabled { Sense::click() } else { Sense::hover() });
+                                let hovered = enabled && bresp.hovered();
+                                ui.painter().rect_filled(br, CornerRadius::same(13), if !enabled { Color32::from_rgb(154, 184, 250) } else if hovered { Color32::from_rgb(37, 94, 235) } else { PRIMARY });
+                                let label = "开始录制";
+                                let galley = ui.painter().layout_no_wrap(label.to_string(), theme::bold_font(14.0), Color32::WHITE);
+                                let total_w = galley.size().x + 16.0;
+                                let start_x = br.center().x - total_w * 0.5;
+                                ui.painter().circle_filled(egui::pos2(start_x + 4.0, br.center().y), 3.4, Color32::from_rgb(255, 122, 84));
+                                ui.painter().galley(egui::pos2(start_x + 16.0, br.center().y - galley.size().y * 0.5), galley, Color32::WHITE);
+                                if bresp.clicked() { start_now = true; }
                                 ui.add_space(8.0);
-                                ui.label(RichText::new("开始后主窗口会自动隐藏，屏幕上方出现可暂停 / 标记 / 停止的小悬浮岛；保存时自动合成可编辑工程。").size(10.5).color(FAINT));
+                                let (target, res, _, _) = self.record.selected_target();
+                                let info = format!("{} · {} fps · 本地录制", res, self.record.fps);
+                                let ig = ui.painter().layout_no_wrap(info, FontId::monospace(10.0), Color32::from_rgb(110, 113, 125));
+                                let (ir, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 14.0), Sense::hover());
+                                ui.painter().galley(egui::pos2(ir.center().x - ig.size().x * 0.5, ir.center().y - ig.size().y * 0.5), ig, Color32::from_rgb(110, 113, 125));
+                                ui.add_space(8.0);
+                                ui.label(RichText::new("开始后主窗口会自动隐藏，屏幕上方出现可暂停 / 标记 / 停止的小悬浮岛；保存时自动合成可编辑工程。").size(10.0).color(FAINT));
+                                let _ = target;
                                 if !enabled {
                                     ui.add_space(4.0);
                                     ui.label(RichText::new("当前没有可用的录制来源：屏幕与窗口捕获仅支持 Windows 桌面端。").size(10.5).color(WARN));
@@ -1153,4 +1158,58 @@ fn paint_monitor_preview(painter: &egui::Painter, rect: Rect, _w: i32, _h: i32) 
     let h = rect.height();
     painter.rect_filled(Rect::from_min_size(rect.min + Vec2::new(w * 0.08, h * 0.16), Vec2::new(w * 0.34, h * 0.40)), CornerRadius::same(8), Color32::from_rgba_unmultiplied(255, 255, 255, 18));
     painter.rect_filled(Rect::from_min_size(rect.min + Vec2::new(w * 0.46, h * 0.24), Vec2::new(w * 0.30, h * 0.48)), CornerRadius::same(8), Color32::from_rgba_unmultiplied(255, 255, 255, 12));
+}
+
+
+/// 录制页右栏小标题：可选蓝色图标 + 标题 + 右侧 hint/值 + 第二行说明。
+fn rec_title_row(ui: &mut Ui, icon: theme::IconFn, title: &str, sub: Option<&str>, right: Option<&str>) {
+    ui.horizontal(|ui| {
+        let (ir, _) = ui.allocate_exact_size(Vec2::splat(19.0), Sense::hover());
+        icon(ui.painter(), Rect::from_center_size(ir.center(), Vec2::splat(17.0)), PRIMARY);
+        ui.vertical(|ui| {
+            ui.label(theme::bold(title, 12.5, TEXT));
+            if let Some(sb) = sub {
+                ui.add_space(1.0);
+                ui.label(RichText::new(sb).size(10.0).color(MUTED));
+            }
+        });
+        if let Some(rt) = right {
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.label(theme::bold(rt, 12.5, PRIMARY));
+            });
+        }
+    });
+}
+
+/// 录制页开关行（带左侧图标）：旧版右侧录制设置各行均有淡蓝线稿图标。
+fn rec_switch_row(ui: &mut Ui, icon: theme::IconFn, title: &str, sub: &str, on: &mut bool) -> bool {
+    let changed;
+    let mut new_val = *on;
+    let mut clicked = false;
+    ui.horizontal(|ui| {
+        let (ir, _) = ui.allocate_exact_size(Vec2::splat(19.0), Sense::hover());
+        icon(ui.painter(), Rect::from_center_size(ir.center(), Vec2::splat(17.0)), PRIMARY);
+        ui.vertical(|ui| {
+            ui.label(theme::bold(title, 12.5, TEXT));
+            ui.add_space(1.0);
+            ui.label(RichText::new(sub).size(10.0).color(MUTED));
+        });
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            let (rect, resp) = ui.allocate_exact_size(Vec2::new(44.0, 24.0), Sense::click());
+            if resp.clicked() {
+                new_val = !new_val;
+                clicked = true;
+            }
+            let t = ui.ctx().animate_bool(resp.id, new_val);
+            let bg = if new_val { PRIMARY } else { Color32::from_rgb(214, 219, 229) };
+            ui.painter().rect_filled(rect, CornerRadius::same(12), bg);
+            let cx = egui::lerp((rect.left() + 12.0)..=(rect.right() - 12.0), t);
+            ui.painter().circle_filled(egui::pos2(cx, rect.center().y), 9.5, Color32::WHITE);
+        });
+    });
+    if clicked {
+        *on = new_val;
+    }
+    changed = *on != new_val || clicked;
+    changed
 }
