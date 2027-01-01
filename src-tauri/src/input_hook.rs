@@ -2,7 +2,11 @@ use crate::model::{ClickEvent, Marker, RecordingEvent};
 use parking_lot::Mutex;
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
-use tauri::{AppHandle, Emitter};
+pub type EventSink = Arc<dyn Fn(RecordingEvent) + Send + Sync>;
+
+fn emit(sink: &EventSink, event: RecordingEvent) {
+    sink(event);
+}
 
 pub struct HookData {
     pub region: (f64, f64, f64, f64),
@@ -49,7 +53,7 @@ impl HookData {
 
 struct HookCtx {
     data: Arc<Mutex<HookData>>,
-    app: AppHandle,
+    sink: EventSink,
 }
 
 static HOOK_CTX: OnceLock<std::sync::Mutex<Option<HookCtx>>> = OnceLock::new();
@@ -92,7 +96,7 @@ impl HookHandle {
 
 /// 安装低级鼠标钩子，记录点击（屏幕坐标归一化到捕获区域）。
 #[cfg(windows)]
-pub fn install(app: &AppHandle, data: Arc<Mutex<HookData>>) -> Result<HookHandle, String> {
+pub fn install(sink: EventSink, data: Arc<Mutex<HookData>>) -> Result<HookHandle, String> {
     
     use windows::Win32::System::Threading::GetCurrentThreadId;
     use windows::Win32::UI::WindowsAndMessaging::{
@@ -102,7 +106,7 @@ pub fn install(app: &AppHandle, data: Arc<Mutex<HookData>>) -> Result<HookHandle
 
     {
         let mut guard = ctx_cell().lock().map_err(|_| "hook state poisoned".to_string())?;
-        *guard = Some(HookCtx { data: data.clone(), app: app.clone() });
+        *guard = Some(HookCtx { data: data.clone(), sink: sink.clone() });
     }
 
     let (tx, rx) = std::sync::mpsc::channel::<Result<u32, String>>();
@@ -156,9 +160,9 @@ unsafe extern "system" fn ll_proc(
         };
         if let Some(btn) = button {
             if let Ok(cell) = ctx_cell().lock() {
-                let ctx = cell.as_ref().map(|c| (c.data.clone(), c.app.clone()));
+                let ctx = cell.as_ref().map(|c| (c.data.clone(), c.sink.clone()));
                 drop(cell);
-                if let Some((data, app)) = ctx {
+                if let Some((data, sink)) = ctx {
                     let info = &*(lparam.0 as *const MSLLHOOKSTRUCT);
                     let px = info.pt.x as f64;
                     let py = info.pt.y as f64;
@@ -179,16 +183,13 @@ unsafe extern "system" fn ll_proc(
                         });
                         let count = d.clicks.len();
                         drop(d);
-                        let _ = app.emit(
-                            "recording:event",
-                            RecordingEvent {
-                                kind: "click".into(),
-                                count: Some(count),
-                                t: Some(t),
-                                message: None,
-                                paused: None,
-                            },
-                        );
+                        emit(&sink, RecordingEvent {
+                            kind: "click".into(),
+                            count: Some(count),
+                            t: Some(t),
+                            message: None,
+                            paused: None,
+                        });
                     }
                 }
             }
@@ -201,12 +202,12 @@ unsafe extern "system" fn ll_proc(
 }
 
 #[cfg(not(windows))]
-pub fn install(_app: &AppHandle, data: Arc<Mutex<HookData>>) -> Result<HookHandle, String> {
+pub fn install(_sink: EventSink, data: Arc<Mutex<HookData>>) -> Result<HookHandle, String> {
     Ok(HookHandle { data, thread_id: None, join: None })
 }
 
 /// 在录制中打一个标记。
-pub fn add_marker(data: &Arc<Mutex<HookData>>, app: &AppHandle) {
+pub fn add_marker(data: &Arc<Mutex<HookData>>, sink: &EventSink) {
     let mut d = data.lock();
     let t = if d.pause_started.is_some() {
         // 暂停时按暂停时刻计时
@@ -219,36 +220,25 @@ pub fn add_marker(data: &Arc<Mutex<HookData>>, app: &AppHandle) {
     let t = t.max(0.0);
     d.markers.push(Marker { id: format!("mrk_{}", uuid::Uuid::new_v4().simple()), t, label: None });
     drop(d);
-    let _ = app.emit(
-        "recording:event",
-        RecordingEvent { kind: "marker".into(), count: None, t: Some(t), message: None, paused: None },
-    );
+    emit(sink, RecordingEvent { kind: "marker".into(), count: None, t: Some(t), message: None, paused: None });
 }
 
-pub fn notify_paused(app: &AppHandle, paused: bool, t: Option<f64>) {
-    let _ = app.emit(
-        "recording:event",
-        RecordingEvent { kind: "paused".into(), count: None, t, message: None, paused: Some(paused) },
-    );
+pub fn notify_paused(sink: &EventSink, paused: bool, t: Option<f64>) {
+    emit(sink, RecordingEvent { kind: "paused".into(), count: None, t, message: None, paused: Some(paused) });
 }
 
-pub fn notify_error(app: &AppHandle, message: String) {
-    let _ = app.emit(
-        "recording:event",
-        RecordingEvent { kind: "error".into(), count: None, t: None, message: Some(message), paused: None },
-    );
+pub fn notify_error(sink: &EventSink, message: String) {
+    emit(sink, RecordingEvent { kind: "error".into(), count: None, t: None, message: Some(message), paused: None });
 }
 
-pub fn notify_state(app: &AppHandle, message: &str) {
-    let _ = app.emit(
-        "recording:event",
-        RecordingEvent { kind: "state".into(), count: None, t: None, message: Some(message.into()), paused: None },
-    );
+pub fn notify_state(sink: &EventSink, message: &str) {
+    emit(sink, RecordingEvent { kind: "state".into(), count: None, t: None, message: Some(message.into()), paused: None });
 }
 
 #[allow(dead_code)]
 pub type ClickList = Vec<ClickEvent>;
 #[allow(dead_code)]
 pub type MarkerList = Vec<Marker>;
+#[cfg(windows)]
 #[allow(dead_code)]
 pub type LResult = windows::Win32::Foundation::LRESULT;

@@ -1,6 +1,7 @@
 use crate::audio::AudioSession;
 use crate::ffmpeg::{command, ffmpeg_or_err};
-use crate::input_hook::{self, HookData, HookHandle};
+use crate::input_hook::{self, EventSink, HookData, HookHandle};
+use crate::paths::AppPaths;
 use crate::model::*;
 use parking_lot::Mutex;
 use std::io::Write;
@@ -10,7 +11,6 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
-use tauri::{AppHandle, Emitter, Manager};
 
 #[cfg(windows)]
 use windows_capture::capture::{Context, GraphicsCaptureApiHandler};
@@ -170,18 +170,13 @@ pub struct RecordingSession {
     ffmpeg: PathBuf,
 }
 
-fn project_dir(app: &AppHandle, id: &str) -> Result<PathBuf, String> {
-    let base = app.path().app_data_dir().map_err(|e| format!("无法定位数据目录: {e}"))?;
-    Ok(base.join("projects").join(id))
-}
-
 /// 启动一次录制：WGC 抓帧 → 定速写入 FFmpeg → raw.mp4；同时录制音频、安装鼠标钩子。
-pub fn start_recording(app: &AppHandle, req: &RecordRequest) -> Result<RecordingSession, String> {
-    let ffmpeg = ffmpeg_or_err(app)?;
+pub fn start_recording(paths: &AppPaths, req: &RecordRequest, sink: EventSink) -> Result<RecordingSession, String> {
+    let ffmpeg = ffmpeg_or_err(paths)?;
     #[cfg(windows)]
     let timer = win_timer::TimerResolution::begin();
     let id = format!("prj_{}", &uuid::Uuid::new_v4().simple().to_string()[..10]);
-    let dir = project_dir(app, &id)?;
+    let dir = paths.project_dir(&id);
     std::fs::create_dir_all(&dir).map_err(|e| format!("无法创建工程目录: {e}"))?;
 
     let fps = req.fps.clamp(15, 240);
@@ -225,12 +220,12 @@ pub fn start_recording(app: &AppHandle, req: &RecordRequest) -> Result<Recording
     }
 
     let paused = Arc::new(AtomicBool::new(false));
-    let sink = FrameSink::new();
+    let frame_sink = FrameSink::new();
     let raw_path = dir.join("raw.mp4");
 
     // 定速写入线程：按 fps 取最新一帧写入 ffmpeg 管道，静止画面自动重复上一帧
     let pacer = {
-        let sink = sink.clone();
+        let sink = frame_sink.clone();
         let paused = paused.clone();
         let raw_path = raw_path.clone();
         let ffmpeg = ffmpeg.clone();
@@ -306,7 +301,7 @@ pub fn start_recording(app: &AppHandle, req: &RecordRequest) -> Result<Recording
                 MinimumUpdateIntervalSettings::Custom(interval),
                 DirtyRegionSettings::Default,
                 ColorFormat::Rgba8,
-                sink.clone(),
+                frame_sink.clone(),
             );
             Recorder::start_free_threaded(settings)
                 .map_err(|e| format!("无法开始屏幕捕获: {e}"))
@@ -319,7 +314,7 @@ pub fn start_recording(app: &AppHandle, req: &RecordRequest) -> Result<Recording
                 MinimumUpdateIntervalSettings::Custom(interval),
                 DirtyRegionSettings::Default,
                 ColorFormat::Rgba8,
-                sink.clone(),
+                frame_sink.clone(),
             );
             Recorder::start_free_threaded(settings)
                 .map_err(|e| format!("无法开始窗口捕获: {e}"))
@@ -329,7 +324,7 @@ pub fn start_recording(app: &AppHandle, req: &RecordRequest) -> Result<Recording
         match res {
             Ok(c) => Some(c),
             Err(e) => {
-                sink.stopping.store(true, Ordering::SeqCst);
+                frame_sink.stopping.store(true, Ordering::SeqCst);
                 let _ = pacer.join();
                 let _ = std::fs::remove_dir_all(&dir);
                 return Err(e);
@@ -355,10 +350,10 @@ pub fn start_recording(app: &AppHandle, req: &RecordRequest) -> Result<Recording
         region.3 as f64,
     ))));
     let hook = if req.clicks {
-        match input_hook::install(app, data.clone()) {
+        match input_hook::install(sink.clone(), data.clone()) {
             Ok(h) => Some(h),
             Err(e) => {
-                input_hook::notify_error(app, format!("点击记录不可用：{e}"));
+                input_hook::notify_error(&sink, format!("点击记录不可用：{e}"));
                 None
             }
         }
@@ -366,7 +361,7 @@ pub fn start_recording(app: &AppHandle, req: &RecordRequest) -> Result<Recording
         None
     };
 
-    input_hook::notify_state(app, "recording");
+    input_hook::notify_state(&sink, "recording");
 
     Ok(RecordingSession {
         project_id: id,
@@ -379,7 +374,7 @@ pub fn start_recording(app: &AppHandle, req: &RecordRequest) -> Result<Recording
         system_audio: req.system_audio,
         crf,
         paused,
-        sink,
+        sink: frame_sink,
         pacer: Some(pacer),
         capture,
         #[cfg(windows)]
@@ -408,22 +403,22 @@ pub fn snapshot(session: &RecordingSession) -> RecordingSnapshot {
     }
 }
 
-pub fn pause_recording(app: &AppHandle, session: &RecordingSession, paused: bool) {
+pub fn pause_recording(session: &RecordingSession, paused: bool, sink: &EventSink) {
     session.paused.store(paused, Ordering::SeqCst);
     let t = {
         let mut d = session.data.lock();
         d.set_paused(paused);
         d.active_t()
     };
-    input_hook::notify_paused(app, paused, Some(t));
+    input_hook::notify_paused(sink, paused, Some(t));
 }
 
-pub fn add_marker(app: &AppHandle, session: &RecordingSession) {
-    input_hook::add_marker(&session.data, app);
+pub fn add_marker(session: &RecordingSession, sink: &EventSink) {
+    input_hook::add_marker(&session.data, sink);
 }
 
 /// 结束录制并合成最终工程：等待画面、合并音频、写入 project.json。
-pub fn stop_recording(app: &AppHandle, mut session: RecordingSession) -> Result<Project, String> {
+pub fn stop_recording(mut session: RecordingSession, sink: &EventSink) -> Result<Project, String> {
     if let Some(hook) = session.hook.take() {
         // 先把钩子的数据取出来再卸载
         let _ = hook.data();
@@ -553,8 +548,8 @@ pub fn stop_recording(app: &AppHandle, mut session: RecordingSession) -> Result<
 
     let json = serde_json::to_string_pretty(&project).map_err(|e| e.to_string())?;
     std::fs::write(session.dir.join("project.json"), json).map_err(|e| format!("无法保存工程: {e}"))?;
-    input_hook::notify_state(app, "stopped");
-    let _ = app.emit("recording:event", RecordingEvent { kind: "state".into(), count: None, t: Some(duration), message: Some("stopped".into()), paused: None });
+    input_hook::notify_state(sink, "stopped");
+    sink(RecordingEvent { kind: "state".into(), count: None, t: Some(duration), message: Some("stopped".into()), paused: None });
     Ok(project)
 }
 

@@ -83,12 +83,10 @@ pub fn set_enabled(_enabled: bool) -> Result<(), String> {
     Ok(())
 }
 
-#[tauri::command]
 pub fn get_autostart() -> bool {
     is_enabled()
 }
 
-#[tauri::command]
 pub fn set_autostart(enabled: bool) -> Result<(), String> {
     set_enabled(enabled)
 }

@@ -1,5 +1,6 @@
 use crate::ffmpeg::{command, ffmpeg_or_err};
 use crate::model::*;
+use crate::paths::AppPaths;
 use fontdue::{Font, FontSettings};
 use std::collections::HashMap;
 use std::io::{Read, Write};
@@ -7,7 +8,6 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use tauri::{AppHandle, Emitter, Manager};
 
 /* ============================ 几何 / 缩放（与前端 TS 保持一致） ============================ */
 
@@ -41,17 +41,17 @@ fn easing_params(easing: &str) -> (f64, f64, f64) {
 }
 
 #[derive(Clone, Copy)]
-struct ZoomSample {
-    z: f64,
-    fx: f64,
-    fy: f64,
+pub(crate) struct ZoomSample {
+    pub(crate) z: f64,
+    pub(crate) fx: f64,
+    pub(crate) fy: f64,
 }
 
 fn zoom_at_ext(t: f64, clicks: &[ClickEvent], style: &ZoomStyle, timeline_t: f64, duration: f64) -> ZoomSample {
     zoom_at_for_asset(t, clicks, style, timeline_t, duration, None)
 }
 
-fn zoom_at_for_asset(
+pub(crate) fn zoom_at_for_asset(
     t: f64,
     clicks: &[ClickEvent],
     style: &ZoomStyle,
@@ -142,7 +142,7 @@ fn zoom_at(t: f64, clicks: &[ClickEvent], style: &ZoomStyle) -> ZoomSample {
     zoom_at_ext(t, clicks, style, t, 0.0)
 }
 
-fn visible_rect(s: ZoomSample) -> (f64, f64, f64, f64) {
+pub(crate) fn visible_rect(s: ZoomSample) -> (f64, f64, f64, f64) {
     let w = 1.0 / s.z;
     let h = 1.0 / s.z;
     let x = clamp(s.fx - w / 2.0, 0.0, 1.0 - w);
@@ -152,7 +152,7 @@ fn visible_rect(s: ZoomSample) -> (f64, f64, f64, f64) {
 
 /// 画布宽高：以 1080p 基准尺寸按所选高度档位等比缩放（与前端 src/lib/scene.ts、Android Geometry.kt 一致）。
 /// 竖屏 9:16 选 1080p 得到 1080×1920，而不是 608×1080。
-fn canvas_size(ratio: &str, height: u32) -> (u32, u32) {
+pub(crate) fn canvas_size(ratio: &str, height: u32) -> (u32, u32) {
     let (bw, bh) = match ratio {
         "9:16" => (1080.0f64, 1920.0f64),
         "1:1" => (1080.0, 1080.0),
@@ -349,27 +349,27 @@ fn timeline_offsets(segments: &[Segment], fps: f64) -> Vec<f64> {
 }
 
 #[derive(Clone)]
-struct Layout {
-    x: f64,
-    y: f64,
-    w: f64,
-    h: f64,
-    radius: f64,
-    shadow_blur: f64,
-    shadow_offset_y: f64,
-    shadow_alpha: f64,
-    outer_x: f64,
-    outer_y: f64,
-    outer_w: f64,
-    outer_h: f64,
-    outer_radius: f64,
-    frame: String,
-    bar_height: f64,
-    bezel: f64,
-    min_side: f64,
+pub(crate) struct Layout {
+    pub(crate) x: f64,
+    pub(crate) y: f64,
+    pub(crate) w: f64,
+    pub(crate) h: f64,
+    pub(crate) radius: f64,
+    pub(crate) shadow_blur: f64,
+    pub(crate) shadow_offset_y: f64,
+    pub(crate) shadow_alpha: f64,
+    pub(crate) outer_x: f64,
+    pub(crate) outer_y: f64,
+    pub(crate) outer_w: f64,
+    pub(crate) outer_h: f64,
+    pub(crate) outer_radius: f64,
+    pub(crate) frame: String,
+    pub(crate) bar_height: f64,
+    pub(crate) bezel: f64,
+    pub(crate) min_side: f64,
 }
 
-fn compute_layout(cw: u32, ch: u32, scene: &Scene, src_aspect: f64) -> Layout {
+pub(crate) fn compute_layout(cw: u32, ch: u32, scene: &Scene, src_aspect: f64) -> Layout {
     let wf = cw as f64;
     let hf = ch as f64;
     let min_side = wf.min(hf);
@@ -436,7 +436,7 @@ fn compute_layout(cw: u32, ch: u32, scene: &Scene, src_aspect: f64) -> Layout {
     }
 }
 
-fn hex_rgb(s: &str) -> [u8; 3] {
+pub(crate) fn hex_rgb(s: &str) -> [u8; 3] {
     let h = s.trim().trim_start_matches('#');
     let full = if h.len() == 3 {
         h.chars().flat_map(|c| [c, c]).collect::<String>()
@@ -476,7 +476,7 @@ fn apply_background_image(out: &mut [u8], w: u32, h: u32, dir: &std::path::Path,
     }
 }
 
-fn build_background(w: u32, h: u32, scene: &Scene, dir: Option<&std::path::Path>) -> Vec<u8> {
+pub(crate) fn build_background(w: u32, h: u32, scene: &Scene, dir: Option<&std::path::Path>) -> Vec<u8> {
     let (wf, hf) = (w as f64, h as f64);
     let c0 = hex_rgb(&scene.bg_from);
     let c1 = hex_rgb(&scene.bg_to);
@@ -560,7 +560,7 @@ fn rrect_dist(px: f32, py: f32, x: f32, y: f32, w: f32, h: f32, r: f32) -> f32 {
     (ox * ox + oy * oy).sqrt() + dx.max(dy).min(0.0) - r
 }
 
-fn draw_shadow(canvas: &mut [u8], cw: u32, ch: u32, l: &Layout) {
+pub(crate) fn draw_shadow(canvas: &mut [u8], cw: u32, ch: u32, l: &Layout) {
     if l.shadow_alpha <= 0.004 {
         return;
     }
@@ -704,7 +704,7 @@ fn hash_noise(x: u32, y: u32, seed: i64) -> f32 {
     ((h & 0xFFFF) as f32 / 32767.5) - 1.0
 }
 
-fn draw_frame_back(canvas: &mut [u8], cw: u32, ch: u32, l: &Layout) {
+pub(crate) fn draw_frame_back(canvas: &mut [u8], cw: u32, ch: u32, l: &Layout) {
     let f = l.frame.as_str();
     if f == "none" {
         return;
@@ -777,7 +777,7 @@ fn draw_frame_back(canvas: &mut [u8], cw: u32, ch: u32, l: &Layout) {
     }
 }
 
-fn draw_frame_front(canvas: &mut [u8], cw: u32, ch: u32, l: &Layout) {
+pub(crate) fn draw_frame_front(canvas: &mut [u8], cw: u32, ch: u32, l: &Layout) {
     if l.frame != "phone" {
         return;
     }
@@ -806,7 +806,7 @@ fn draw_frame_front(canvas: &mut [u8], cw: u32, ch: u32, l: &Layout) {
 
 /* ============================ 字幕 ============================ */
 
-struct FontSet {
+pub(crate) struct FontSet {
     bold: Option<Font>,
     regular: Option<Font>,
 }
@@ -823,19 +823,46 @@ fn load_font(paths: &[&str]) -> Option<Font> {
 }
 
 impl FontSet {
-    fn load() -> Self {
+    pub(crate) fn load() -> Self {
         let fonts_dir = std::env::var("WINDIR").unwrap_or_else(|_| "C:\\Windows".into());
-        let bold_paths = [
+        let mut bold_paths = vec![
             format!("{fonts_dir}\\Fonts\\msyhbd.ttc"),
             format!("{fonts_dir}\\Fonts\\msyhbd.ttf"),
             format!("{fonts_dir}\\Fonts\\simhei.ttf"),
         ];
-        let reg_paths = [
+        let mut reg_paths = vec![
             format!("{fonts_dir}\\Fonts\\msyh.ttc"),
             format!("{fonts_dir}\\Fonts\\msyh.ttf"),
             format!("{fonts_dir}\\Fonts\\simhei.ttf"),
             format!("{fonts_dir}\\Fonts\\simsun.ttc"),
         ];
+        #[cfg(target_os = "linux")]
+        {
+            for p in [
+                "/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc",
+                "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",
+                "/usr/share/fonts/truetype/droid/DroidSansFallbackFull.ttf",
+            ] {
+                bold_paths.push(p.into());
+            }
+            for p in [
+                "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+                "/usr/share/fonts/opentype/noto/NotoSansCJK-Medium.ttc",
+                "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",
+                "/usr/share/fonts/truetype/droid/DroidSansFallbackFull.ttf",
+            ] {
+                reg_paths.push(p.into());
+            }
+        }
+        #[cfg(target_os = "macos")]
+        {
+            for p in ["/System/Library/Fonts/PingFang.ttc", "/System/Library/Fonts/STHeiti Medium.ttc"] {
+                bold_paths.push(p.into());
+            }
+            for p in ["/System/Library/Fonts/PingFang.ttc", "/System/Library/Fonts/STHeiti Light.ttc"] {
+                reg_paths.push(p.into());
+            }
+        }
         let bp: Vec<&str> = bold_paths.iter().map(|s| s.as_str()).collect();
         let rp: Vec<&str> = reg_paths.iter().map(|s| s.as_str()).collect();
         Self { bold: load_font(&bp), regular: load_font(&rp) }
@@ -850,16 +877,16 @@ impl FontSet {
     }
 }
 
-struct CaptionLayer {
-    box_w: f32,
-    box_h: f32,
-    lw: usize,
-    lh: usize,
+pub(crate) struct CaptionLayer {
+    pub(crate) box_w: f32,
+    pub(crate) box_h: f32,
+    pub(crate) lw: usize,
+    pub(crate) lh: usize,
     /// 预乘 alpha 的 RGBA f32 图层，四周各留 PAD 像素
-    data: Vec<f32>,
+    pub(crate) data: Vec<f32>,
 }
 
-const CAP_PAD: usize = 6;
+pub(crate) const CAP_PAD: usize = 6;
 
 #[inline]
 fn layer_blend(layer: &mut [f32], lw: usize, x: i32, y: i32, r: f32, g: f32, b: f32, a: f32) {
@@ -922,7 +949,7 @@ fn draw_text_to_layer(
 }
 
 #[allow(non_snake_case)]
-fn build_caption_layer(W: f64, H: f64, text: &str, text2: Option<&str>, scene: &Scene, fonts: &FontSet) -> CaptionLayer {
+pub(crate) fn build_caption_layer(W: f64, H: f64, text: &str, text2: Option<&str>, scene: &Scene, fonts: &FontSet) -> CaptionLayer {
     let fs = ((H * (scene.caption_size / 100.0)).round() as f32).max(10.0);
     let fs2 = (fs * 0.68).round().max(7.0);
     let has2 = text2.map(|t| !t.trim().is_empty()).unwrap_or(false);
@@ -988,13 +1015,13 @@ fn build_caption_layer(W: f64, H: f64, text: &str, text2: Option<&str>, scene: &
 
 /* ============================ 独立标题图层 ============================ */
 
-const TITLE_PAD: usize = 8;
+pub(crate) const TITLE_PAD: usize = 8;
 
 #[derive(Debug, Clone, Copy)]
-struct TitleAnimState {
-    alpha: f32,
-    dy_em: f32,
-    scale: f32,
+pub(crate) struct TitleAnimState {
+    pub(crate) alpha: f32,
+    pub(crate) dy_em: f32,
+    pub(crate) scale: f32,
 }
 
 fn ease_out_cubic(p: f64) -> f64 {
@@ -1007,7 +1034,7 @@ fn ease_in_cubic(p: f64) -> f64 {
 }
 
 /// 与 src/lib/titles.ts 的 titleAnimState、Android core/Titles.kt 保持一致。
-fn title_anim_state(title: &TitleLayer, time: f64) -> Option<TitleAnimState> {
+pub(crate) fn title_anim_state(title: &TitleLayer, time: f64) -> Option<TitleAnimState> {
     if time < title.start || time > title.end {
         return None;
     }
@@ -1057,15 +1084,15 @@ fn title_anim_state(title: &TitleLayer, time: f64) -> Option<TitleAnimState> {
     })
 }
 
-struct TitleRaster {
-    box_w: f32,
-    box_h: f32,
+pub(crate) struct TitleRaster {
+    pub(crate) box_w: f32,
+    pub(crate) box_h: f32,
     /// 适配画布宽度后的实际主标题字号（像素），用于计算上浮位移
-    fs: f32,
-    lw: usize,
-    lh: usize,
+    pub(crate) fs: f32,
+    pub(crate) lw: usize,
+    pub(crate) lh: usize,
     /// 预乘 alpha 的 RGBA f32 图层，四周各留 TITLE_PAD 像素
-    data: Vec<f32>,
+    pub(crate) data: Vec<f32>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1109,7 +1136,7 @@ fn draw_title_line_to_layer(
 }
 
 #[allow(non_snake_case)]
-fn build_title_raster(W: f64, H: f64, title: &TitleLayer, fonts: &FontSet) -> Option<TitleRaster> {
+pub(crate) fn build_title_raster(W: f64, H: f64, title: &TitleLayer, fonts: &FontSet) -> Option<TitleRaster> {
     let raw_text = title.text.as_str();
     let raw_sub = title.subtext.trim();
     let lines: Vec<&str> = if raw_text.is_empty() { Vec::new() } else { raw_text.split('\n').collect() };
@@ -2097,8 +2124,8 @@ fn resolve_music_path(dir: &Path, project: &Project) -> Result<Option<PathBuf>, 
     }
 }
 
-fn emit_progress(app: &AppHandle, percent: u32, stage: &str, message: Option<String>) {
-    let _ = app.emit("export:progress", ExportProgress { percent, stage: stage.into(), message });
+fn emit_progress<F: Fn(ExportProgress) + ?Sized>(progress: &F, percent: u32, stage: &str, message: Option<String>) {
+    progress(ExportProgress { percent, stage: stage.into(), message });
 }
 
 /* ============================ 导出主流程 ============================ */
@@ -2247,15 +2274,15 @@ fn asset_frame_rate(asset: &Asset) -> f64 {
     if asset.fps > 0.5 { asset.fps } else { 30.0 }
 }
 
-pub fn export_project(
-    app: &AppHandle,
+pub fn export_project<F: Fn(ExportProgress) + ?Sized>(
     project: &Project,
     options: &ExportOptions,
+    paths: &AppPaths,
     cancel: Arc<AtomicBool>,
+    on_progress: &F,
 ) -> Result<String, String> {
-    let ffmpeg = ffmpeg_or_err(app)?;
-    let base = app.path().app_data_dir().map_err(|e| format!("无法定位数据目录: {e}"))?;
-    let dir = base.join("projects").join(&project.id);
+    let ffmpeg = ffmpeg_or_err(paths)?;
+    let dir = paths.project_dir(&project.id);
     let assets = project.asset_list();
     for (i, asset) in assets.iter().enumerate() {
         let p = dir.join(&asset.file);
@@ -2273,7 +2300,7 @@ pub fn export_project(
     }
     let _ = std::fs::remove_file(&out_path);
 
-    emit_progress(app, 0, "准备素材", Some("读取工程与素材".into()));
+    emit_progress(on_progress, 0, "准备素材", Some("读取工程与素材".into()));
 
     // ---------- 仅音频导出 ----------
     if options.format == "m4a" {
@@ -2315,7 +2342,7 @@ pub fn export_project(
             total_duration,
         )
         .ok_or_else(|| "时间线为空，无法导出音频。".to_string())?;
-        emit_progress(app, 30, "处理音轨", None);
+        emit_progress(on_progress, 30, "处理音轨", None);
         cmd.args(["-filter_complex", &filter, "-map", &label, "-c:a", "aac", "-b:a", "192k", "-ar", "48000"])
             .arg(&out_path)
             .stdin(Stdio::null())
@@ -2336,7 +2363,7 @@ pub fn export_project(
                     // 仅音频导出没有逐帧进度，按时间推进一条平滑进度条（最高 95%）
                     if last_percent < 95 {
                         last_percent = (last_percent + 1).min(95);
-                        emit_progress(app, last_percent, "处理音轨", None);
+                        emit_progress(on_progress, last_percent, "处理音轨", None);
                     }
                     std::thread::sleep(std::time::Duration::from_millis(350));
                 }
@@ -2350,7 +2377,7 @@ pub fn export_project(
             let _ = std::fs::remove_file(&out_path);
             return Err("FFmpeg 导出音频失败，请检查素材音轨与配乐是否完整。".into());
         }
-        emit_progress(app, 100, "封装完成", None);
+        emit_progress(on_progress, 100, "封装完成", None);
         return Ok(out_path.to_string_lossy().to_string());
     }
 
@@ -2459,7 +2486,7 @@ pub fn export_project(
 
     let mut done: u64 = 0;
     let mut last_percent: i64 = -1;
-    emit_progress(app, 1, "合成画面", Some("逐帧合成画面、运镜与字幕".into()));
+    emit_progress(on_progress, 1, "合成画面", Some("逐帧合成画面、运镜与字幕".into()));
 
     // 逐帧按成片时间线取活跃片段：普通帧 1 路，转场重叠帧 2 路（前一段尾 + 后一段头）。
     let mut feeds: Vec<SegmentFeed> = (0..project.segments.len()).map(|_| SegmentFeed::new()).collect();
@@ -2539,20 +2566,20 @@ pub fn export_project(
         let percent = ((done as f64 / total_frames as f64) * 97.0) as i64 + 2;
         if percent != last_percent && (percent % 2 == 0 || done == total_frames) {
             last_percent = percent;
-            emit_progress(app, percent.min(99) as u32, "合成画面", None);
+            emit_progress(on_progress, percent.min(99) as u32, "合成画面", None);
         }
     }
     for f in feeds.iter_mut() {
         f.stop();
     }
     drop(enc_stdin);
-    emit_progress(app, 99, "封装完成", Some("正在写入 MP4 容器".into()));
+    emit_progress(on_progress, 99, "封装完成", Some("正在写入 MP4 容器".into()));
     let status = encoder.wait().map_err(|e| format!("等待编码器失败: {e}"))?;
     if !status.success() || !out_path.is_file() {
         let _ = std::fs::remove_file(&out_path);
         return Err("FFmpeg 编码失败，请检查磁盘空间与素材完整性。".into());
     }
-    emit_progress(app, 100, "封装完成", None);
+    emit_progress(on_progress, 100, "封装完成", None);
     Ok(out_path.to_string_lossy().to_string())
 }
 
