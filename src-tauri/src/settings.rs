@@ -24,7 +24,7 @@ pub struct AppSettings {
     pub record_clicks: bool,
     /// 录制开始后收起主窗口，只保留悬浮岛。
     pub record_hide_window: bool,
-    /// 悬浮岛位置：top-left / top-center / top-right / bottom-center。
+    /// 悬浮岛位置：top-left / top-center / top-right / left-center（兼容旧 bottom-center）。
     pub island_position: String,
     /// 启动时自动检查更新并下载新版本。
     pub auto_update: bool,
@@ -78,7 +78,7 @@ impl AppSettings {
         s.export_fps = s.export_fps.clamp(15, 240);
         s.record_fps = s.record_fps.clamp(15, 240);
         s.record_crf = s.record_crf.clamp(10, 32);
-        if !matches!(s.island_position.as_str(), "top-left" | "top-center" | "top-right" | "bottom-center") {
+        if !matches!(s.island_position.as_str(), "top-left" | "left-center" | "top-center" | "top-right" | "bottom-center") {
             s.island_position = "top-center".into();
         }
         s

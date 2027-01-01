@@ -306,7 +306,7 @@ impl StarVeilApp {
             divider(ui);
             let mut pos = self.settings.island_position.clone();
             setting_row(ui, "悬浮岛位置", "录制时小岛停靠的位置。", |ui| {
-                if choice_seg(ui, &mut pos, &[("top-center", "顶部"), ("top-left", "左上"), ("top-right", "右上"), ("bottom-center", "底部")], 46.0) {
+                if choice_seg(ui, &mut pos, &[("top-center", "顶部居中"), ("top-left", "左上"), ("left-center", "左侧"), ("top-right", "右上")], 46.0) {
                     self.settings.island_position = pos.clone(); self.record.island_position = pos.clone(); changed = true;
                 }
             });
@@ -490,49 +490,56 @@ impl StarVeilApp {
     }
 
     fn settings_scenes_tab(&mut self, ui: &mut Ui) {
-        ui.add_space(6.0);
-        ui.label(theme::bold("场景模板", 16.0, TEXT));
-        ui.add_space(2.0);
-        ui.label(RichText::new("给成片换一套舞台底色与留白；应用到当前工程后仍可在右侧「画布」里细调。").size(11.5).color(MUTED));
+        ui.add_space(4.0);
+        ui.label(theme::bold("内置场景模板", 13.0, TEXT));
+        ui.add_space(3.0);
+        ui.label(RichText::new("剪辑时可在右上角「场景预设」一键套用，也可以把当前外观另存为你的专属预设。").size(11.0).color(MUTED));
         ui.add_space(12.0);
-        let presets: [(&str, &str, &str, &str, &str, f64); 4] = [
-            ("雾光蓝", "适合日常记录与口播，清爽的蓝紫渐变。", "#12224A", "#3C6DF0", "#0A1024", 135.0),
-            ("深夜墨", "低亮度深蓝背景，让画面本身更突出。", "#07090F", "#1B2A4A", "#05070C", 160.0),
-            ("奶油晨光", "暖纸色舞台，适合书信、手作与生活片段。", "#F5EEE5", "#E3D2BF", "#8C6F52", 135.0),
-            ("纯黑留白", "纯黑背景配细窄边距，接近影院画幅。", "#050507", "#15161B", "#000000", 180.0),
+        let presets: [(&str, &str); 6] = [
+            ("default", "星幕默认"),
+            ("midnight", "极夜影院"),
+            ("moon", "月白卡片"),
+            ("vertical", "竖屏星语"),
+            ("square", "方寸星河"),
+            ("clean", "素净教程"),
         ];
-        let cw = (ui.available_width() - 12.0) * 0.5;
-        for chunk in presets.chunks(2) {
+        let gap = 10.0_f32;
+        let cw = (ui.available_width() - gap * 2.0) / 3.0;
+        let ch = 150.0_f32;
+        for chunk in presets.chunks(3) {
             ui.horizontal(|ui| {
-                for (name, desc, from, to, text_col, angle) in chunk {
-                    let (r, resp) = ui.allocate_exact_size(Vec2::new(cw, 164.0), Sense::click());
-                    let hovered = resp.hovered();
-                    theme::soft_shadow(ui.painter(), r, 18, if hovered { 36 } else { 16 });
-                    ui.painter().rect(r, CornerRadius::same(18), SURFACE, Stroke::new(1.0, if hovered { Color32::from_rgba_unmultiplied(46, 107, 255, 110) } else { BORDER }), egui::StrokeKind::Inside);
-                    let prev = Rect::from_min_size(r.min + Vec2::new(12.0, 12.0), Vec2::new(cw - 24.0, 82.0));
-                    let c1 = parse_hex(from).unwrap_or(Color32::BLACK);
-                    let c2 = parse_hex(to).unwrap_or(Color32::BLACK);
-                    paint_gradient(ui.painter(), prev, c1, c2, *angle);
-                    ui.painter().rect_stroke(prev, CornerRadius::same(12), Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 60)), egui::StrokeKind::Inside);
-                    if let Some(tc) = parse_hex(text_col) {
-                        let center = prev.center();
-                        let fr = Rect::from_center_size(center, Vec2::new(prev.width() * 0.42, prev.height() * 0.56));
-                        ui.painter().rect_filled(fr, CornerRadius::same(6), Color32::from_rgba_unmultiplied(255, 255, 255, 28));
-                        ui.painter().text(center, Align2::CENTER_CENTER, "星幕", theme::bold_font(13.0), tc);
-                    }
-                    ui.painter().text(r.min + Vec2::new(14.0, 108.0), Align2::LEFT_CENTER, *name, theme::bold_font(13.0), TEXT);
-                    ui.painter().text(r.min + Vec2::new(14.0, 130.0), Align2::LEFT_CENTER, *desc, FontId::proportional(10.5), MUTED);
-                    let can_apply = self.editor.is_some();
-                    let apply_txt = if can_apply { "应用" } else { "打开工程后可用" };
-                    ui.painter().text(r.right_bottom() + Vec2::new(-14.0, -16.0), Align2::RIGHT_CENTER, apply_txt, theme::bold_font(10.5), if can_apply { PRIMARY_DARK } else { FAINT });
-                    if resp.clicked() && hovered && self.editor.is_some() {
-                        self.apply_scene_preset(name, from, to, *angle);
-                    }
+                ui.spacing_mut().item_spacing.x = gap;
+                for (id, name) in chunk {
+                    let mut scene = crate::model::Scene::default();
+                    crate::editor::apply_scene_preset(&mut scene, id);
+                    let (r, _) = ui.allocate_exact_size(Vec2::new(cw, ch), Sense::hover());
+                    theme::soft_shadow(ui.painter(), r, 16, 14);
+                    ui.painter().rect(r, CornerRadius::same(15), SURFACE, Stroke::new(1.0, BORDER), egui::StrokeKind::Inside);
+                    let prev = Rect::from_min_size(r.min, Vec2::new(cw, ch - 46.0));
+                    let inner_r = Rect::from_min_size(prev.min + Vec2::new(3.0, 3.0), prev.size() - Vec2::new(6.0, 4.0));
+                    let c1 = parse_hex(&scene.bg_from).unwrap_or(Color32::from_rgb(24, 40, 90));
+                    let c2 = parse_hex(&scene.bg_to).unwrap_or(Color32::from_rgb(8, 12, 30));
+                    let pref = ui.painter().with_clip_rect(prev);
+                    paint_gradient(&pref, inner_r, c1, c2, scene.bg_angle);
+                    // 居中样机占位：按比例画内层画布并叠星幕标记
+                    let ratio = scene.ratio.split_once(':').and_then(|(a, b)| Some(a.parse::<f32>().ok()? / b.parse::<f32>().ok()?)).unwrap_or(16.0 / 9.0);
+                    let max_w = prev.width() * 0.52;
+                    let max_h = prev.height() * 0.64;
+                    let (iw, ih) = if max_w / max_h > ratio { (max_h * ratio, max_h) } else { (max_w, max_w / ratio) };
+                    let inner = Rect::from_center_size(prev.center() + Vec2::new(0.0, 2.0), Vec2::new(iw, ih));
+                    let light_bg = luminance(c1) + luminance(c2) > 330.0;
+                    let fill = if light_bg { Color32::from_rgba_unmultiplied(255, 255, 255, 150) } else { Color32::from_rgba_unmultiplied(255, 255, 255, 22) };
+                    let border = if light_bg { Color32::from_rgba_unmultiplied(70, 90, 130, 40) } else { Color32::from_rgba_unmultiplied(255, 255, 255, 40) };
+                    ui.painter().rect(inner, CornerRadius::same((scene.radius * 2.2).clamp(2.0, 12.0) as u8), fill, Stroke::new(1.0, border), egui::StrokeKind::Inside);
+                    theme::draw_logo_at(ui.painter(), Rect::from_center_size(inner.center(), Vec2::splat(24.0)));
+                    ui.painter().text(egui::pos2(r.left() + 12.0, r.bottom() - 28.0), Align2::LEFT_CENTER, *name, theme::bold_font(12.5), TEXT);
+                    ui.painter().text(egui::pos2(r.left() + 12.0, r.bottom() - 12.0), Align2::LEFT_CENTER, format!("{} · 圆角 {} · 边距 {}", scene.ratio, scene.radius, scene.padding), FontId::proportional(9.8), MUTED);
                 }
-                ui.add_space(12.0);
             });
-            ui.add_space(12.0);
+            ui.add_space(gap);
         }
+        ui.add_space(2.0);
+        ui.label(RichText::new("模板只是起点：在剪辑台右侧「画布」里可以继续调整背景、外框、留白与镜头质感。").size(10.5).color(FAINT));
     }
 
     fn apply_scene_preset(&mut self, name: &str, from: &str, to: &str, angle: f64) {
@@ -587,44 +594,99 @@ impl StarVeilApp {
     }
 
     fn settings_about_tab(&mut self, ui: &mut Ui, ctx: &egui::Context) -> bool {
-        let mut changed = false;
-        ui.add_space(6.0);
-        ui.label(theme::bold("关于与更新", 16.0, TEXT));
-        ui.add_space(10.0);
+        ui.add_space(4.0);
+        ui.label(theme::bold("关于星幕", 12.5, Color32::from_rgb(72, 78, 94)));
+        ui.add_space(7.0);
+        group_card(ui, |ui| {
+            ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                let (logo, _) = ui.allocate_exact_size(Vec2::splat(50.0), Sense::hover());
+                theme::draw_logo_at(ui.painter(), logo);
+                ui.add_space(8.0);
+                ui.vertical(|ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(theme::bold("StarVeil", 21.0, Color32::from_rgb(36, 84, 199)));
+                        ui.label(theme::bold("星幕", 15.0, Color32::from_rgb(64, 78, 106)));
+                    });
+                    ui.label(RichText::new(format!("Desktop v{} · 启明星 · MIT-0", APP_VERSION)).size(10.5).color(FAINT));
+                });
+            });
+            ui.add_space(9.0);
+            ui.label(RichText::new("星幕是一款 Windows 端的自动运镜录屏与剪辑工作室：录下屏幕操作，点击自动生成推近与运镜，在时间线上精剪、加字幕与场景，再导出成片。").size(11.5).color(Color32::from_rgb(80, 86, 102)));
+            ui.add_space(10.0);
+        });
+        ui.add_space(14.0);
+        ui.label(theme::bold("版本更新", 12.5, Color32::from_rgb(72, 78, 94)));
+        ui.add_space(7.0);
         group_card(ui, |ui| {
             ui.add_space(8.0);
             ui.horizontal(|ui| {
-                let (logo, _) = ui.allocate_exact_size(Vec2::splat(46.0), Sense::hover());
-                theme::draw_logo_at(ui.painter(), logo);
-                ui.add_space(6.0);
                 ui.vertical(|ui| {
-                    ui.label(theme::bold(&format!("星幕 StarVeil v{}", APP_VERSION), 15.0, TEXT));
-                    ui.label(RichText::new("原生桌面剪辑 · 本地运行 · 无联网遥测").size(11.0).color(MUTED));
+                    ui.label(theme::bold(&format!("当前版本 v{}", APP_VERSION), 13.0, TEXT));
+                    ui.add_space(2.0);
+                    ui.label(RichText::new("开发阶段 0.x，只接收低于 1.0.0 的版本。").size(10.5).color(MUTED));
                 });
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if self.update.checking {
                         ui.spinner();
                         ui.label(RichText::new("正在检查…").size(11.5).color(MUTED));
-                    } else if theme::soft_button(ui, "检查更新").clicked() {
+                    } else if theme::action_pill(ui, "检查更新", Some(icons::refresh), None, 30.0, theme::PillKind::Primary).clicked() {
                         self.check_update_now();
                     }
-                    if theme::soft_button(ui, "查看本次更新").clicked() {
+                    if theme::soft_button(ui, "本次更新").clicked() {
                         self.announcement_open = true;
                     }
                 });
             });
-            ui.add_space(10.0);
+            ui.add_space(6.0);
             divider(ui);
-            ui.add_space(8.0);
+            ui.add_space(6.0);
             self.show_update_block(ui, ctx);
             ui.add_space(8.0);
         });
+        ui.add_space(14.0);
+        ui.label(theme::bold("使用指南", 12.5, Color32::from_rgb(72, 78, 94)));
+        ui.add_space(7.0);
+        group_card(ui, |ui| {
+            let steps: [(&str, &str, &str); 5] = [
+                ("01", "录一段操作", "在「新建录制」里选显示器或窗口，设置帧率与麦克风。开始后每次点击都会记录为运镜依据。"),
+                ("02", "让镜头自己动", "点击会生成推近与回落，连续的点击合并为一次运镜，焦点平滑移动。右栏可调倍率、停留与缓动。"),
+                ("03", "剪掉口误", "把播放头移到口误开头按 S 切开，移到结尾再按 S，选中中间片段按 D 删除，后面的画面自动接上。"),
+                ("04", "字幕与场景", "在字幕页添加并校对台词，在画布页调比例、背景与圆角；需要配乐时点左侧「音乐」直接添加本地音乐或从素材库选曲。"),
+                ("05", "导出成片", "按 Ctrl + E 打开导出，选择 1080p / 720p、帧率与画质，导出为 MP4 或仅音频 M4A。"),
+            ];
+            for (i, (num, title, desc)) in steps.iter().enumerate() {
+                ui.add_space(9.0);
+                ui.horizontal(|ui| {
+                    ui.label(theme::bold(*num, 10.5, PRIMARY_DARK));
+                    ui.add_space(8.0);
+                    ui.vertical(|ui| {
+                        ui.label(theme::bold(*title, 12.0, TEXT));
+                        ui.add_space(2.0);
+                        ui.label(RichText::new(*desc).size(10.3).color(MUTED));
+                    });
+                });
+                ui.add_space(9.0);
+                if i + 1 < steps.len() { divider(ui); }
+            }
+        });
+        ui.add_space(14.0);
+        ui.label(theme::bold("链接与致谢", 12.5, Color32::from_rgb(72, 78, 94)));
+        ui.add_space(7.0);
+        group_card(ui, |ui| {
+            ui.add_space(4.0);
+            ui.hyperlink_to(RichText::new("星幕 GitHub 仓库 ↗").size(12.0).color(TEXT), "https://github.com/wang-stares/starveil-desktop");
+            ui.add_space(6.0);
+            divider(ui);
+            ui.add_space(6.0);
+            ui.hyperlink_to(RichText::new("作者 wang-stares ↗").size(12.0).color(TEXT), "https://github.com/wang-stares");
+            ui.add_space(6.0);
+        });
         ui.add_space(12.0);
         ui.vertical_centered(|ui| {
-            ui.label(RichText::new("感谢使用星幕。把每个瞬间，剪成想留下的样子。").size(11.0).color(FAINT));
+            ui.label(RichText::new("数据仅保存在本机 · 无联网遥测").size(10.5).color(FAINT));
         });
-        changed = false;
-        changed
+        false
     }
 
     fn import_library_files(&mut self) {
@@ -1143,4 +1205,8 @@ fn fmt_size(bytes: u64) -> String {
     } else {
         format!("{:.2} GB", bytes as f64 / 1073741824.0)
     }
+}
+
+fn luminance(c: egui::Color32) -> f32 {
+    0.2126 * c.r() as f32 + 0.7152 * c.g() as f32 + 0.0722 * c.b() as f32
 }
