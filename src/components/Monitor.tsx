@@ -16,7 +16,8 @@ import { useEditor } from "../store/editor";
 import { useMedia } from "../store/media";
 import { projectAssets } from "../lib/assets";
 import { api } from "../lib/tauri";
-import { renderStage } from "../lib/compose";
+import { hasStageOverlay, renderStage, renderStageOverlay } from "../lib/compose";
+import { StageGlRenderer } from "../lib/composeGl";
 import { computeLayout, newId, ratioInfo } from "../lib/scene";
 import { clamp, sourceToTimeline, timelineDuration, timelineHits, timelineToSource, visibleRect, zoomAt } from "../lib/zoom";
 import { generateThumbs, getCachedThumbs } from "../lib/thumbs";
@@ -32,6 +33,11 @@ import {
 import type { Project } from "../lib/types";
 
 const SPEEDS = [0.5, 1, 1.5, 2];
+/** 大屏预览内部画布的最长边：比 CSS 显示大一点保证清晰，又避免 2K/4K 面板把合成像素数翻倍。 */
+const MAX_PREVIEW_LONG = 1280;
+const RVFC_SUPPORTED =
+  typeof HTMLVideoElement !== "undefined" &&
+  typeof (HTMLVideoElement.prototype as HTMLVideoElement & { requestVideoFrameCallback?: unknown }).requestVideoFrameCallback === "function";
 
 type MediaPhase = "preparing" | "loading" | "ready" | "error";
 
@@ -60,9 +66,14 @@ export function Monitor() {
   const altVideoRef = useRef<HTMLVideoElement>(null);
   const musicRef = useRef<HTMLAudioElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
+  const overlayRef = useRef<HTMLCanvasElement>(null);
   const areaRef = useRef<HTMLDivElement>(null);
   const internal = useRef(false);
   const hasFrame = useRef(false);
+  const glRef = useRef<StageGlRenderer | null>(null);
+  const frameSeqRef = useRef<[number, number]>([0, 0]);
+  const overlayDirtyRef = useRef(false);
+  const [rendererKind, setRendererKind] = useState<"webgl" | "canvas2d">("webgl");
   const [size, setSize] = useState({ w: 640, h: 360 });
   const [muted, setMuted] = useState(false);
   const [volume, setVolume] = useState(0.9);
@@ -91,8 +102,9 @@ export function Monitor() {
     engineRef.current = new PreviewEngine({
       onTime: (nt) => {
         internal.current = true;
-        const s = useEditor.getState();
-        useEditor.setState({ t: nt, revision: s.revision + 1 });
+        // 只推进时间：revision 留给工程修改 / 视频事件 / 手动定位，避免播放时每帧都把 revision 顶高，
+        // 这样合成循环才能用 requestVideoFrameCallback 帧序号精确控制“一帧只合成一次”。
+        useEditor.setState({ t: nt });
         internal.current = false;
       },
       onStop: () => useEditor.getState().setPlaying(false),
@@ -131,6 +143,35 @@ export function Monitor() {
     return () => engine.unbind();
   }, []);
 
+  // 跟随视频真实呈现的新帧计数：播放时只在解码器交付新画面后重绘大屏，避免 60Hz 重复合成同一帧。
+  useEffect(() => {
+    if (!RVFC_SUPPORTED) return;
+    const cleanups: (() => void)[] = [];
+    const attach = (el: HTMLVideoElement | null, idx: 0 | 1) => {
+      if (!el) return;
+      type Vfc = HTMLVideoElement & {
+        requestVideoFrameCallback: (cb: () => void) => number;
+        cancelVideoFrameCallback?: (handle: number) => void;
+      };
+      const vfc = el as Vfc;
+      let stopped = false;
+      let handle = 0;
+      const onFrame = () => {
+        if (stopped) return;
+        frameSeqRef.current[idx] += 1;
+        handle = vfc.requestVideoFrameCallback(onFrame);
+      };
+      handle = vfc.requestVideoFrameCallback(onFrame);
+      cleanups.push(() => {
+        stopped = true;
+        if (handle) vfc.cancelVideoFrameCallback?.(handle);
+      });
+    };
+    attach(videoRef.current, 0);
+    attach(altVideoRef.current, 1);
+    return () => cleanups.forEach((fn) => fn());
+  }, []);
+
   // 载入各原始素材的兼容预览 URL 与缩略图
   useEffect(() => {
     let alive = true;
@@ -138,10 +179,17 @@ export function Monitor() {
     engine.reset();
     hasFrame.current = false;
     // 切工程 / 新增素材时先把画布清掉，避免短暂残留上一帧。
-    const cv = canvasRef.current;
-    if (cv) {
-      const ctx = cv.getContext("2d");
-      ctx?.clearRect(0, 0, cv.width, cv.height);
+    if (rendererKind === "webgl") {
+      glRef.current?.clear();
+      const ov = overlayRef.current;
+      if (ov) ov.getContext("2d")?.clearRect(0, 0, ov.width, ov.height);
+      overlayDirtyRef.current = false;
+    } else {
+      const cv = canvasRef.current;
+      if (cv) {
+        const ctx = cv.getContext("2d");
+        ctx?.clearRect(0, 0, cv.width, cv.height);
+      }
     }
     prepErrorRef.current = null;
     useMedia.getState().reset(project.id);
@@ -275,6 +323,8 @@ export function Monitor() {
         const u = await api.projectBackgroundUrl(project, file);
         if (!alive || !u) return;
         const img = new Image();
+        // 资产协议允许跨源读取；显式走 CORS 才能把背景图安全上传成 WebGL 纹理而不污染画布。
+        img.crossOrigin = "anonymous";
         img.onload = () => {
           if (alive) setBgImage(img);
         };
@@ -417,7 +467,32 @@ export function Monitor() {
     return unsub;
   }, []);
 
-  // 合成循环：PreviewEngine 从主轨真实时间推进并处理切镜 / 转场；这里只负责画布与配乐
+  // 创建 / 销毁 WebGL2 合成器；创建失败或上下文丢失时自动切回 Canvas 2D。
+  useEffect(() => {
+    if (rendererKind !== "webgl") return;
+    const cv = canvasRef.current;
+    if (!cv) return;
+    let alive = true;
+    try {
+      const renderer = new StageGlRenderer(cv, {
+        onContextLost: () => {
+          if (alive) setRendererKind("canvas2d");
+        },
+      });
+      glRef.current = renderer;
+    } catch (err) {
+      console.warn("WebGL2 预览合成不可用，回退 Canvas 2D", err);
+      glRef.current = null;
+      setRendererKind("canvas2d");
+    }
+    return () => {
+      alive = false;
+      glRef.current?.dispose();
+      glRef.current = null;
+    };
+  }, [rendererKind]);
+
+  // 合成循环：PreviewEngine 从主轨真实时间推进并处理切镜 / 转场；这里只负责 GPU/Canvas 绘制与配乐
   useEffect(() => {
     let raf = 0;
     let lastKey = "";
@@ -427,13 +502,22 @@ export function Monitor() {
       const p = st.project;
       const cv = canvasRef.current;
       if (!p || !cv) return;
-      const ctx = cv.getContext("2d");
-      if (!ctx) return;
 
-      const dpr = Math.min(window.devicePixelRatio || 1, 1.5);
-      const cw = Math.max(640, Math.min(1920, Math.round(size.w * dpr)));
-      const ch = Math.max(360, Math.round(cw / ratioInfo(p.scene.ratio).value));
-      if (cv.width !== cw || cv.height !== ch) {
+      const glr = rendererKind === "webgl" ? glRef.current : null;
+      if (rendererKind === "webgl" && !glr) return; // 等待合成器初始化，或已决定回退
+
+      const dpr = Math.min(window.devicePixelRatio || 1, 1.25);
+      let cw = Math.max(2, Math.round(size.w * dpr));
+      let ch = Math.max(2, Math.round(size.h * dpr));
+      const longSide = Math.max(cw, ch);
+      if (longSide > MAX_PREVIEW_LONG) {
+        const k = MAX_PREVIEW_LONG / longSide;
+        cw = Math.max(2, Math.round(cw * k));
+        ch = Math.max(2, Math.round(ch * k));
+      }
+      if (glr) {
+        glr.resize(cw, ch);
+      } else if (cv.width !== cw || cv.height !== ch) {
         cv.width = cw;
         cv.height = ch;
         lastKey = "";
@@ -498,23 +582,74 @@ export function Monitor() {
 
       if (phase === "loading") setPhase("ready");
 
-      const key = `${nowSt.revision}|${nowT.toFixed(4)}|${roles.leadDeck}|${roles.prevDeck}|${leadEl!.currentTime.toFixed(4)}|${leadEl!.readyState}|${prevEl?.currentTime.toFixed(4) ?? ""}|${prevEl?.readyState ?? ""}|${cw}|${ch}`;
+      const uiSel = `${nowSt.selectedCaptionId ?? ""}|${nowSt.selectedTitleId ?? ""}`;
+      let key: string;
+      if (nowSt.playing && RVFC_SUPPORTED) {
+        // 播放中：画面只在解码器交付新视频帧时合成（24/30fps 素材就只合成 24/30 次/秒）；
+        // 时间线、时间码等 DOM 仍然走 rAF 60fps，不受影响。
+        const seqLead = frameSeqRef.current[roles.leadDeck];
+        const seqPrev = hasTransition && roles.prevDeck !== null ? frameSeqRef.current[roles.prevDeck] : 0;
+        key = `p|${nowSt.revision}|${roles.leadDeck}|${roles.prevDeck}|${hasTransition ? 1 : 0}|${seqLead}|${seqPrev}|${uiSel}|${cw}|${ch}`;
+      } else {
+        key = `s|${nowSt.revision}|${nowT.toFixed(4)}|${roles.leadDeck}|${roles.prevDeck}|${leadEl!.currentTime.toFixed(4)}|${leadEl!.readyState}|${prevEl?.currentTime.toFixed(4) ?? ""}|${prevEl?.readyState ?? ""}|${uiSel}|${cw}|${ch}`;
+      }
       if (key === lastKey) return;
       lastKey = key;
-      renderStage(ctx, cw, ch, leadEl, p2, nowT, {
-        selectedCaptionId: nowSt.selectedCaptionId,
-        selectedTitleId: nowSt.selectedTitleId,
-        bgImage,
-        altSource: hasTransition && prevEl ? prevEl : undefined,
-      });
-      hasFrame.current = true;
+
+      if (glr) {
+        try {
+          glr.render(leadEl!, p2, nowT, {
+            selectedCaptionId: nowSt.selectedCaptionId,
+            selectedTitleId: nowSt.selectedTitleId,
+            bgImage,
+            altSource: hasTransition && prevEl ? prevEl : undefined,
+          });
+        } catch (err) {
+          console.warn("WebGL 预览合成出错，回退 Canvas 2D", err);
+          setRendererKind("canvas2d");
+          return;
+        }
+        const ov = overlayRef.current;
+        if (ov) {
+          if (ov.width !== cw || ov.height !== ch) {
+            ov.width = cw;
+            ov.height = ch;
+            overlayDirtyRef.current = false;
+          }
+          const octx = ov.getContext("2d");
+          if (octx) {
+            if (hasStageOverlay(p2, nowT, nowSt.selectedTitleId)) {
+              renderStageOverlay(octx, cw, ch, leadEl!, p2, nowT, {
+                selectedCaptionId: nowSt.selectedCaptionId,
+                selectedTitleId: nowSt.selectedTitleId,
+                altSource: hasTransition && prevEl ? prevEl : undefined,
+              });
+              overlayDirtyRef.current = true;
+            } else if (overlayDirtyRef.current) {
+              octx.clearRect(0, 0, cw, ch);
+              overlayDirtyRef.current = false;
+            }
+          }
+        }
+        hasFrame.current = true;
+      } else {
+        const ctx = cv.getContext("2d");
+        if (!ctx) return;
+        renderStage(ctx, cw, ch, leadEl!, p2, nowT, {
+          selectedCaptionId: nowSt.selectedCaptionId,
+          selectedTitleId: nowSt.selectedTitleId,
+          bgImage,
+          altSource: hasTransition && prevEl ? prevEl : undefined,
+        });
+        hasFrame.current = true;
+      }
     };
     raf = requestAnimationFrame(loopFn);
     return () => cancelAnimationFrame(raf);
-  }, [size.w, size.h, loop, bgImage, volume, muted, musicUrl, hasUrls, urls, isError, phase]);
+  }, [size.w, size.h, loop, bgImage, volume, muted, musicUrl, hasUrls, urls, isError, phase, rendererKind]);
 
   /** 拾取焦点模式：在画面上点一下，按当前取景换算回源坐标，在当前时刻落一个聚焦点。 */
-  const pickFocus = (e: React.MouseEvent<HTMLCanvasElement>) => {
+  const pickFocus = (e: React.MouseEvent<HTMLElement>) => {
     const st = useEditor.getState();
     const p = st.project;
     if (!p) return;
@@ -609,15 +744,25 @@ export function Monitor() {
     <div className={`monitor ${fullscreen ? "is-fullscreen" : ""}`}>
       <div className="monitor-area" ref={areaRef}>
         <div
-          className="stage-shadow"
+          className={`stage-shadow ${picking ? "is-picking" : ""}`}
           style={{ width: size.w, height: size.h, background: `linear-gradient(${project.scene.bgAngle}deg, ${project.scene.bgFrom}, ${project.scene.bgTo})` }}
+          onClick={picking ? pickFocus : undefined}
         >
           <canvas
+            key={rendererKind === "webgl" ? "stage-gl" : "stage-2d"}
             ref={canvasRef}
+            data-renderer={rendererKind === "webgl" ? "webgl2" : "canvas2d"}
             className={`stage-canvas ${picking ? "is-picking" : ""}`}
             style={{ width: size.w, height: size.h }}
-            onClick={picking ? pickFocus : undefined}
           />
+          {rendererKind === "webgl" && (
+            <canvas
+              key="stage-overlay"
+              ref={overlayRef}
+              className="stage-overlay"
+              style={{ width: size.w, height: size.h }}
+            />
+          )}
         </div>
         {phase !== "ready" && (
           <div className="stage-status">
@@ -747,6 +892,7 @@ export function Monitor() {
         className="hidden-media"
         playsInline
         preload="auto"
+        crossOrigin="anonymous"
         onLoadedMetadata={() => useEditor.getState().bumpRevision()}
         onLoadedData={onVideoReady}
         onSeeked={() => useEditor.getState().bumpRevision()}
@@ -757,6 +903,7 @@ export function Monitor() {
         className="hidden-media"
         playsInline
         preload="auto"
+        crossOrigin="anonymous"
         onLoadedMetadata={() => useEditor.getState().bumpRevision()}
         onLoadedData={onVideoReady}
         onSeeked={() => useEditor.getState().bumpRevision()}

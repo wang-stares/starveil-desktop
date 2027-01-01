@@ -239,7 +239,15 @@ function MediaPanel() {
 
 function CaptionsPanel() {
   const project = useEditor((s) => s.project)!;
-  const t = useEditor((s) => s.t);
+  // 只订阅“当前正在播的字幕 id 串”，播放时返回值不变就不会触发整列重渲染。
+  const activeCaptionIds = useEditor((s) => {
+    let ids = "";
+    for (const c of s.project?.captions ?? []) {
+      if (s.t >= c.start && s.t <= c.end) ids += `${c.id}\n`;
+    }
+    return ids;
+  });
+  const activeCaptionSet = new Set(activeCaptionIds ? activeCaptionIds.split("\n") : []);
   const selectedCaptionId = useEditor((s) => s.selectedCaptionId);
   const toast = useApp((s) => s.toast);
 
@@ -321,7 +329,7 @@ function CaptionsPanel() {
             .slice()
             .sort((a, b) => a.start - b.start)
             .map((c) => {
-              const active = t >= c.start && t <= c.end;
+              const active = activeCaptionSet.has(c.id);
               return (
                 <button
                   key={c.id}
@@ -349,7 +357,15 @@ function CaptionsPanel() {
 
 function TitlePanel() {
   const project = useEditor((s) => s.project)!;
-  const t = useEditor((s) => s.t);
+  // 同理：只订阅当前活跃标题集合，避免播放时整张标题卡片列表每帧重渲染。
+  const activeTitleIds = useEditor((s) => {
+    let ids = "";
+    for (const item of s.project?.titles ?? []) {
+      if (s.t >= item.start && s.t <= item.end) ids += `${item.id}\n`;
+    }
+    return ids;
+  });
+  const activeTitleSet = new Set(activeTitleIds ? activeTitleIds.split("\n") : []);
   const selectedTitleId = useEditor((s) => s.selectedTitleId);
   const [picker, setPicker] = useState<{ id: string; field: "color" | "bgColor" } | null>(null);
   const total = timelineDuration(project);
@@ -413,7 +429,7 @@ function TitlePanel() {
       ) : (
         <div className="title-list">
           {titles.map((item) => {
-            const active = t >= item.start && t <= item.end;
+            const active = activeTitleSet.has(item.id);
             const isSelected = selectedTitleId === item.id;
             return (
               <div key={item.id} className={`title-card ${isSelected ? "is-selected" : ""} ${active ? "is-live" : ""}`}>
@@ -507,14 +523,14 @@ function TitlePanel() {
                       <button
                         type="button"
                         className="mini-btn"
-                        onClick={() => mutateTitle(item.id, (x) => (x.start = Math.max(0, Math.min(t, x.end - 0.1))), `title-start-${item.id}`)}
+                        onClick={() => mutateTitle(item.id, (x) => (x.start = Math.max(0, Math.min(useEditor.getState().t, x.end - 0.1))), `title-start-${item.id}`)}
                       >
                         起点 = 播放头
                       </button>
                       <button
                         type="button"
                         className="mini-btn"
-                        onClick={() => mutateTitle(item.id, (x) => (x.end = Math.max(x.start + 0.1, Math.min(t, total))), `title-end-${item.id}`)}
+                        onClick={() => mutateTitle(item.id, (x) => (x.end = Math.max(x.start + 0.1, Math.min(useEditor.getState().t, total))), `title-end-${item.id}`)}
                       >
                         终点 = 播放头
                       </button>

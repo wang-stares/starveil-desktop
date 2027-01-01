@@ -200,9 +200,9 @@ fn preview_scale_filter(width: u32, height: u32, fps: f64) -> String {
         let k = (1280.0 / long).min(1.0);
         let tw = (((width as f64 * k).round() as u32).max(2)) & !1;
         let th = (((height as f64 * k).round() as u32).max(2)) & !1;
-        format!("scale={tw}:{th}")
+        format!("scale={tw}:{th}:flags=fast_bilinear")
     } else {
-        "scale='min(1280,iw)':-2".to_string()
+        "scale='min(1280,iw)':-2:flags=fast_bilinear".to_string()
     };
     if fps > 31.0 {
         format!("fps=30,{scale}")
@@ -360,13 +360,13 @@ fn ensure_preview_file(
                 cmd.args(["-map", "0:v:0", "-map", "0:a:0?", "-c", "copy", "-movflags", "+faststart"]);
             }
             PreviewPlan::Transcode | PreviewPlan::Playable => {
-                // 预览代理只用于画面预览：长边限制在 1280 内、高帧率压到 30fps，编码用 ultrafast；
+                // 预览代理只用于画面预览：长边限制在 1280 内、高帧率压到 30fps，双线性快速缩放 + ultrafast；
                 // 导出仍使用原素材，画质不受影响。
                 let vf = preview_scale_filter(meta.width, meta.height, meta.fps);
                 cmd.args([
                     "-map", "0:v:0", "-map", "0:a:0?",
                     "-vf", &vf,
-                    "-c:v", "libx264", "-preset", "ultrafast", "-crf", "22", "-pix_fmt", "yuv420p",
+                    "-c:v", "libx264", "-preset", "ultrafast", "-crf", "24", "-pix_fmt", "yuv420p",
                     // 关键帧密一点，WebView 拖动播放头时不用从很久以前的关键帧重新解码。
                     "-g", "30", "-keyint_min", "30",
                     "-c:a", "aac", "-b:a", "128k",
@@ -1246,11 +1246,11 @@ mod tests {
 
     #[test]
     fn preview_scale_caps_long_side_to_1280_and_even() {
-        assert_eq!(preview_scale_filter(3840, 2160, 60.0), "fps=30,scale=1280:720");
-        assert_eq!(preview_scale_filter(2160, 2880, 60.0), "fps=30,scale=960:1280");
-        assert_eq!(preview_scale_filter(1080, 1920, 30.0), "scale=720:1280");
-        assert_eq!(preview_scale_filter(720, 1280, 30.0), "scale=720:1280");
-        assert_eq!(preview_scale_filter(640, 360, 30.0), "scale=640:360");
+        assert_eq!(preview_scale_filter(3840, 2160, 60.0), "fps=30,scale=1280:720:flags=fast_bilinear");
+        assert_eq!(preview_scale_filter(2160, 2880, 60.0), "fps=30,scale=960:1280:flags=fast_bilinear");
+        assert_eq!(preview_scale_filter(1080, 1920, 30.0), "scale=720:1280:flags=fast_bilinear");
+        assert_eq!(preview_scale_filter(720, 1280, 30.0), "scale=720:1280:flags=fast_bilinear");
+        assert_eq!(preview_scale_filter(640, 360, 30.0), "scale=640:360:flags=fast_bilinear");
     }
 
     #[test]

@@ -72,6 +72,12 @@ export function buildZoomSessions(clicks: ClickEvent[], style: ZoomStyle): ZoomS
   return sessions;
 }
 
+let zoomSessionsCache: {
+  clicks: ClickEvent[];
+  style: ZoomStyle;
+  byAsset: Map<number, ZoomSession[]>;
+} | null = null;
+
 export interface ZoomSample {
   z: number;
   fx: number;
@@ -99,10 +105,19 @@ export function zoomAt(
     return { z: 1 + (peak - 1) * k, fx: 0.5, fy: 0.5 };
   }
   const e = EASING[style.easing] ?? EASING.silky;
-  const sessions = buildZoomSessions(
-    clicks.filter((c) => (c.assetIndex ?? 0) === assetIndex),
-    style
-  );
+  // 预览合成每帧都会调用 zoomAt：按素材缓存分组结果，避免每帧 filter + sort 分配一堆临时对象。
+  // 工程编辑走不可变替换（整个 project 被 structuredClone），所以数组/对象引用变化即可让缓存失效。
+  if (!zoomSessionsCache || zoomSessionsCache.clicks !== clicks || zoomSessionsCache.style !== style) {
+    zoomSessionsCache = { clicks, style, byAsset: new Map() };
+  }
+  let sessions = zoomSessionsCache.byAsset.get(assetIndex);
+  if (!sessions) {
+    sessions = buildZoomSessions(
+      clicks.filter((c) => (c.assetIndex ?? 0) === assetIndex),
+      style
+    );
+    zoomSessionsCache.byAsset.set(assetIndex, sessions);
+  }
   for (const s of sessions) {
     if (t < s.start || t > s.end) continue;
     const zoomIn = smootherstep(s.start, s.start + e.zoomIn, t);

@@ -8,7 +8,7 @@ import { titleAnimState } from "./titles";
 
 export type FrameSource = HTMLVideoElement | HTMLImageElement | HTMLCanvasElement | null;
 
-function sourceSize(src: FrameSource, project: Project) {
+export function sourceSize(src: FrameSource, project: Project) {
   if (src && "videoWidth" in src && src.videoWidth > 0) return { w: src.videoWidth, h: src.videoHeight };
   if (src && "naturalWidth" in src && src.naturalWidth > 0) return { w: src.naturalWidth, h: src.naturalHeight };
   return { w: project.asset.width, h: project.asset.height };
@@ -71,17 +71,17 @@ function drawBackground(
   if (!bgCache || bgCache.key !== key || bgCache.canvas.width !== W || bgCache.canvas.height !== H || imageChanged) {
     const next = ensureOffscreen(bgCache, key, W, H);
     if (!next) {
-      drawBackgroundRaw(ctx, W, H, project, bgImage);
+      paintBackgroundRaw(ctx, W, H, project, bgImage);
       return;
     }
     bgCache = next;
     bgCacheImage = hasBgImage ? (bgImage ?? null) : null;
-    drawBackgroundRaw(next.ctx, W, H, project, bgImage);
+    paintBackgroundRaw(next.ctx, W, H, project, bgImage);
   }
   ctx.drawImage(bgCache.canvas, 0, 0);
 }
 
-function drawBackgroundRaw(
+export function paintBackgroundRaw(
   ctx: CanvasRenderingContext2D,
   W: number,
   H: number,
@@ -268,24 +268,24 @@ function drawFrameShell(ctx: CanvasRenderingContext2D, W: number, H: number, lay
   const b = frameShellBounds(W, H, layout, scene);
   if (!shellCache || shellCache.key !== b.key || shellCache.canvas.width !== b.drawW || shellCache.canvas.height !== b.drawH) {
     if (typeof document === "undefined") {
-      drawFrameShellRaw(ctx, layout, scene);
+      paintFrameShellRaw(ctx, layout, scene);
       return;
     }
     const next = ensureOffscreen(shellCache, b.key, b.drawW, b.drawH);
     if (!next) {
-      drawFrameShellRaw(ctx, layout, scene);
+      paintFrameShellRaw(ctx, layout, scene);
       return;
     }
     shellCache = next;
     next.ctx.save();
     next.ctx.translate(-b.drawX, -b.drawY);
-    drawFrameShellRaw(next.ctx, layout, scene);
+    paintFrameShellRaw(next.ctx, layout, scene);
     next.ctx.restore();
   }
   ctx.drawImage(shellCache.canvas, b.drawX, b.drawY);
 }
 
-function drawFrameShellRaw(ctx: CanvasRenderingContext2D, layout: StageLayout, scene: Project["scene"]) {
+export function paintFrameShellRaw(ctx: CanvasRenderingContext2D, layout: StageLayout, scene: Project["scene"]) {
   if ((scene.shadow ?? 0) > 0) {
     const o = layout.outer;
     ctx.save();
@@ -335,16 +335,16 @@ function getGrainPattern(ctx: CanvasRenderingContext2D): CanvasPattern | null {
   return grainPattern;
 }
 
-interface SpotInfo {
+export interface SpotInfo {
   x: number;
   y: number;
   fade: number;
 }
 
-function activeSpotlight(srcT: number, clicks: Project["clicks"], vis: { x: number; y: number; w: number; h: number }): SpotInfo | null {
+export function activeSpotlight(srcT: number, clicks: Project["clicks"], vis: { x: number; y: number; w: number; h: number }, assetIndex = 0): SpotInfo | null {
   let best: { c: Project["clicks"][number]; dt: number } | null = null;
   for (const c of clicks) {
-    if (!c.enabled) continue;
+    if (!c.enabled || (c.assetIndex ?? 0) !== assetIndex) continue;
     const dt = srcT - c.t;
     if (dt < 0 || dt > 1.2) continue;
     if (!best || c.t > best.c.t) best = { c, dt };
@@ -369,23 +369,37 @@ function drawContentEffects(
   const { x, y, w, h } = layout.content;
   const spot =
     (scene.spotlight ?? 0) > 0.5
-      ? activeSpotlight(srcT, clicks.filter((c) => (c.assetIndex ?? 0) === assetIndex), vis)
+      ? activeSpotlight(srcT, clicks, vis, assetIndex)
       : null;
-  // 暗角：径向渐变压暗四角，边缘比中心更暗
+  // 暗角：按内容区尺寸缓存一张透明暗角图，每帧只 drawImage，避免重复创建径向渐变逐像素计算。
   if ((scene.vignette ?? 0) > 0.5) {
-    const maxA = (scene.vignette / 100) * 0.72;
-    const rMax = 0.5 * Math.hypot(w, h);
-    const cx = x + w / 2;
-    const cy = y + h / 2;
-    const grad = ctx.createRadialGradient(cx, cy, 0, cx, cy, rMax);
-    grad.addColorStop(0, "rgba(0,0,0,0)");
-    grad.addColorStop(0.247, "rgba(0,0,0,0)");
-    grad.addColorStop(0.5, `rgba(0,0,0,${maxA * 0.347})`);
-    grad.addColorStop(0.7, `rgba(0,0,0,${maxA * 0.8})`);
-    grad.addColorStop(0.885, `rgba(0,0,0,${maxA})`);
-    grad.addColorStop(1, `rgba(0,0,0,${maxA})`);
-    ctx.fillStyle = grad;
-    ctx.fillRect(x, y, w, h);
+    const vw = Math.max(2, Math.round(w));
+    const vh = Math.max(2, Math.round(h));
+    const vKey = `${vw}x${vh}|${scene.vignette}`;
+    if (!vignetteCache || vignetteCache.key !== vKey || vignetteCache.canvas.width !== vw || vignetteCache.canvas.height !== vh) {
+      const canvas = vignetteCache?.canvas ?? (typeof document !== "undefined" ? document.createElement("canvas") : null);
+      if (canvas) {
+        if (canvas.width !== vw) canvas.width = vw;
+        if (canvas.height !== vh) canvas.height = vh;
+        const vctx = canvas.getContext("2d");
+        if (vctx) {
+          vctx.clearRect(0, 0, vw, vh);
+          const maxA = (scene.vignette / 100) * 0.72;
+          const rMax = 0.5 * Math.hypot(vw, vh);
+          const grad = vctx.createRadialGradient(vw / 2, vh / 2, 0, vw / 2, vh / 2, rMax);
+          grad.addColorStop(0, "rgba(0,0,0,0)");
+          grad.addColorStop(0.247, "rgba(0,0,0,0)");
+          grad.addColorStop(0.5, `rgba(0,0,0,${maxA * 0.347})`);
+          grad.addColorStop(0.7, `rgba(0,0,0,${maxA * 0.8})`);
+          grad.addColorStop(0.885, `rgba(0,0,0,${maxA})`);
+          grad.addColorStop(1, `rgba(0,0,0,${maxA})`);
+          vctx.fillStyle = grad;
+          vctx.fillRect(0, 0, vw, vh);
+          vignetteCache = { key: vKey, canvas };
+        }
+      }
+    }
+    if (vignetteCache && vignetteCache.key === vKey) ctx.drawImage(vignetteCache.canvas, x, y, w, h);
   }
   if (spot && (scene.spotlight ?? 0) > 0.5) {
     const strength = (scene.spotlight / 100) * 0.68 * spot.fade;
@@ -427,6 +441,7 @@ export interface RenderOptions {
   altSource?: FrameSource;
 }
 
+let vignetteCache: { key: string; canvas: HTMLCanvasElement } | null = null;
 let layerCanvas: HTMLCanvasElement | null = null;
 function getLayerCanvas(W: number, H: number): HTMLCanvasElement | null {
   if (typeof document === "undefined") return null;
@@ -894,6 +909,146 @@ export function drawCaption(
     ctx.globalAlpha = alpha * 0.82;
     ctx.fillStyle = textColor;
     ctx.fillText(text2, cx, by + padY + lineH1 + lineH2 * 0.42, W * 0.88);
+  }
+  ctx.restore();
+}
+
+/* ------------------------------ GPU 预览用绘制辅助 ------------------------------ */
+
+/** 画在画面内容区之上的前景层：细描边 + 手机样机灵动岛 / Home 条（WebGL 合成时作为独立纹理叠在视频之上）。 */
+export function paintFrameFrontLayer(ctx: CanvasRenderingContext2D, W: number, H: number, layout: StageLayout) {
+  const { x, y, w, h } = layout.content;
+  ctx.save();
+  roundRectPath(ctx, x + 0.5, y + 0.5, w - 1, h - 1, layout.radius);
+  ctx.strokeStyle = "rgba(255,255,255,0.10)";
+  ctx.lineWidth = Math.max(1, W * 0.0012);
+  ctx.stroke();
+  ctx.restore();
+  drawFrameFront(ctx, layout);
+}
+
+export interface OverlayRenderOptions {
+  altSource?: FrameSource;
+  selectedCaptionId?: string | null;
+  selectedTitleId?: string | null;
+  hideCaptions?: boolean;
+}
+
+/** 当前时刻是否有需要 2D 叠加层绘制的内容（点击涟漪 / 字幕 / 标题）。 */
+export function hasStageOverlay(project: Project, timelineT: number, selectedTitleId?: string | null): boolean {
+  for (const cap of project.captions) {
+    if (timelineT >= cap.start && timelineT <= cap.end) return true;
+  }
+  for (const title of project.titles ?? []) {
+    if (timelineT < title.start || timelineT > title.end) continue;
+    const anim = titleAnimState(title, timelineT);
+    if (anim && anim.alpha > 0.001) return true;
+  }
+  if (project.scene.showClicks) {
+    const info = timelineHits(project.segments, timelineT);
+    const hits: ClipHits[] = info.transition ? [info.transition.prev, info.transition.next] : info.hits.length ? [info.hits[info.hits.length - 1]] : [];
+    for (const hit of hits) {
+      for (const c of project.clicks) {
+        if (!c.enabled || (c.assetIndex ?? 0) !== hit.assetIndex) continue;
+        const dt = hit.sourceT - c.t;
+        if (dt >= 0 && dt <= 0.72) return true;
+      }
+    }
+  }
+  void selectedTitleId;
+  return false;
+}
+
+function clipRippleGeometry(
+  W: number,
+  H: number,
+  source: FrameSource,
+  project: Project,
+  hit: ClipHits,
+  timelineT: number
+) {
+  const seg = project.segments[hit.index];
+  if (!seg) return null;
+  const src = sourceSize(source, project);
+  const layout = computeLayout(W, H, project.scene, src.w / Math.max(1, src.h));
+  const { x, y, w, h } = layout.content;
+  const sample = zoomAt(
+    hit.sourceT,
+    project.clicks,
+    project.zoom,
+    timelineT,
+    timelineDuration(project),
+    hit.assetIndex ?? seg.assetIndex ?? 0
+  );
+  const vis = visibleRect(sample);
+  const eff = effectiveSourceRect(seg.crop, vis);
+  const cropPxW = Math.max(1, seg.crop.w * src.w);
+  const cropPxH = Math.max(1, seg.crop.h * src.h);
+  const cropAspect = cropPxW / cropPxH;
+  let vw = w;
+  let vh = w / cropAspect;
+  if (vh > h) {
+    vh = h;
+    vw = h * cropAspect;
+  }
+  const vx = x + (w - vw) / 2;
+  const vy = y + (h - vh) / 2;
+  const rotScale = seg.rotation ? rotationCoverScale(seg.rotation, cropAspect) : 1;
+  const anim = animationAt(seg, hit.localOut, W, H);
+  return { layout, seg, eff, vx, vy, vw, vh, rotScale, anim, cx: x + w / 2, cy: y + h / 2 };
+}
+
+/** 只画叠加层（点击涟漪、字幕、独立标题），配合 WebGL 主画面使用；调用方负责决定是否需要重绘。 */
+export function renderStageOverlay(
+  ctx: CanvasRenderingContext2D,
+  W: number,
+  H: number,
+  source: FrameSource,
+  project: Project,
+  timelineT: number,
+  opts: OverlayRenderOptions = {}
+) {
+  ctx.save();
+  ctx.clearRect(0, 0, W, H);
+  const info = timelineHits(project.segments, timelineT);
+  const drawHitRipples = (src: FrameSource, hit: ClipHits, tx: number) => {
+    if (!src) return;
+    const g = clipRippleGeometry(W, H, src, project, hit, timelineT);
+    if (!g) return;
+    ctx.save();
+    ctx.globalAlpha = clamp(g.anim.alpha, 0, 1);
+    ctx.translate(tx, 0);
+    ctx.translate(g.cx + g.anim.dx, g.cy + g.anim.dy);
+    ctx.scale(g.anim.scale, g.anim.scale);
+    ctx.translate(-g.cx, -g.cy);
+    drawRipples(ctx, g.layout, project, hit, g.eff, g.vx, g.vy, g.vw, g.vh, g.seg.rotation, g.rotScale);
+    ctx.restore();
+  };
+  if (info.transition && opts.altSource) {
+    const tr = info.transition;
+    const p = clamp(tr.progress, 0, 1);
+    const push = tr.type === "push-left" || tr.type === "push-right";
+    const dir = tr.type === "push-left" ? 1 : -1;
+    const txPrev = push ? -dir * p * W : 0;
+    const txNext = push ? dir * (1 - p) * W : 0;
+    drawHitRipples(opts.altSource, tr.prev, txPrev);
+    drawHitRipples(source, tr.next, txNext);
+  } else if (info.hits.length) {
+    drawHitRipples(source, info.hits[info.hits.length - 1], 0);
+  }
+
+  if (!opts.hideCaptions) {
+    for (const cap of project.captions) {
+      if (timelineT < cap.start || timelineT > cap.end) continue;
+      const enter = smoothstep(cap.start, cap.start + 0.18, timelineT);
+      const exit = 1 - smoothstep(cap.end - 0.16, cap.end, timelineT);
+      const alpha = clamp(enter * exit, 0, 1);
+      if (alpha <= 0.001) continue;
+      drawCaption(ctx, W, H, cap.text, cap.text2, alpha, (1 - enter) * H * 0.012, project.scene);
+    }
+  }
+  for (const title of project.titles ?? []) {
+    drawTitleLayer(ctx, W, H, title, timelineT, opts.selectedTitleId === title.id);
   }
   ctx.restore();
 }

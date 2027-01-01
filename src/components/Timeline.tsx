@@ -751,7 +751,6 @@ function OverviewHead({ total }: { total: number }) {
 }
 
 function MotionBar({ project, session, pps }: { project: Project; session: ReturnType<typeof buildZoomSessions>[number]; pps: number }) {
-  const t = useEditor((s) => s.t);
   const selectedZoomId = useEditor((s) => s.selectedZoomId);
   const geom = useMemo(() => {
     const assets = projectAssets(project);
@@ -764,8 +763,9 @@ function MotionBar({ project, session, pps }: { project: Project; session: Retur
     const endTl = endTlRaw === null ? Math.min(total, startTl + (session.end - session.start)) : endTlRaw;
     return { startTl, endTl, left: startTl * pps, w: Math.max(26, (endTl - startTl) * pps) };
   }, [project, session, pps]);
+  // 只订阅“当前是否落入这个运镜段”的布尔值，播放时所有运镜条不必跟着播放头每帧重渲染。
+  const active = useEditor((s) => !!geom && s.t >= geom.startTl && s.t <= geom.endTl);
   if (!geom) return null;
-  const active = t >= geom.startTl && t <= geom.endTl;
   return (
     <button
       type="button"

@@ -2896,6 +2896,16 @@ input[type="range"].slider:hover::-webkit-slider-thumb {
   inset: 0;
   border-radius: 15px;
 }
+.stage-overlay {
+  display: block;
+  position: absolute;
+  inset: 0;
+  border-radius: 15px;
+  pointer-events: none;
+}
+.stage-shadow.is-picking {
+  cursor: crosshair;
+}
 .stage-badges {
   position: absolute;
   left: 26px;

@@ -5,11 +5,11 @@
 ```
 ┌──────────────────────────── 前端 React + TypeScript ────────────────────────────┐
 │  HomeView      RecordView        EditorView                                    │
-│  项目列表       来源/参数/倒计时     LeftPanel · Monitor(Canvas) · Timeline     │
+│  项目列表       来源/参数/倒计时     LeftPanel · Monitor(WebGL2) · Timeline    │
 │                                   Inspector · ExportDialog                     │
 │         Zustand store: app / editor(撤销重做) / media                          │
-│         lib: scene compose zoom srt edit presets color thumbs version …        │
-│         lib/__tests__: vitest 单测（60 项）                                      │
+│         lib: scene compose composeGl zoom srt edit presets color thumbs …      │
+│         lib/__tests__: vitest 单测（131 项）                                     │
 └───────────────────────────────┬─────────────────────────────────────────────────┘
                    invoke / event │ tauri.ts（同时提供浏览器演示模式）
 ┌───────────────────────────────┴─────────────────────────────────────────────────┐
@@ -27,8 +27,8 @@
 **设计原则**
 
 1. **原始素材与成片分离**：录制只保存一份 H.264 原始画面（`video.mp4`）和一份 `project.json`；运镜、场景、字幕都是「非破坏性」参数，仅在预览和导出时合成。
-2. **同一套几何，两处实现**：前端 `scene.ts / zoom.ts / compose.ts` 负责实时预览，Rust `exporter.rs` 负责离线导出，公式逐项对齐（见 §5）。
-3. **预览即真相**：首页 Hero 与剪辑台预览都用 `<video>` 取当前时间帧，在 Canvas 上用同一套 `renderStage` 实时合成，所见即所得。
+2. **同一套几何，两处实现**：前端 `scene.ts / zoom.ts / compose.ts / composeGl.ts` 负责实时预览，Rust `exporter.rs` 负责离线导出，公式逐项对齐（见 §5）。
+3. **预览即真相**：首页 Hero 与剪辑台预览都用 `<video>` 取当前时间帧，在 Canvas 上用同一套 `renderStage` 实时合成，所见即所得。v0.18.8 起剪辑台大屏默认由 WebGL2 合成器（`composeGl.ts`）在 GPU 上画画面与外框，文字 / 涟漪叠在独立 2D 画布上；不支持 WebGL2 时回退 Canvas 2D `renderStage`。
 4. **预览播放不按墙钟强推**（v0.10.3）：预览时间线由主视频真实 `currentTime` 反推，seek 单飞且只保留最新目标；下一片段提前预载到备用轨，切镜换轨、转场双轨淡化，视频缓冲时时间线原地等待并保留上一帧，绝不把舞台刷成「等待画面」。
 
 ## 2. 录制管线
@@ -225,7 +225,7 @@ export_project(options)
 
 | 位置 | 内容 | 数量 |
 | --- | --- | --- |
-| `src/lib/__tests__/*.test.ts`（Vitest） | `color`（HEX/HSV 往返、亮度）、`edit`（修剪/扩回/删区间/移动字幕的涟漪语义）、`zoom`（会话、连续模式 panBoost）、`srt`（解析/序列化往返）、`format`（毫秒取整、`safeFileName`）、`presets`（校验、重名序号、容量上限）、`scene`（画布基准表、布局）、`fps`（15–240 夹取、素材帧率取默认、120 / 165 / 185 / 240 常用预设）、`update`（字节/速度格式化、发布说明清理、进度百分比）、`preview`（预览引擎 seek 单飞 / 缓冲等待 / 切镜 / 转场 / 变速 / 播放拒绝 / 片尾 / 时间线签名）、`titles`（预设 / 限幅 / 动画 / 时间线联动）、`version`（开发阶段 0.x 版本约束） | 随 `npm test`（全套前端单测） |
+| `src/lib/__tests__/*.test.ts`（Vitest） | `color`（HEX/HSV 往返、亮度）、`edit`（修剪/扩回/删区间/移动字幕的涟漪语义）、`zoom`（会话、连续模式 panBoost）、`srt`（解析/序列化往返）、`format`（毫秒取整、`safeFileName`）、`presets`（校验/重名序号/容量上限）、`scene`（画布基准表、布局）、`fps`（15–240 夹取、素材帧率取默认、120 / 165 / 185 / 240 常用预设）、`update`（字节/速度格式化、发布说明清理、进度百分比）、`preview`（预览引擎 seek 单飞 / 缓冲等待 / 切镜 / 转场 / 变速 / 播放拒绝 / 片尾 / 时间线签名）、`titles`（预设 / 限幅 / 动画 / 时间线联动）、`composeGl`（WebGL 调色矩阵顺序、叠加层活跃判断）、`version`（开发阶段 0.x 版本约束） | 19 个文件 / 131 项，随 `npm test` |
 | `src-tauri/src/exporter.rs` `#[cfg(test)]` | `zoom_at`（恒等/单次/连续 boost）、`visible_rect`、`canvas_size` 基准表、`compute_layout`、`hex_rgb`、`build_audio_filter`（含 `apad`）、`timeline_offsets`（剪片头/多段）、段帧数取整、导出帧率夹取 15–240、高帧率 x264 预设选择、`updater`（SemVer 比较与 1.0.0 上限、Release JSON / Releases 列表解析与 1.x/预发布过滤、下载源 URL 白名单、SHA-256 digest 解析、安装包名校验、防缓存接口地址） | 随 `cargo test --lib` |
 | `src-tauri/src/ffmpeg.rs` `#[cfg(test)]` | 探测输出解析（普通 / NTSC 分数帧率 / 无音频 / 错误与 NaN 时长 / 帧率范围校验）、编码与像素格式解析、WebView 预览兼容方案（可直放 / 重封装 / 转码） | 随 `cargo test --lib` |
 
@@ -295,3 +295,14 @@ GitHub Actions `.github/workflows/build.yml` 在 `windows-latest` 上依次执�
 - **预览按需代理**：`ensure_project_preview` 与 `ensure_asset_preview` 共用 `ensure_preview_file`；主素材缓存 `preview.mp4`，追加素材缓存 `preview_2.mp4`、`preview_3.mp4`…，各自带 v2 缓存标记。`preview_source_is_light` 判定为轻量兼容的素材直接播放原文件；重视频（长边 >1920、>31fps 或码率 >16Mbps）与不兼容编码才生成一次轻量代理。`projectVideoUrl(assetIndex > 0)` 会先调用 `ensure_asset_preview`。
 - **导出多画幅支持**：`Composer` 改为持有每条素材各自的 `bases: Vec<(Layout, Vec<u8>)>`（背景 + 阴影 + 样机背框）与 `asset_sizes`；`render_clip` 按片段 `asset_index` 选择对应布局与底图。`SegmentFeed` 记录所属素材的 `fps` 与原始像素尺寸，`ensure_started` 按该素材帧率计算起点索引，`Decoder` 直接输出素材原生尺寸的 rgb24 帧，不再假设所有素材等于主素材。`build_audio_filter_multi` 的每路原声统一经 `aresample=48000,aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo` 再混合。
 - **预览拾取焦点**：`Monitor.pickFocus` 按当前命中素材的宽高计算布局，适配不同画幅素材混排。
+
+
+## 21. 预览 GPU 合成与按帧重绘（v0.18.8）
+
+- **分工**：剪辑台大屏由两层画布组成：底层 `StageGlRenderer`（`src/lib/composeGl.ts`）用 WebGL2 绘制背景、样机外框阴影、视频画面与转场；上层 `.stage-overlay` 2D 画布只画点击涟漪、字幕与独立标题。`hasStageOverlay()` 判断当前时刻是否有叠加内容：没有就跳过整层（变空时清一次），避免每帧清空一张全尺寸透明画布。
+- **GPU 层缓存**：背景渐变 / 自定义背景图、样机背框阴影、前景描边与手机灵动岛按场景与布局签名缓存为纹理（外框最多保留 6 组，转场两种画幅不反复重建）；视频帧按 `src/currentSrc + currentTime + 尺寸` 去重上传，同一帧在暂停编辑时不会重复 `texImage2D`。`<video>` 与自定义背景图都显式设置 `crossOrigin="anonymous"`，Tauri 资产协议会返回与窗口同源的 `Access-Control-Allow-Origin`，避免纹理上传触发跨源污染。
+- **着色器合成**：圆角内容框用有向距离场（SDF）裁剪并做 1px 抗锯齿；缩放 / 裁剪 / 镜像 / 旋转 / 入场出场动画换算成视频四角坐标，转场沿用文字层的叠化（前段不透明 + 后段按 `progress` 叠上）、闪黑 / 闪白、左右推位移。调色矩阵在 CPU 端按 CSS filter 顺序 brightness → contrast → saturate → hue-rotate 组合为仿射变换（`colorMatrixForScene`），传入片元着色器；暗角与聚光用与 Canvas 2D 相同的分段径向透明度公式，胶片颗粒采样 128px 噪声纹理做 overlay 混合，按 `floor(sourceT*1000) % 128` 平移。
+- **按新帧重绘**：`Monitor` 给两路隐藏 `<video>` 注册 `requestVideoFrameCallback`，回调累计帧序号。播放中合成 key 只包含 `revision / 主备轨角色 / 是否转场 / 当前活跃轨帧序号 / 选中项 / 画布尺寸`，因此每个视频帧只合成一次；暂停时用 `revision + t + currentTime + readyState` 组成的 key 精确控制拖动与编辑重绘。`PreviewEngine` 的 `onTime` 只写 `editor.t`，不再递增 `revision`；时间码、播放头、进度条等仍由原 rAF 时钟驱动。WebView 不支持 `requestVideoFrameCallback` 时自动退回基于 `currentTime` 的逐帧 key。
+- **分辨率预算**：`Monitor` 合成画布尺寸 = 舞台 CSS 尺寸 × `min(devicePixelRatio, 1.25)`，再按最长边 ≤1280 等比缩小；导出仍走原素材与导出分辨率，不受预览缩放影响。
+- **回退与降级**：WebGL2 上下文创建失败、着色器编译失败或运行中 `texImage2D` / 渲染抛错时，`Monitor` 把画布元素换 key 重挂为 2D 画布并改用 `renderStage`（回退路径的暗角也按内容区尺寸缓存成离屏图）；WebGL 触发 `webglcontextlost` 同样切到 2D 回退。旋转 / 转场 / 裁切等几何公式与 `compose.ts`、`exporter.rs` 保持同一套。
+- **其他热路径**：`zoomAt` 按 `(clicks, zoom)` 引用缓存每个素材的运镜会话，播放中不再每帧 `filter + sort`；`LeftPanel` 的字幕与标题列表改订阅“当前活跃 id 串”，`Timeline` 运镜条改布尔订阅；`commands.rs` 预览代理转码缩放加 `flags=fast_bilinear`、`-crf 24`（导出画质不受影响）。
