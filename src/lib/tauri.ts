@@ -233,7 +233,16 @@ export const api = {
     }
     if (assetIndex > 0) {
       const asset = projectAssets(project)[assetIndex] ?? project.asset;
-      return api.projectPreviewUrl(project.id, asset.file);
+      // 追加素材不再整段转码：这里只为它准备可直接预览的文件（轻量兼容素材用原文件，过重或不兼容的才生成一次轻量代理）
+      try {
+        const prep = await invoke<{ file: string; transcoded: boolean }>("ensure_asset_preview", {
+          projectId: project.id,
+          assetIndex,
+        });
+        return api.projectPreviewUrl(project.id, prep.file);
+      } catch {
+        return api.projectPreviewUrl(project.id, asset.file);
+      }
     }
     // 优先用已生成的兼容预览文件（preview.mp4），它比原始素材更适合 WebView 解码与拖动。
     let file = project.asset.file;
@@ -268,6 +277,15 @@ export const api = {
       return { file: DEMO_PROJECT.asset.file, transcoded: false };
     }
     return invoke<{ file: string; transcoded: boolean }>("ensure_project_preview", { projectId });
+  },
+
+  /** 确保工程内指定素材有可直接预览的文件（追加素材各自缓存轻量代理）。 */
+  async ensureAssetPreview(projectId: string, assetIndex: number): Promise<{ file: string; transcoded: boolean }> {
+    if (!IS_TAURI) {
+      const p = DEMO_PROJECT;
+      return { file: p.assets?.[assetIndex]?.file ?? p.asset.file, transcoded: false };
+    }
+    return invoke<{ file: string; transcoded: boolean }>("ensure_asset_preview", { projectId, assetIndex });
   },
 
   /** 工程文件夹里 project.json 的绝对路径；浏览器演示模式返回 null。 */

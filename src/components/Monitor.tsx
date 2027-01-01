@@ -526,7 +526,10 @@ export function Monitor() {
       toast("当前播放头不在任何画面片段上", "warn");
       return;
     }
-    const srcAspect = p.asset.width / Math.max(1, p.asset.height);
+    const hitAsset = hit.assetIndex ?? p.segments[hit.index]?.assetIndex ?? 0;
+    // 多素材可能画幅不同：拾取焦点要按当前命中素材的画幅算布局，而不是主素材
+    const hitMeta = projectAssets(p)[hitAsset] ?? p.asset;
+    const srcAspect = hitMeta.width / Math.max(1, hitMeta.height);
     const layout = computeLayout(rect.width, rect.height, p.scene, srcAspect);
     const content = layout.content;
     const nx = (u * rect.width - content.x) / Math.max(1, content.w);
@@ -535,7 +538,6 @@ export function Monitor() {
       toast("请点在画面内容区域内，圆角外的留白不算", "info");
       return;
     }
-    const hitAsset = hit.assetIndex ?? p.segments[hit.index]?.assetIndex ?? 0;
     const sample = zoomAt(hit.sourceT, p.clicks, p.zoom, st.t, timelineDuration(p), hitAsset);
     const vis = visibleRect(sample);
     const sx = clamp(vis.x + nx * vis.w, 0, 1);

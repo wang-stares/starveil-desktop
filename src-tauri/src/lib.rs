@@ -64,6 +64,7 @@ pub fn run() {
             commands::delete_project,
             commands::preview_file,
             commands::ensure_project_preview,
+            commands::ensure_asset_preview,
             commands::import_video,
             commands::add_video_asset,
             commands::inspect_import_videos,

@@ -103,7 +103,8 @@ WGC (windows-capture 2.0.1, 自由线程)
 | `save_project` | `{ project }` | `()` |
 | `delete_project` | `{ id }` | `()` |
 | `import_video` | `{ srcPath }` | `Project`（复制到工程目录并探测元数据） |
-| `add_video_asset` | `{ projectId, srcPath }` | `Asset`（追加素材：转码统一到工程画幅与帧率，存为 `source_N.mp4`，不改 `project.json`，由前端追加并保存） |
+| `add_video_asset` | `{ projectId, srcPath }` | `Asset`（追加素材：原始文件直接收进工程，同盘硬链接优先、否则跨盘复制，存为 `source_N.<原扩展名>`，不改 `project.json`，由前端追加并保存） |
+| `ensure_asset_preview` | `{ projectId, assetIndex }` | `PreviewPrep`（确保追加素材有可预览文件：轻量兼容原文件直接播，否则生成 `preview_2.mp4`… 轻量代理并缓存） |
 | `inspect_import_videos` | `{ paths }` | `ImportVideoCandidate[]`（探测待导入视频的元数据，用 FFmpeg 抽帧生成封面缓存并暂放行本地预览） |
 | `asset_poster` | `{ projectId, assetIndex }` | `string`（工程素材的 FFmpeg 封面缓存路径，供素材列表在 WebView 无法解码时兜底显示） |
 | `asset_thumbs` | `{ projectId, assetIndex, count? }` | `string[]`（工程素材的 12 张时间线胶片条缓存路径，最多 4 路并发抽帧） |
@@ -286,3 +287,11 @@ GitHub Actions `.github/workflows/build.yml` 在 `windows-latest` 上依次执�
 - **后台 FFmpeg 让路**：`Monitor` 仅在 `phase === "ready"` 后延迟 450ms 再依次生成封面与胶片条；每次抽帧前调用 `waitIdle()`，播放中暂停等待。`asset_thumbs` 使用 `AppState.thumbs_epoch` 取消代次，`cancel_asset_thumbs` 在开始播放时自增代次，worker 在每帧前比较代次并提前收手；被取消且未产出时返回空数组，暂停后前端重试补齐。单帧 `asset_poster` 在播放开始后由前端等待空闲再发。
 - **主轨就绪才撤遮罩**：`<video>` 的 `loadeddata` 只触发重绘，不再直接把 `phase` 置为 `ready`；由 RAF 合成循环在领衔片段 `readyState >= 2 && videoWidth > 0` 时置为 `ready`，避免备用轨先加载导致黑屏闪烁。`preview.ts` 的 `PRIME_AHEAD` 从 1.4 秒提前到 4.0 秒，为多素材切换预留预载时间。
 - **兼容预览缓存 v2**：`commands.rs` 在工程目录写入 `preview.meta.json` 标记（`PREVIEW_CACHE_VERSION = 2`，记录素材路径 / 大小 / 修改时间 / 输出文件签名）。`ensure_project_preview` 先查标记；未命中时若存在旧代理，先探测：H.264、长边 ≤1920、帧率 ≤31、时长覆盖源 92% 以上则直接沿用并补写标记，否则把旧代理当作转码输入（省去重新解码 HEVC 源）再按 `preview_scale_filter` 输出长边 ≤1280、宽高偶数、高于 31fps 时先 `fps=30` 的代理。可直接播放的 MP4 / M4V 如果 `mp4_is_faststart` 判定 `moov` 在 `mdat` 之后，则用 `-c copy -movflags +faststart` 无损重封装一次 `preview.mp4` 并缓存；本身兼容且 faststart 的素材继续直接用原文件，不生成代理。
+
+## 20. 导入提速与多画幅素材（v0.18.7）
+
+- **导入不转码**：`add_video_asset` 不再对追加视频做整段 H.264 转码对齐；`copy_into_project` 优先 `std::fs::hard_link`（同盘瞬间完成、删除工程不影响原文件），失败时退回 `std::fs::copy`。`place_and_probe` 并行执行复制与 FFmpeg 探测，`import_video` 与 `add_video_asset` 共用。
+- **导入预览并发**：`inspect_import_videos` 先统一放行本地播放权限，再用 4 个 worker 并发执行 `inspect_one_import_video`（探测 + 封面抽取），结果按原选择顺序写回。
+- **预览按需代理**：`ensure_project_preview` 与 `ensure_asset_preview` 共用 `ensure_preview_file`；主素材缓存 `preview.mp4`，追加素材缓存 `preview_2.mp4`、`preview_3.mp4`…，各自带 v2 缓存标记。`preview_source_is_light` 判定为轻量兼容的素材直接播放原文件；重视频（长边 >1920、>31fps 或码率 >16Mbps）与不兼容编码才生成一次轻量代理。`projectVideoUrl(assetIndex > 0)` 会先调用 `ensure_asset_preview`。
+- **导出多画幅支持**：`Composer` 改为持有每条素材各自的 `bases: Vec<(Layout, Vec<u8>)>`（背景 + 阴影 + 样机背框）与 `asset_sizes`；`render_clip` 按片段 `asset_index` 选择对应布局与底图。`SegmentFeed` 记录所属素材的 `fps` 与原始像素尺寸，`ensure_started` 按该素材帧率计算起点索引，`Decoder` 直接输出素材原生尺寸的 rgb24 帧，不再假设所有素材等于主素材。`build_audio_filter_multi` 的每路原声统一经 `aresample=48000,aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo` 再混合。
+- **预览拾取焦点**：`Monitor.pickFocus` 按当前命中素材的宽高计算布局，适配不同画幅素材混排。

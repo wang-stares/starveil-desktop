@@ -286,48 +286,36 @@ fn preview_source_is_light(meta: &VideoMeta, file_bytes: u64) -> bool {
     true
 }
 
-/// 确保工程有一个 WebView 能顺畅解码、拖动时间线的预览文件。
-/// 原素材保持不变，导出仍然使用原素材；只有编码 / 容器不适合 WebView 时才在工程目录生成 preview.mp4。
-#[tauri::command]
-pub async fn ensure_project_preview(app: AppHandle, project_id: String) -> Result<PreviewPrep, String> {
-    if !valid_id(&project_id) {
-        return Err("工程 ID 不合法".into());
-    }
-    tauri::async_runtime::spawn_blocking(move || {
-        let dir = projects_root(&app)?.join(&project_id);
-        if !dir.is_dir() {
-            return Err("工程不存在".into());
-        }
-        let project = read_project(&dir)?;
-        if project.asset.file == "preview.mp4" {
-            return Ok(PreviewPrep { file: "preview.mp4".into(), transcoded: false });
-        }
-        let src = dir.join(&project.asset.file);
-        if !src.is_file() {
-            return Err("工程视频文件丢失，无法载入预览".into());
-        }
-        let preview_name = "preview.mp4";
-        let out = dir.join(preview_name);
-        let ffmpeg = ffmpeg_or_err(&app)?;
-        if preview_cache_valid(&dir, &src, preview_name) {
+/// 为单个素材准备可直接交给 WebView 的预览文件：
+/// 编码兼容且轻量的 MP4 直接播原文件；moov 在末尾的无损重封装；不兼容或过重的生成轻量代理。
+/// 原素材保持不变，导出仍然使用原素材；preview_name 为每条素材各自的缓存文件。
+fn ensure_preview_file(
+    dir: &Path,
+    src: &Path,
+    preview_name: &str,
+    raw_file_name: &str,
+    ffmpeg: &Path,
+) -> Result<PreviewPrep, String> {
+    let out = dir.join(preview_name);
+    if preview_cache_valid(dir, src, preview_name) {
             return Ok(PreviewPrep { file: preview_name.into(), transcoded: false });
         }
-        let meta = probe_video(&ffmpeg, &src)?;
+        let meta = probe_video(ffmpeg, src)?;
         let ext = src.extension().and_then(|e| e.to_str()).unwrap_or("").to_lowercase();
         let plan = preview_plan(&ext, &meta);
-        let file_bytes = std::fs::metadata(&src).map(|m| m.len()).unwrap_or(0);
+        let file_bytes = std::fs::metadata(src).map(|m| m.len()).unwrap_or(0);
         let light = preview_source_is_light(&meta, file_bytes);
         // 可直接播放的轻量 MP4 如果 moov 在文件末尾，首次起播和拖动都要等文件读尾再回头；
         // 无损重封装一次到 faststart 的 preview.mp4（不重编码，很快），之后直接复用缓存。
         let fix_faststart = plan == PreviewPlan::Playable
             && light
             && matches!(ext.as_str(), "mp4" | "m4v")
-            && mp4_is_faststart(&src) == Some(false);
+            && mp4_is_faststart(src) == Some(false);
         if plan == PreviewPlan::Playable && light && !fix_faststart {
             // 原始素材本身兼容且轻量：不生成代理；清掉旧版本遗留的预览，避免继续读旧代理
             let _ = std::fs::remove_file(&out);
-            let _ = std::fs::remove_file(preview_marker_path(&dir, preview_name));
-            return Ok(PreviewPrep { file: project.asset.file, transcoded: false });
+            let _ = std::fs::remove_file(preview_marker_path(dir, preview_name));
+            return Ok(PreviewPrep { file: raw_file_name.to_string(), transcoded: false });
         }
         // 4K / 高帧率 / 超高码率的 MP4 即使编码兼容，WebView2 长时间预览也容易解码跟不上而卡住；
         // 这类“兼容但太重”的素材不直接播原文件，直接生成 720p / 30 的轻量代理。
@@ -343,16 +331,16 @@ pub async fn ensure_project_preview(app: AppHandle, project_id: String) -> Resul
 
         // 已有旧版本预览时：如果它已经是 1080p 以内、30fps 的 H.264，直接沿用并补缓存标记；
         // 否则优先拿旧预览当转码输入，避免重新解码原始高码率 / 特殊编码素材。
-        let mut input = src.clone();
+        let mut input = src.to_path_buf();
         if std::fs::metadata(&out).map(|m| m.is_file() && m.len() > 1024).unwrap_or(false) {
-            if let Ok(pm) = probe_video(&ffmpeg, &out) {
+            if let Ok(pm) = probe_video(ffmpeg, &out) {
                 let covers = pm.duration <= 0.0 || pm.duration >= meta.duration * 0.92;
                 if pm.video_codec == "h264"
                     && pm.width.max(pm.height) <= 1920
                     && pm.fps <= 31.0
                     && covers
                 {
-                    write_preview_marker(&dir, &src, preview_name);
+                    write_preview_marker(dir, src, preview_name);
                     return Ok(PreviewPrep { file: preview_name.into(), transcoded: false });
                 }
                 if covers && pm.width > 0 && pm.height > 0 {
@@ -363,9 +351,9 @@ pub async fn ensure_project_preview(app: AppHandle, project_id: String) -> Resul
             }
         }
 
-        let tmp = dir.join("preview.tmp.mp4");
+        let tmp = dir.join(format!("{preview_name}.tmp.mp4"));
         let _ = std::fs::remove_file(&tmp);
-        let mut cmd = command(&ffmpeg);
+        let mut cmd = command(ffmpeg);
         cmd.args(["-y", "-hide_banner", "-loglevel", "error", "-i"]).arg(&input);
         match effective_plan {
             PreviewPlan::Remux => {
@@ -407,11 +395,81 @@ pub async fn ensure_project_preview(app: AppHandle, project_id: String) -> Resul
             let _ = std::fs::remove_file(&tmp);
             format!("保存兼容预览失败: {e}")
         })?;
-        write_preview_marker(&dir, &src, preview_name);
+        write_preview_marker(dir, src, preview_name);
         Ok(PreviewPrep { file: preview_name.into(), transcoded: true })
+}
+
+
+
+/// 确保工程主素材有一个 WebView 能顺畅解码、拖动时间线的预览文件。
+#[tauri::command]
+pub async fn ensure_project_preview(app: AppHandle, project_id: String) -> Result<PreviewPrep, String> {
+    if !valid_id(&project_id) {
+        return Err("工程 ID 不合法".into());
+    }
+    tauri::async_runtime::spawn_blocking(move || {
+        let dir = projects_root(&app)?.join(&project_id);
+        if !dir.is_dir() {
+            return Err("工程不存在".into());
+        }
+        let project = read_project(&dir)?;
+        if project.asset.file == "preview.mp4" {
+            return Ok(PreviewPrep { file: "preview.mp4".into(), transcoded: false });
+        }
+        let src = dir.join(&project.asset.file);
+        if !src.is_file() {
+            return Err("工程视频文件丢失，无法载入预览".into());
+        }
+        let ffmpeg = ffmpeg_or_err(&app)?;
+        ensure_preview_file(&dir, &src, "preview.mp4", &project.asset.file, &ffmpeg)
     })
     .await
     .map_err(|e| format!("准备预览失败: {e}"))?
+}
+
+/// 主素材沿用 preview.mp4；追加素材按顺序用 preview_2.mp4、preview_3.mp4… 各自缓存。
+fn asset_preview_name(asset_index: usize) -> String {
+    if asset_index == 0 {
+        "preview.mp4".to_string()
+    } else {
+        format!("preview_{}.mp4", asset_index + 1)
+    }
+}
+
+/// 确保工程内指定素材（含后续追加的素材）有可直接预览的文件。
+/// 主素材仍使用 preview.mp4；追加素材使用 preview_2.mp4、preview_3.mp4… 各自缓存。
+#[tauri::command]
+pub async fn ensure_asset_preview(
+    app: AppHandle,
+    project_id: String,
+    asset_index: usize,
+) -> Result<PreviewPrep, String> {
+    if !valid_id(&project_id) {
+        return Err("工程 ID 不合法".into());
+    }
+    tauri::async_runtime::spawn_blocking(move || {
+        let dir = projects_root(&app)?.join(&project_id);
+        if !dir.is_dir() {
+            return Err("工程不存在".into());
+        }
+        let project = read_project(&dir)?;
+        let assets = project.asset_list();
+        let Some(asset) = assets.get(asset_index).cloned() else {
+            return Err("素材不存在".into());
+        };
+        let preview_name = asset_preview_name(asset_index);
+        if asset.file == preview_name {
+            return Ok(PreviewPrep { file: preview_name, transcoded: false });
+        }
+        let src = dir.join(&asset.file);
+        if !src.is_file() {
+            return Err(format!("第 {} 条素材文件丢失，无法载入预览", asset_index + 1));
+        }
+        let ffmpeg = ffmpeg_or_err(&app)?;
+        ensure_preview_file(&dir, &src, &preview_name, &asset.file, &ffmpeg)
+    })
+    .await
+    .map_err(|e| format!("准备素材预览失败: {e}"))?
 }
 
 /* ============================ 视频预览封面 ============================ */
@@ -532,67 +590,98 @@ fn strip_offsets(duration: f64, count: usize) -> Vec<f64> {
 }
 
 /// 读取待导入视频的时长、分辨率与封面，供选择弹窗预览；同时临时放行这些文件的本地播放。
+/// 多个文件并发探测与抽封面（最多 4 路），多选导入时预览弹窗更快出结果。
 #[tauri::command]
 pub async fn inspect_import_videos(app: AppHandle, paths: Vec<String>) -> Result<Vec<ImportVideoCandidate>, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let ffmpeg = ffmpeg_or_err(&app)?;
         let cache = previews_root(&app)?;
-        let mut out = Vec::with_capacity(paths.len());
-        for raw in paths {
-            let src = PathBuf::from(&raw);
-            let name = src
-                .file_name()
-                .and_then(|s| s.to_str())
-                .map(|s| s.to_string())
-                .unwrap_or_else(|| "未知视频".into());
-            let fail = |message: String| ImportVideoCandidate {
-                path: raw.clone(),
-                name: name.clone(),
-                width: 0,
-                height: 0,
-                duration: 0.0,
-                fps: 0.0,
-                has_audio: false,
-                thumb_path: None,
-                error: Some(message),
-            };
-            if !src.is_file() {
-                out.push(fail("找不到这个视频文件".into()));
-                continue;
+        for raw in &paths {
+            let src = PathBuf::from(raw);
+            if src.is_file() {
+                let _ = app.asset_protocol_scope().allow_file(&src);
             }
-            let meta = match probe_video(&ffmpeg, &src) {
-                Ok(m) if m.width > 0 && m.height > 0 && m.duration > 0.01 => m,
-                Ok(_) => {
-                    out.push(fail("无法识别该文件的视频画面".into()));
-                    continue;
-                }
-                Err(e) => {
-                    out.push(fail(format!("无法读取视频信息：{e}")));
-                    continue;
-                }
-            };
-            let _ = app.asset_protocol_scope().allow_file(&src);
-            let out_path = cache.join(format!("import-{}.jpg", preview_key(&src)));
-            let thumb_path = match extract_video_thumb(&ffmpeg, &src, &out_path, meta.duration) {
-                Ok(()) => Some(out_path.to_string_lossy().to_string()),
-                Err(_) => None,
-            };
-            out.push(ImportVideoCandidate {
-                path: raw,
-                name,
-                width: meta.width,
-                height: meta.height,
-                duration: (meta.duration * 1000.0).round() / 1000.0,
-                fps: if meta.fps > 0.5 { (meta.fps * 100.0).round() / 100.0 } else { 30.0 },
-                has_audio: meta.has_audio,
-                thumb_path,
-                error: None,
-            });
         }
-        Ok(out)
+        let slots: Vec<std::sync::Mutex<Option<ImportVideoCandidate>>> =
+            (0..paths.len()).map(|_| std::sync::Mutex::new(None)).collect();
+        let queue = std::sync::Mutex::new(paths.into_iter().enumerate().collect::<std::collections::VecDeque<_>>());
+        let workers = 4usize.min(slots.len()).max(1);
+        std::thread::scope(|scope| {
+            for _ in 0..workers {
+                scope.spawn(|| loop {
+                    let job = { queue.lock().ok().and_then(|mut q| q.pop_front()) };
+                    let Some((idx, raw)) = job else { break };
+                    let cand = inspect_one_import_video(&ffmpeg, &cache, &raw);
+                    if let Ok(mut slot) = slots[idx].lock() {
+                        *slot = Some(cand);
+                    }
+                });
+            }
+        });
+        Ok(slots
+            .into_iter()
+            .enumerate()
+            .map(|(i, slot)| {
+                slot.into_inner().ok().flatten().unwrap_or_else(|| ImportVideoCandidate {
+                    path: String::new(),
+                    name: format!("视频 {}", i + 1),
+                    width: 0,
+                    height: 0,
+                    duration: 0.0,
+                    fps: 0.0,
+                    has_audio: false,
+                    thumb_path: None,
+                    error: Some("读取视频预览失败".into()),
+                })
+            })
+            .collect())
     })
     .await
     .map_err(|e| format!("读取导入视频预览失败: {e}"))?
+}
+
+fn inspect_one_import_video(ffmpeg: &Path, cache: &Path, raw: &str) -> ImportVideoCandidate {
+    let src = PathBuf::from(raw);
+    let name = src
+        .file_name()
+        .and_then(|s| s.to_str())
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| "未知视频".into());
+    let fail = |message: String| ImportVideoCandidate {
+        path: raw.to_string(),
+        name: name.clone(),
+        width: 0,
+        height: 0,
+        duration: 0.0,
+        fps: 0.0,
+        has_audio: false,
+        thumb_path: None,
+        error: Some(message),
+    };
+    if !src.is_file() {
+        return fail("找不到这个视频文件".into());
+    }
+    let meta = match probe_video(ffmpeg, &src) {
+        Ok(m) if m.width > 0 && m.height > 0 && m.duration > 0.01 => m,
+        Ok(_) => return fail("无法识别该文件的视频画面".into()),
+        Err(e) => return fail(format!("无法读取视频信息：{e}")),
+    };
+    let out_path = cache.join(format!("import-{}.jpg", preview_key(&src)));
+    let thumb_path = match extract_video_thumb(ffmpeg, &src, &out_path, meta.duration) {
+        Ok(()) => Some(out_path.to_string_lossy().to_string()),
+        Err(_) => None,
+    };
+    ImportVideoCandidate {
+        path: raw.to_string(),
+        name,
+        width: meta.width,
+        height: meta.height,
+        duration: (meta.duration * 1000.0).round() / 1000.0,
+        fps: if meta.fps > 0.5 { (meta.fps * 100.0).round() / 100.0 } else { 30.0 },
+        has_audio: meta.has_audio,
+        thumb_path,
+        error: None,
+    }
 }
 
 /// 为工程内已有素材生成 / 读取 FFmpeg 封面，供素材列表在 WebView 无法解码该编码时兜底显示。
@@ -702,7 +791,45 @@ pub async fn asset_thumbs(
     .map_err(|e| format!("读取时间线预览图失败: {e}"))?
 }
 
-/// 把新视频转码对齐到当前工程主素材的画幅与帧率，保存为工程目录内的新素材文件，返回素材信息。
+/// 把源视频放进工程目录：同一磁盘优先硬链接（几乎瞬间完成、不额外占空间，删除工程也只删链接），
+/// 跨磁盘时再退回普通复制。源文件永远不会被修改或删除。
+fn copy_into_project(src: &Path, dst: &Path) -> Result<(), String> {
+    if dst.exists() {
+        return Err("目标素材文件名已存在".into());
+    }
+    match std::fs::hard_link(src, dst) {
+        Ok(()) => Ok(()),
+        Err(_) => match std::fs::copy(src, dst) {
+            Ok(_) => Ok(()),
+            Err(e) => {
+                let _ = std::fs::remove_file(dst);
+                Err(format!("复制视频失败: {e}"))
+            }
+        },
+    }
+}
+
+/// 并行执行「把源文件放进工程目录」与「探测源视频信息」，导入不再等转码。
+fn place_and_probe(ffmpeg: &Path, src: &Path, dst: &Path) -> Result<VideoMeta, String> {
+    let src_copy = src.to_path_buf();
+    let dst_copy = dst.to_path_buf();
+    let copy_handle = std::thread::spawn(move || copy_into_project(&src_copy, &dst_copy));
+    let probe_res = probe_video(ffmpeg, src);
+    let copy_res = copy_handle
+        .join()
+        .map_err(|_| "复制视频线程异常".to_string())?;
+    match (copy_res, probe_res) {
+        (Ok(()), Ok(meta)) => Ok(meta),
+        (Err(e), _) => Err(e),
+        (Ok(()), Err(e)) => {
+            let _ = std::fs::remove_file(dst);
+            Err(e)
+        }
+    }
+}
+
+/// 把新视频直接收进工程目录，保留原始画质、画幅与帧率（不再整段转码），
+/// 返回素材信息；不同画幅 / 帧率由预览与导出的逐素材布局自行处理。
 /// 不直接修改 project.json：由前端在现有工程状态（含未保存改动与撤销栈）上追加并保存。
 #[tauri::command]
 pub async fn add_video_asset(
@@ -724,67 +851,27 @@ pub async fn add_video_asset(
         }
         let ffmpeg = ffmpeg_or_err(&app)?;
         let project = read_project(&dir)?;
-        let primary = &project.asset;
-        let target_w = if primary.width > 0 { primary.width } else { 1920 };
-        let target_h = if primary.height > 0 { primary.height } else { 1080 };
-        let target_fps = if primary.fps > 0.5 { primary.fps } else { 30.0 };
-        let meta = probe_video(&ffmpeg, &src).map_err(|e| format!("无法读取这个视频的信息：{e}"))?;
-        if meta.width == 0 || meta.height == 0 || meta.duration <= 0.01 {
-            return Err("无法识别该文件的视频画面，请换一个 MP4 / MOV / WebM 文件再试。".into());
-        }
 
-        // 选一个未占用的素材文件名（source_2.mp4、source_3.mp4…）
+        // 保留原扩展名；文件名按 source_2、source_3… 递增，避开工程里已占用的名字。
+        let ext_raw = src.extension().and_then(|e| e.to_str()).unwrap_or("mp4").to_lowercase();
+        let ext: String = ext_raw.chars().filter(|c| c.is_ascii_alphanumeric()).collect();
+        let ext = if ext.is_empty() { "mp4".to_string() } else { ext };
         let existing: Vec<String> = project.asset_list().into_iter().map(|a| a.file).collect();
         let mut n = 2usize;
         let file_name = loop {
-            let candidate = format!("source_{n}.mp4");
+            let candidate = format!("source_{n}.{ext}");
             if !dir.join(&candidate).exists() && !existing.iter().any(|f| f == &candidate) {
                 break candidate;
             }
             n += 1;
         };
         let out = dir.join(&file_name);
-        let tmp = dir.join(format!("{file_name}.tmp.mp4"));
-        let _ = std::fs::remove_file(&tmp);
 
-        let fps_str = format!("{:.6}", target_fps);
-        let vf = format!(
-            "scale={}:{}:force_original_aspect_ratio=decrease,pad={}:{}:(ow-iw)/2:(oh-ih)/2:color=black,fps={},setsar=1",
-            target_w, target_h, target_w, target_h, fps_str
-        );
-        let mut cmd = command(&ffmpeg);
-        cmd.args(["-y", "-hide_banner", "-loglevel", "error", "-i"]).arg(&src);
-        cmd.args(["-map", "0:v:0", "-map", "0:a:0?"]);
-        cmd.args(["-vf", &vf]);
-        cmd.args([
-            "-c:v", "libx264", "-preset", "veryfast", "-crf", "18", "-pix_fmt", "yuv420p",
-            "-g", "30", "-keyint_min", "30", "-r", &fps_str,
-        ]);
-        if meta.has_audio {
-            cmd.args(["-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2"]);
-        } else {
-            cmd.arg("-an");
-        }
-        cmd.args(["-movflags", "+faststart"]).arg(&tmp);
-        cmd.stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null());
-        let status = cmd
-            .status()
-            .map_err(|e| format!("无法启动 FFmpeg 整理新视频: {e}"))?;
-        let ok = status.success()
-            && std::fs::metadata(&tmp).map(|m| m.is_file() && m.len() > 1024).unwrap_or(false);
-        if !ok {
-            let _ = std::fs::remove_file(&tmp);
-            return Err("FFmpeg 无法把这个视频对齐到当前工程画幅，请换一个常见的 MP4 / MOV 文件再试。".into());
-        }
-        if out.is_file() {
+        let meta = place_and_probe(&ffmpeg, &src, &out).map_err(|e| format!("无法读取这个视频的信息：{e}"))?;
+        if meta.width == 0 || meta.height == 0 || meta.duration <= 0.01 {
             let _ = std::fs::remove_file(&out);
+            return Err("无法识别该文件的视频画面，请换一个 MP4 / MOV / WebM 文件再试。".into());
         }
-        std::fs::rename(&tmp, &out).map_err(|e| {
-            let _ = std::fs::remove_file(&tmp);
-            format!("保存新视频素材失败: {e}")
-        })?;
         let duration = (meta.duration * 1000.0).round() / 1000.0;
         let display_name = src
             .file_stem()
@@ -795,10 +882,10 @@ pub async fn add_video_asset(
         Ok(Asset {
             file: file_name,
             name: display_name,
-            width: target_w,
-            height: target_h,
+            width: meta.width,
+            height: meta.height,
             duration,
-            fps: target_fps,
+            fps: if meta.fps > 0.5 { (meta.fps * 100.0).round() / 100.0 } else { 30.0 },
             has_audio: meta.has_audio,
         })
     })
@@ -868,9 +955,7 @@ pub async fn import_video(app: AppHandle, src_path: String) -> Result<Project, S
         let ext = if ext.is_empty() { "mp4".to_string() } else { ext };
         let file_name = format!("source.{ext}");
         let dst = dir.join(&file_name);
-        std::fs::copy(&src, &dst).map_err(|e| format!("复制视频失败: {e}"))?;
-
-        let meta = match probe_video(&ffmpeg, &dst) {
+        let meta = match place_and_probe(&ffmpeg, &src, &dst) {
             Ok(m) => m,
             Err(e) => {
                 let _ = std::fs::remove_dir_all(&dir);
@@ -1084,8 +1169,32 @@ pub async fn write_text_file(path: String, content: String) -> Result<(), String
 
 #[cfg(test)]
 mod tests {
-    use super::{mp4_is_faststart, preview_scale_filter, preview_source_is_light, strip_offsets};
+    use super::{asset_preview_name, copy_into_project, mp4_is_faststart, preview_scale_filter, preview_source_is_light, strip_offsets};
     use crate::ffmpeg::VideoMeta;
+
+    #[test]
+    fn asset_preview_names_are_distinct_per_asset() {
+        assert_eq!(asset_preview_name(0), "preview.mp4");
+        assert_eq!(asset_preview_name(1), "preview_2.mp4");
+        assert_eq!(asset_preview_name(2), "preview_3.mp4");
+    }
+
+    #[test]
+    fn copy_into_project_links_or_copies_without_touching_source() {
+        let base = std::env::temp_dir().join(format!("starveil-copy-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&base).unwrap();
+        let src = base.join("原始视频.mp4");
+        let dst = base.join("source_2.mp4");
+        std::fs::write(&src, b"demo video bytes").unwrap();
+        copy_into_project(&src, &dst).unwrap();
+        assert_eq!(std::fs::read(&dst).unwrap(), b"demo video bytes");
+        // 目标已存在时拒绝覆盖
+        assert!(copy_into_project(&src, &dst).is_err());
+        // 删除工程里的副本不影响用户原文件
+        std::fs::remove_file(&dst).unwrap();
+        assert!(src.is_file());
+        let _ = std::fs::remove_dir_all(&base);
+    }
 
     #[test]
     fn preview_light_check_flags_4k_high_fps_and_high_bitrate() {

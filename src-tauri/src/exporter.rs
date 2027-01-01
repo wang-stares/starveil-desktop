@@ -1526,17 +1526,16 @@ struct ClipFrame<'a> {
 struct Composer {
     w: u32,
     h: u32,
-    /// 背景 + 阴影 + 样机背框已经预先合成好，每帧直接克隆
-    base: Vec<u8>,
-    layout: Layout,
+    /// 每条素材各自的布局与「背景 + 阴影 + 样机背框」预合成底图，按素材画幅切换
+    bases: Vec<(Layout, Vec<u8>)>,
+    /// 每条素材解码帧的原始像素尺寸（rgb24）
+    asset_sizes: Vec<(u32, u32)>,
     scene: Scene,
     zoom: ZoomStyle,
     clicks: Vec<ClickEvent>,
     captions: Vec<Caption>,
     titles: Vec<TitleLayer>,
     segments: Vec<Segment>,
-    src_w: u32,
-    src_h: u32,
     fonts: FontSet,
     cap_cache: HashMap<String, CaptionLayer>,
     title_cache: HashMap<String, TitleRaster>,
@@ -1547,12 +1546,18 @@ impl Composer {
     /// 渲染单个片段图层：背景 + 内容（裁剪 / 旋转 / 动画 / 调色 / 质感 / 涟漪 / 玻璃描边 / 样机前框），不含字幕。
     fn render_clip(&self, clip: &ClipFrame, timeline_t: f64) -> Vec<u8> {
         let (w, h) = (self.w, self.h);
-        let mut canvas = self.base.clone();
-        let l = &self.layout;
-        let Some(seg) = self.segments.get(clip.index) else { return canvas };
+        let Some(seg) = self.segments.get(clip.index) else {
+            return self.bases.first().map(|(_, b)| b.clone()).unwrap_or_default();
+        };
+        let ai = seg.asset_index.min(self.bases.len().saturating_sub(1));
+        let Some((l, base)) = self.bases.get(ai) else {
+            return Vec::new();
+        };
+        let mut canvas = base.clone();
         let anim = animation_at(seg, clip.local_out, w as f64, h as f64);
         let alpha_anim = clamp(anim.alpha, 0.0, 1.0) as f32;
-        let (sw, sh) = (self.src_w.max(16), self.src_h.max(16));
+        let (sw0, sh0) = self.asset_sizes.get(ai).copied().unwrap_or((1920, 1080));
+        let (sw, sh) = (sw0.max(16), sh0.max(16));
         let sample = zoom_at_for_asset(
             clip.source_t,
             &self.clicks,
@@ -1818,7 +1823,16 @@ impl Composer {
                 }
                 "push-left" | "push-right" => {
                     let dir = if ty == "push-left" { 1.0 } else { -1.0 };
-                    let mut out = self.base.clone();
+                    let push_ai = clips
+                        .last()
+                        .and_then(|c| self.segments.get(c.index))
+                        .map(|seg| seg.asset_index.min(self.bases.len().saturating_sub(1)))
+                        .unwrap_or(0);
+                    let mut out = self
+                        .bases
+                        .get(push_ai)
+                        .map(|(_, b)| b.clone())
+                        .unwrap_or_else(|| vec![0u8; (w as usize) * (h as usize) * 3]);
                     let shift_prev = -dir * p * w as f64;
                     let shift_next = dir * (1.0 - p) * w as f64;
                     for (src_canvas, dx) in [(&prev_canvas, shift_prev), (&next_canvas, shift_next)] {
@@ -1849,7 +1863,7 @@ impl Composer {
         } else if let Some(clip) = clips.last() {
             self.render_clip(clip, timeline_t)
         } else {
-            self.base.clone()
+            self.bases.first().map(|(_, b)| b.clone()).unwrap_or_default()
         };
 
         // ---------- 字幕（转场期间只画一次，避免重影） ----------
@@ -1974,6 +1988,8 @@ fn build_audio_filter_multi(project: &Project, asset_inputs: &[Option<usize>]) -
             chain.push(',');
             chain.push_str(&f);
         }
+        // 不同素材的原声音轨可能采样率 / 声道数不同：统一转成 48k 立体声浮点再混合
+        chain.push_str(",aresample=48000,aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo");
         // apad 补静音到准确成片时长，再裁掉 atempo 造成的毫秒级偏差
         chain.push_str(&format!(
             ",apad=whole_dur={:.4},atrim=start=0:end={:.4},asetpts=PTS-STARTPTS,volume={:.3}",
@@ -2119,6 +2135,7 @@ impl Decoder {
 }
 
 /// 每个片段按需启动一个顺序解码器，导出时只保留当前活跃（最多两段）的解码进程。
+/// 不同片段可以来自不同分辨率 / 帧率的素材，因此帧率与缓冲区尺寸随起始素材确定。
 struct SegmentFeed {
     decoder: Option<Decoder>,
     first_idx: i64,
@@ -2126,38 +2143,52 @@ struct SegmentFeed {
     eof: bool,
     got_any: bool,
     buf: Vec<u8>,
+    fps: f64,
 }
 
 impl SegmentFeed {
-    fn new(frame_bytes: usize) -> Self {
+    fn new() -> Self {
         Self {
             decoder: None,
             first_idx: 0,
             cur_idx: 0,
             eof: false,
             got_any: false,
-            buf: vec![0u8; frame_bytes],
+            buf: Vec::new(),
+            fps: 30.0,
         }
     }
 
-    fn ensure_started(&mut self, ffmpeg: &Path, video: &Path, seg_start: f64, src_fps: f64) -> Result<(), String> {
+    fn ensure_started(
+        &mut self,
+        ffmpeg: &Path,
+        video: &Path,
+        seg_start: f64,
+        src_fps: f64,
+        frame_w: u32,
+        frame_h: u32,
+    ) -> Result<(), String> {
         if self.decoder.is_some() {
             return Ok(());
         }
+        let fps = if src_fps > 0.5 { src_fps } else { 30.0 };
         let seek = (seg_start - 0.4).max(0.0);
-        let first_idx = (seek * src_fps).round() as i64;
+        let first_idx = (seek * fps).round() as i64;
         let decoder = Decoder::spawn(ffmpeg, video, seek)?;
         self.decoder = Some(decoder);
         self.first_idx = first_idx;
         self.cur_idx = first_idx;
         self.eof = false;
         self.got_any = false;
+        self.fps = fps;
+        self.buf
+            .resize((frame_w.max(1) as usize) * (frame_h.max(1) as usize) * 3, 0);
         Ok(())
     }
 
     /// 读取到最接近 src_t 的源帧；素材耗尽时保持最后一帧，完全解不出时返回 None。
-    fn frame_at(&mut self, src_t: f64, src_fps: f64) -> Option<&[u8]> {
-        let target = ((src_t.max(0.0) * src_fps).floor() as i64).max(self.first_idx);
+    fn frame_at(&mut self, src_t: f64) -> Option<&[u8]> {
+        let target = ((src_t.max(0.0) * self.fps).floor() as i64).max(self.first_idx);
         if !self.got_any && !self.eof {
             let ok = match self.decoder.as_mut() {
                 Some(d) => d.read_frame(&mut self.buf),
@@ -2200,6 +2231,20 @@ fn get_two_mut<T>(items: &mut [T], i: usize, j: usize) -> (&mut T, &mut T) {
         let (a, b) = items.split_at_mut(i);
         (&mut b[0], &mut a[j])
     }
+}
+
+/// 素材自身的像素尺寸（按素材各自画幅渲染，不再要求所有素材同分辨率）。
+fn asset_pixel_size(asset: &Asset) -> (u32, u32) {
+    if asset.width > 0 && asset.height > 0 {
+        (asset.width, asset.height)
+    } else {
+        (1920, 1080)
+    }
+}
+
+/// 素材自身的帧率，用于按源时间定位解码帧。
+fn asset_frame_rate(asset: &Asset) -> f64 {
+    if asset.fps > 0.5 { asset.fps } else { 30.0 }
 }
 
 pub fn export_project(
@@ -2313,35 +2358,36 @@ pub fn export_project(
     #[allow(non_snake_case)]
     let (W, H) = canvas_size(&project.scene.ratio, options.height);
     let out_fps = clamp_out_fps(options.fps);
-    let src_fps = if project.asset.fps > 0.5 { project.asset.fps } else { 30.0 };
-    let (sw, sh) = if project.asset.width > 0 && project.asset.height > 0 {
-        (project.asset.width, project.asset.height)
-    } else {
-        (1920, 1080)
-    };
     let frame_spans = build_frame_layout(&project.segments, out_fps as f64);
     let total_frames: u64 = frame_spans.iter().map(|s| s.end_f).max().unwrap_or(0);
     if total_frames == 0 {
         return Err("时间线为空，请先在时间线上保留至少一段画面。".into());
     }
-    let src_aspect = sw as f64 / sh.max(1) as f64;
-    let layout = compute_layout(W, H, &project.scene, src_aspect);
-    let mut base = build_background(W, H, &project.scene, Some(&dir));
-    draw_shadow(&mut base, W, H, &layout);
-    draw_frame_back(&mut base, W, H, &layout);
+    // 多素材可以各自拥有不同画幅与帧率：每条素材按自己的宽高比算布局与背景/样机底图，
+    // 解码时保留各自原始像素尺寸，导出逐帧切换对应底图与取样尺寸。
+    let base_bg = build_background(W, H, &project.scene, Some(&dir));
+    let mut bases: Vec<(Layout, Vec<u8>)> = Vec::with_capacity(assets.len());
+    let mut asset_sizes: Vec<(u32, u32)> = Vec::with_capacity(assets.len());
+    for asset in &assets {
+        let (aw, ah) = asset_pixel_size(asset);
+        let layout = compute_layout(W, H, &project.scene, aw as f64 / ah.max(1) as f64);
+        let mut base = base_bg.clone();
+        draw_shadow(&mut base, W, H, &layout);
+        draw_frame_back(&mut base, W, H, &layout);
+        bases.push((layout, base));
+        asset_sizes.push((aw, ah));
+    }
     let mut composer = Composer {
         w: W,
         h: H,
-        base,
-        layout,
+        bases,
+        asset_sizes,
         scene: project.scene.clone(),
         zoom: project.zoom.clone(),
         clicks: project.clicks.clone(),
         captions: project.captions.clone(),
         titles: project.titles.clone(),
         segments: project.segments.clone(),
-        src_w: sw,
-        src_h: sh,
         fonts: FontSet::load(),
         cap_cache: HashMap::new(),
         title_cache: HashMap::new(),
@@ -2411,13 +2457,12 @@ pub fn export_project(
     let mut encoder = enc.spawn().map_err(|e| format!("无法启动 FFmpeg 编码器: {e}"))?;
     let mut enc_stdin = encoder.stdin.take().ok_or_else(|| "无法写入编码器".to_string())?;
 
-    let frame_bytes = (sw as usize) * (sh as usize) * 3;
     let mut done: u64 = 0;
     let mut last_percent: i64 = -1;
     emit_progress(app, 1, "合成画面", Some("逐帧合成画面、运镜与字幕".into()));
 
     // 逐帧按成片时间线取活跃片段：普通帧 1 路，转场重叠帧 2 路（前一段尾 + 后一段头）。
-    let mut feeds: Vec<SegmentFeed> = (0..project.segments.len()).map(|_| SegmentFeed::new(frame_bytes)).collect();
+    let mut feeds: Vec<SegmentFeed> = (0..project.segments.len()).map(|_| SegmentFeed::new()).collect();
     for frame_idx in 0..total_frames {
         if cancel.load(Ordering::Relaxed) {
             for f in feeds.iter_mut() {
@@ -2436,7 +2481,9 @@ pub fn export_project(
             let seg_start = seg.start;
             let seg_asset = assets.get(seg.asset_index).unwrap_or(&assets[0]);
             let seg_video_path = dir.join(&seg_asset.file);
-            if let Err(e) = feeds[si].ensure_started(&ffmpeg, &seg_video_path, seg_start, src_fps) {
+            let seg_fps = asset_frame_rate(seg_asset);
+            let (seg_w, seg_h) = asset_pixel_size(seg_asset);
+            if let Err(e) = feeds[si].ensure_started(&ffmpeg, &seg_video_path, seg_start, seg_fps, seg_w, seg_h) {
                 for f in feeds.iter_mut() {
                     f.stop();
                 }
@@ -2460,8 +2507,8 @@ pub fn export_project(
             let (i0, src0, lo0) = prepared[0];
             let (i1, src1, lo1) = prepared[1];
             let (f0, f1) = get_two_mut(&mut feeds, i0, i1);
-            let s0 = f0.frame_at(src0, src_fps);
-            let s1 = f1.frame_at(src1, src_fps);
+            let s0 = f0.frame_at(src0);
+            let s1 = f1.frame_at(src1);
             let clips = [
                 ClipFrame { index: frame_spans[i0].index, source_t: src0, local_out: lo0, src: s0 },
                 ClipFrame { index: frame_spans[i1].index, source_t: src1, local_out: lo1, src: s1 },
@@ -2476,7 +2523,7 @@ pub fn export_project(
             composer.render(timeline_t, &clips, transition)
         } else {
             let (i0, src0, lo0) = prepared[0];
-            let s0 = feeds[i0].frame_at(src0, src_fps);
+            let s0 = feeds[i0].frame_at(src0);
             let clips = [ClipFrame { index: frame_spans[i0].index, source_t: src0, local_out: lo0, src: s0 }];
             composer.render(timeline_t, &clips, None)
         };
@@ -2930,6 +2977,16 @@ mod tests {
         assert!(filter.contains("afade=t=out:st=3.5000:d=1.5000"));
     }
 
+
+    #[test]
+    fn heterogeneous_assets_keep_own_size_and_fps() {
+        let a = Asset { file: "a.mp4".into(), name: "横屏".into(), width: 1920, height: 1080, duration: 2.0, fps: 30.0, has_audio: true };
+        let b = Asset { file: "b.mov".into(), name: "竖屏".into(), width: 1080, height: 1920, duration: 3.0, fps: 0.0, has_audio: false };
+        assert_eq!(asset_pixel_size(&a), (1920, 1080));
+        assert_eq!(asset_pixel_size(&b), (1080, 1920));
+        assert!((asset_frame_rate(&a) - 30.0).abs() < 1e-9);
+        assert!((asset_frame_rate(&b) - 30.0).abs() < 1e-9);
+    }
 
     #[test]
     fn multi_asset_audio_filter_uses_each_segments_own_input() {
