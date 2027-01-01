@@ -306,7 +306,11 @@ pub fn show_import_modal(app: &mut StarVeilApp, frame: &eframe::Frame, ctx: &egu
         });
 
     let modal_w = (screen.width() - 64.0).min(1120.0);
-    let modal_h = (screen.height() - 72.0).min(690.0);
+    let modal_h = if imp.candidates.is_empty() {
+        (screen.height() - 72.0).min(470.0)
+    } else {
+        (screen.height() - 72.0).min(690.0)
+    };
     egui::Area::new(egui::Id::new("import_modal"))
         .order(egui::Order::Foreground)
         .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
@@ -322,7 +326,7 @@ pub fn show_import_modal(app: &mut StarVeilApp, frame: &eframe::Frame, ctx: &egu
 
                     // 顶栏
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new(if imp.library_mode { "加入素材库" } else { "导入视频" }).strong().size(19.0).color(TEXT));
+                        ui.label(theme::bold(if imp.library_mode { "加入素材库" } else { "导入视频" }, 19.0, TEXT));
                         ui.add_space(8.0);
                         if imp.append_to_editor && !imp.library_mode {
                             theme::chip(ui, "接到当前工程时间线末尾", PRIMARY, PRIMARY_SOFT);
@@ -392,7 +396,7 @@ fn draw_pick_stage(ui: &mut Ui, imp: &mut ImportState, app: &mut StarVeilApp, ct
             ui.painter().circle_filled(rect.center(), 32.0, PRIMARY_SOFT);
             ui.painter().text(rect.center(), Align2::CENTER_CENTER, "⬇", FontId::proportional(28.0), PRIMARY);
             ui.add_space(10.0);
-            ui.label(RichText::new("选择要导入的视频").strong().size(18.0).color(TEXT));
+            ui.label(theme::bold("选择要导入的视频", 19.0, TEXT));
             ui.label(RichText::new("支持 MP4 / MOV / MKV / WebM 等常见格式；导入前会先生成预览缩略图和可直接播放的预览文件。").size(12.5).color(MUTED));
             ui.add_space(14.0);
             if theme::primary_button_sized(ui, "选择视频文件…", 190.0, 40.0).clicked() {
@@ -622,7 +626,7 @@ fn draw_candidates_stage(ui: &mut Ui, imp: &mut ImportState, app: &mut StarVeilA
             });
             ui.add_space(4.0);
             ui.horizontal(|ui| {
-                ui.label(RichText::new(theme::truncate(&c.name, 46)).strong().size(14.0).color(TEXT));
+                ui.label(theme::bold(&theme::truncate(&c.name, 46), 14.0, TEXT));
             });
             let info = if let Some(e) = &c.error {
                 format!("无法读取：{e}")

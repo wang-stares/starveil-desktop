@@ -47,8 +47,10 @@ impl StarVeilApp {
                     ui.set_width(w);
                     ui.horizontal(|ui| {
                         ui.vertical(|ui| {
-                            ui.label(RichText::new("素材库").strong().size(25.0).color(TEXT));
-                            ui.label(RichText::new("把常用视频、配乐收进来，随时拿去开工程或配乐。").size(13.0).color(MUTED));
+                            ui.label(theme::bold("STARVEIL · 素材库", 11.5, PRIMARY));
+                            ui.add_space(4.0);
+                            ui.label(theme::bold("素材库", 30.0, TEXT));
+                            ui.label(RichText::new("把常用视频、配乐收进来，随时拿去开工程或配乐。").size(13.5).color(MUTED));
                         });
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             if theme::soft_button(ui, "扫描本地媒体").clicked() {
@@ -101,7 +103,7 @@ impl StarVeilApp {
                     if self.library_items.is_empty() && !self.library_loading {
                         theme::card().inner_margin(Margin::same(26)).show(ui, |ui| {
                             ui.vertical_centered(|ui| {
-                                ui.label(RichText::new("素材库还是空的").strong().size(16.0).color(TEXT));
+                                ui.label(theme::bold("素材库还是空的", 17.0, TEXT));
                                 ui.add_space(4.0);
                                 ui.label(RichText::new("导入一段视频或一首配乐，之后开新工程时就不必反复找文件。").size(13.0).color(MUTED));
                                 ui.add_space(12.0);
@@ -287,7 +289,7 @@ impl StarVeilApp {
                 Frame::new().fill(SURFACE).corner_radius(CornerRadius::same(16)).inner_margin(Margin::same(20)).stroke(Stroke::new(1.0, BORDER)).show(ui, |ui| {
                     ui.set_width(600.0);
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new("本地视频").strong().size(17.0).color(TEXT));
+                        ui.label(theme::bold("本地视频", 18.0, TEXT));
                         ui.label(RichText::new(format!("发现 {} 个", list.len())).size(12.0).color(MUTED));
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             if ui.add(egui::Button::new(RichText::new("关闭").color(MUTED)).frame(false)).clicked() {
@@ -352,13 +354,15 @@ impl StarVeilApp {
                 ui.add_space(left);
                 ui.vertical(|ui| {
                     ui.set_width(w);
-                    ui.label(RichText::new("设置").strong().size(25.0).color(TEXT));
-                    ui.label(RichText::new("设置会自动保存。").size(12.5).color(MUTED));
-                    ui.add_space(14.0);
+                    ui.label(theme::bold("STARVEIL · 设置", 11.5, PRIMARY));
+                    ui.add_space(4.0);
+                    ui.label(theme::bold("设置", 30.0, TEXT));
+                    ui.label(RichText::new("偏好会自动保存，关闭主窗口后依然生效。").size(13.5).color(MUTED));
+                    ui.add_space(20.0);
 
                     // 通用
                     theme::card().show(ui, |ui| {
-                        ui.set_width(w - 30.0);
+                        ui.set_width(w - 40.0);
                         theme::section_title(ui, "通用");
                         ui.add_space(6.0);
                         let mut auto = self.settings.autostart;
@@ -392,7 +396,7 @@ impl StarVeilApp {
 
                     // 导出默认值
                     theme::card().show(ui, |ui| {
-                        ui.set_width(w - 30.0);
+                        ui.set_width(w - 40.0);
                         theme::section_title(ui, "默认导出设置");
                         ui.add_space(6.0);
                         ui.horizontal(|ui| {
@@ -443,7 +447,7 @@ impl StarVeilApp {
 
                     // 录制默认值
                     theme::card().show(ui, |ui| {
-                        ui.set_width(w - 30.0);
+                        ui.set_width(w - 40.0);
                         theme::section_title(ui, "默认录制设置");
                         ui.add_space(6.0);
                         ui.horizontal(|ui| {
@@ -516,7 +520,7 @@ impl StarVeilApp {
 
                     // FFmpeg
                     theme::card().show(ui, |ui| {
-                        ui.set_width(w - 30.0);
+                        ui.set_width(w - 40.0);
                         theme::section_title(ui, "FFmpeg 与合成引擎");
                         ui.add_space(6.0);
                         ui.horizontal(|ui| {
@@ -541,7 +545,7 @@ impl StarVeilApp {
 
                     // 关于与更新
                     theme::card().show(ui, |ui| {
-                        ui.set_width(w - 30.0);
+                        ui.set_width(w - 40.0);
                         theme::section_title(ui, "关于与更新");
                         ui.add_space(4.0);
                         ui.horizontal(|ui| {
@@ -714,7 +718,7 @@ impl StarVeilApp {
                 .show(ctx, |ui| {
                     Frame::new().fill(SURFACE).corner_radius(CornerRadius::same(16)).inner_margin(Margin::same(22)).stroke(Stroke::new(1.0, BORDER)).show(ui, |ui| {
                         ui.set_width(420.0);
-                        ui.label(RichText::new("删除工程").strong().size(17.0).color(TEXT));
+                        ui.label(theme::bold("删除工程", 18.0, TEXT));
                         ui.add_space(6.0);
                         ui.label(RichText::new(format!("确定删除「{}」吗？工程里的素材、配乐与已导出文件都会一并移除，无法恢复。", name)).size(13.0).color(MUTED));
                         ui.add_space(14.0);
@@ -754,7 +758,7 @@ impl StarVeilApp {
                 .show(ctx, |ui| {
                     Frame::new().fill(SURFACE).corner_radius(CornerRadius::same(16)).inner_margin(Margin::same(22)).stroke(Stroke::new(1.0, BORDER)).show(ui, |ui| {
                         ui.set_width(420.0);
-                        ui.label(RichText::new("安装更新").strong().size(17.0).color(TEXT));
+                        ui.label(theme::bold("安装更新", 18.0, TEXT));
                         ui.add_space(6.0);
                         ui.label(RichText::new("星幕会退出并启动安装程序。安装完成后重新打开即可使用新版本。").size(13.0).color(MUTED));
                         ui.add_space(14.0);
@@ -817,7 +821,7 @@ impl StarVeilApp {
                             });
                         });
                         ui.add_space(10.0);
-                        ui.label(RichText::new(format!("v{} · {}", note.version, note.title)).strong().size(20.0).color(TEXT));
+                        ui.label(theme::bold(&format!("v{} · {}", note.version, note.title), 20.0, TEXT));
                         ui.add_space(4.0);
                         ui.label(RichText::new("这一版带来以下变化，感谢继续使用星幕。").size(12.5).color(MUTED));
                         ui.add_space(12.0);

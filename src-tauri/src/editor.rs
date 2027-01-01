@@ -514,7 +514,7 @@ impl EditorState {
                     let resp = ui.add(
                         egui::TextEdit::singleline(&mut self.project.name)
                             .desired_width(220.0)
-                            .font(FontId::proportional(16.0))
+                            .font(theme::bold_font(17.0))
                             .frame(egui::Frame::NONE),
                     );
                     if resp.changed() {
@@ -632,7 +632,7 @@ impl EditorState {
         let assets = self.project.asset_list();
         let seg_count = self.project.segments.len();
         ui.horizontal(|ui| {
-            ui.label(RichText::new("素材").strong().size(15.0).color(TEXT));
+            ui.label(theme::bold("素材", 15.5, TEXT));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 theme::chip(ui, &format!("{} 条素材 · {} 段", assets.len(), seg_count), MUTED, SURFACE_SOFT);
             });
@@ -692,7 +692,7 @@ impl EditorState {
     }
 
     fn left_music(&mut self, ui: &mut Ui) {
-        ui.label(RichText::new("配乐").strong().size(15.0).color(TEXT));
+        ui.label(theme::bold("配乐", 15.5, TEXT));
         ui.add_space(6.0);
         if let Some(m) = self.project.music.clone() {
             Frame::new().fill(SURFACE_SOFT).corner_radius(CornerRadius::same(12)).stroke(Stroke::new(1.0, BORDER)).inner_margin(Margin::same(12)).show(ui, |ui| {
@@ -797,7 +797,7 @@ impl EditorState {
     }
 
     fn left_captions(&mut self, ui: &mut Ui) {
-        ui.label(RichText::new("字幕").strong().size(15.0).color(TEXT));
+        ui.label(theme::bold("字幕", 15.5, TEXT));
         ui.add_space(6.0);
         ui.label(RichText::new(format!("在播放头 {} 处添加", format_time(self.playhead))).size(11.5).color(MUTED));
         ui.add_space(4.0);
@@ -887,7 +887,7 @@ impl EditorState {
     }
 
     fn left_titles(&mut self, ui: &mut Ui) {
-        ui.label(RichText::new("标题").strong().size(15.0).color(TEXT));
+        ui.label(theme::bold("标题", 15.5, TEXT));
         ui.add_space(6.0);
         ui.add(egui::TextEdit::singleline(&mut self.new_title_text).hint_text("主标题，例如：星幕小课堂").desired_width(ui.available_width()));
         ui.add_space(4.0);
@@ -1138,7 +1138,7 @@ impl EditorState {
                 Frame::new().fill(SURFACE).corner_radius(CornerRadius::same(18)).inner_margin(Margin::same(22)).stroke(Stroke::new(1.0, BORDER)).show(ui, |ui| {
                     ui.set_width(540.0);
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new("导出成片").strong().size(18.0).color(TEXT));
+                        ui.label(theme::bold("导出成片", 19.0, TEXT));
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             if modal.running {
                                 ui.spinner();
@@ -2066,7 +2066,7 @@ impl EditorState {
     fn show_timeline(&mut self, ui: &mut Ui, total: f64) {
         // 工具栏
         ui.horizontal(|ui| {
-            ui.label(RichText::new("时间线").strong().size(14.0).color(TEXT));
+            ui.label(theme::bold("时间线", 14.5, TEXT));
             theme::chip(ui, &format!("{} 段 · {} 字幕 · {} 标题", self.project.segments.len(), self.project.captions.len(), self.project.titles.len()), MUTED, SURFACE_SOFT);
             ui.add_space(6.0);
             if ui.add(egui::Button::new(RichText::new("−").size(15.0)).frame(false)).clicked() {
