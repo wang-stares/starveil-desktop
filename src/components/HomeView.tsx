@@ -5,7 +5,6 @@ import {
   FolderOpen,
   Pencil,
   Play,
-  Plus,
   Settings2,
   Trash2,
   Upload,
@@ -290,12 +289,12 @@ export function HomeView() {
             <div className="home-head-copy">
               <div className="home-overline">STARVEIL · 创作台</div>
               <h1>我的项目</h1>
-              <p>继续上次的剪辑，或从一段新的屏幕录制开始。</p>
+              <p>继续上次的剪辑，或导入一段视频开始。</p>
             </div>
             <div className="home-head-actions">
               <button
                 type="button"
-                className="btn btn-ghost home-action"
+                className="btn btn-primary home-action"
                 onClick={() => void onImport()}
                 disabled={importing || inspecting}
                 title="支持一次选择多个视频，按选择顺序接入同一时间线"
@@ -307,7 +306,7 @@ export function HomeView() {
                     : "正在导入…"
                   : "导入视频 · 可多选"}
               </button>
-              <button type="button" className="btn btn-primary home-action" onClick={goRecord}>
+              <button type="button" className="btn btn-ghost home-action" onClick={goRecord}>
                 <Video size={16} />
                 开始录制
               </button>
@@ -355,25 +354,13 @@ export function HomeView() {
                   </span>
                   <div>
                     <h3>还没有项目</h3>
-                    <p>先录一段屏幕，或者直接导入已有视频开始剪辑。</p>
+                    <p>导入已有视频，或者录一段屏幕开始剪辑。</p>
                   </div>
                 </div>
                 <div className="home-start-grid">
-                  <button type="button" className="home-start-card is-primary" onClick={goRecord}>
-                    <span className="home-start-icon">
-                      <Video size={20} />
-                    </span>
-                    <div className="home-start-copy">
-                      <strong>录制屏幕或窗口</strong>
-                      <span>点击自动生成推近运镜，支持麦克风、系统声音与最高 240 fps。</span>
-                    </div>
-                    <span className="home-start-go">
-                      开始录制 <ArrowRight size={14} />
-                    </span>
-                  </button>
                   <button
                     type="button"
-                    className="home-start-card"
+                    className="home-start-card is-primary"
                     onClick={() => void onImport()}
                     disabled={importing || inspecting}
                   >
@@ -388,10 +375,22 @@ export function HomeView() {
                       选择视频 <ArrowRight size={14} />
                     </span>
                   </button>
+                  <button type="button" className="home-start-card" onClick={goRecord}>
+                    <span className="home-start-icon">
+                      <Video size={20} />
+                    </span>
+                    <div className="home-start-copy">
+                      <strong>录制屏幕或窗口</strong>
+                      <span>点击自动生成推近运镜，支持麦克风、系统声音与最高 240 fps。</span>
+                    </div>
+                    <span className="home-start-go">
+                      开始录制 <ArrowRight size={14} />
+                    </span>
+                  </button>
                 </div>
                 <div className="home-steps">
                   <span>
-                    <b>01</b> 录制或导入视频
+                    <b>01</b> 导入或录制视频
                   </span>
                   <i />
                   <span>
@@ -414,12 +413,18 @@ export function HomeView() {
                     onDelete={() => onDelete(p)}
                   />
                 ))}
-                <button type="button" className="project-new" onClick={goRecord}>
+                <button
+                  type="button"
+                  className="project-new"
+                  onClick={() => void onImport()}
+                  disabled={importing || inspecting}
+                  title="支持一次选择多个视频，按选择顺序接入同一时间线"
+                >
                   <span className="project-new-icon">
-                    <Plus size={20} />
+                    <Upload size={20} />
                   </span>
-                  <span className="project-new-title">新建录制</span>
-                  <span className="project-new-sub">屏幕 / 窗口录制</span>
+                  <span className="project-new-title">{importing ? "正在导入…" : "导入视频"}</span>
+                  <span className="project-new-sub">多选视频 · 接到时间线</span>
                 </button>
               </div>
             )}
