@@ -243,3 +243,23 @@ pub fn timer(painter: &Painter, rect: Rect, color: Color32) {
     seg(painter, rect, (9.5, 3.5), (14.5, 3.5), color, 1.6);
     seg(painter, rect, (12.0, 3.5), (12.0, 6.0), color, 1.6);
 }
+
+pub fn copy(painter: &Painter, rect: Rect, color: Color32) {
+    let w = 1.6;
+    rrect(painter, rect, 8.5, 8.5, 20.0, 20.0, 2.5, color, w);
+    rrect(painter, rect, 4.0, 4.0, 15.5, 15.5, 2.5, color, w);
+}
+pub fn waveform(painter: &Painter, rect: Rect, color: Color32) {
+    let w = 1.7;
+    seg(painter, rect, (4.0, 10.0), (4.0, 14.0), color, w);
+    seg(painter, rect, (8.0, 6.0), (8.0, 18.0), color, w);
+    seg(painter, rect, (12.0, 3.5), (12.0, 20.5), color, w);
+    seg(painter, rect, (16.0, 7.5), (16.0, 16.5), color, w);
+    seg(painter, rect, (20.0, 10.0), (20.0, 14.0), color, w);
+}
+pub fn magnet(painter: &Painter, rect: Rect, color: Color32) {
+    let w = 1.7;
+    line(painter, rect, &[(5.5, 4.0), (5.5, 13.0), (8.0, 18.5), (12.0, 20.5), (16.0, 18.5), (18.5, 13.0), (18.5, 4.0)], color, w);
+    seg(painter, rect, (5.5, 4.0), (5.5, 7.5), color, w);
+    seg(painter, rect, (18.5, 4.0), (18.5, 7.5), color, w);
+}

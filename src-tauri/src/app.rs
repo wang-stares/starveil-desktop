@@ -250,6 +250,7 @@ impl StarVeilApp {
             match ev {
                 AppEvent::ProjectPreviews { .. }
                 | AppEvent::ThumbsReady { .. }
+                | AppEvent::WaveformReady { .. }
                 | AppEvent::BgImageSelected { .. }
                 | AppEvent::MusicSelected { .. }
                 | AppEvent::ExportProgress { .. }
@@ -499,10 +500,19 @@ impl StarVeilApp {
         let mut to_open: Option<String> = None;
         let mut to_delete: Option<String> = None;
         let mut to_rename: Option<Project> = None;
+        let mut to_dup: Option<String> = None;
 
         let mut list: Vec<Project> = self.projects.clone();
-        let _ = &self.home_query;
-        list.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+        let query = self.home_query.trim().to_lowercase();
+        if !query.is_empty() {
+            list.retain(|p| p.name.to_lowercase().contains(&query));
+        }
+        match self.home_sort.as_str() {
+            "name" => list.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase())),
+            "created" => list.sort_by(|a, b| b.created_at.cmp(&a.created_at)),
+            "longest" => list.sort_by(|a, b| timeline_duration(b).partial_cmp(&timeline_duration(a)).unwrap_or(std::cmp::Ordering::Equal)),
+            _ => list.sort_by(|a, b| b.updated_at.cmp(&a.updated_at)),
+        }
 
         // 旧 .home-scroll 的柔和蓝光背景（右上 + 左下）
         {
@@ -565,11 +575,64 @@ impl StarVeilApp {
                         ui.add_space(18.0);
                         let (lh, _) = ui.allocate_exact_size(Vec2::new(content_w, 24.0), Sense::hover());
                         ui.painter().text(lh.left_center() + Vec2::new(2.0, 0.0), Align2::LEFT_CENTER, "全部项目", theme::bold_font(13.0), Color32::from_rgb(59, 63, 77));
-                        let count_txt = format!("共 {} 个项目", list.len());
+                        let count_txt = if query.is_empty() {
+                            format!("共 {} 个项目", self.projects.len())
+                        } else {
+                            format!("找到 {} / {} 个项目", list.len(), self.projects.len())
+                        };
                         let cg = ui.painter().layout_no_wrap(count_txt, FontId::proportional(11.5), Color32::from_rgb(138, 141, 153));
                         ui.painter().galley(lh.right_center() - Vec2::new(cg.size().x + 20.0, cg.size().y * 0.5), cg, Color32::from_rgb(138, 141, 153));
                         let fr = Rect::from_center_size(lh.right_center() - Vec2::new(6.0, 0.0), Vec2::splat(14.0));
                         icons::folder(ui.painter(), fr, Color32::from_rgb(138, 141, 153));
+                        ui.add_space(8.0);
+                        // v0.20：项目搜索与排序
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 8.0;
+                            Frame::new()
+                                .fill(SURFACE)
+                                .stroke(Stroke::new(1.0, Color32::from_rgba_unmultiplied(24, 24, 22, 24)))
+                                .corner_radius(CornerRadius::same(10))
+                                .inner_margin(Margin::symmetric(9, 5))
+                                .show(ui, |ui| {
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 5.0;
+                                        let (ic_r, _) = ui.allocate_exact_size(Vec2::splat(14.0), Sense::hover());
+                                        icons::search(ui.painter(), ic_r, Color32::from_rgb(138, 141, 153));
+                                        let te = egui::TextEdit::singleline(&mut self.home_query)
+                                            .hint_text("搜索项目名称…")
+                                            .frame(egui::Frame::NONE)
+                                            .desired_width(220.0)
+                                            .font(FontId::proportional(12.5))
+                                            .text_color(TEXT);
+                                        ui.add(te);
+                                        if !self.home_query.is_empty() {
+                                            let clear = ui.add(egui::Label::new(RichText::new("×").size(15.0).color(Color32::from_rgb(138, 141, 153))).sense(Sense::click())).on_hover_text("清除搜索");
+                                            if clear.clicked() {
+                                                self.home_query.clear();
+                                            }
+                                        }
+                                    });
+                                });
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                ui.spacing_mut().item_spacing.x = 6.0;
+                                let sort_label = match self.home_sort.as_str() {
+                                    "name" => "名称 A→Z",
+                                    "created" => "最近创建",
+                                    "longest" => "时长最长",
+                                    _ => "最近编辑",
+                                };
+                                egui::ComboBox::from_id_salt("home_sort_combo")
+                                    .selected_text(RichText::new(sort_label).size(11.5).color(TEXT2))
+                                    .width(104.0)
+                                    .show_ui(ui, |ui| {
+                                        ui.selectable_value(&mut self.home_sort, "recent".into(), "最近编辑");
+                                        ui.selectable_value(&mut self.home_sort, "created".into(), "最近创建");
+                                        ui.selectable_value(&mut self.home_sort, "name".into(), "名称 A→Z");
+                                        ui.selectable_value(&mut self.home_sort, "longest".into(), "时长最长");
+                                    });
+                                ui.label(RichText::new("排序").size(11.0).color(Color32::from_rgb(138, 141, 153)));
+                            });
+                        });
                         ui.add_space(12.0);
 
                         let gap = 20.0_f32;
@@ -605,7 +668,7 @@ impl StarVeilApp {
                                         let pj = &list[idx - 1];
                                         let card_rect = Rect::from_min_size(ui.cursor().min, Vec2::new(card_w, card_h));
                                         let (rect, resp) = ui.allocate_exact_size(Vec2::new(card_w, card_h), Sense::click());
-                                        paint_project_card(ui, rect, card_w, cover_h, pj, self.poster_textures.get(&pj.id), resp.hovered(), &mut to_open, &mut to_delete, &mut to_rename);
+                                        paint_project_card(ui, rect, card_w, cover_h, pj, self.poster_textures.get(&pj.id), resp.hovered(), &mut to_open, &mut to_delete, &mut to_rename, &mut to_dup);
                                         let _ = card_rect;
                                     }
                                     idx += 1;
@@ -613,6 +676,26 @@ impl StarVeilApp {
                             });
                             ui.add_space(gap);
                         }
+                    } else if !self.projects.is_empty() {
+                        // 搜索无结果
+                        ui.add_space(8.0);
+                        Frame::new()
+                            .fill(SURFACE)
+                            .stroke(Stroke::new(1.0, Color32::from_rgba_unmultiplied(24, 24, 22, 18)))
+                            .corner_radius(CornerRadius::same(18))
+                            .inner_margin(Margin::symmetric(24, 26))
+                            .show(ui, |ui| {
+                                ui.set_width(content_w - 50.0);
+                                ui.vertical_centered(|ui| {
+                                    ui.label(theme::bold("没有找到匹配的项目", 15.0, TEXT));
+                                    ui.add_space(4.0);
+                                    ui.label(RichText::new(format!("换个关键词试试，或清除搜索查看全部 {} 个项目。", self.projects.len())).size(11.5).color(MUTED));
+                                    ui.add_space(10.0);
+                                    if theme::action_pill(ui, "清除搜索", Some(icons::close), Some(112.0), 32.0, theme::PillKind::Ghost).clicked() {
+                                        self.home_query.clear();
+                                    }
+                                });
+                            });
                     } else {
                         ui.add_space(6.0);
                         // 空态：引导卡与三步骤
@@ -687,6 +770,15 @@ impl StarVeilApp {
         if let Some(p) = to_rename {
             self.pending_rename = Some((p.id.clone(), p.name.clone()));
             self.rename_focus = true;
+        }
+        if let Some(id) = to_dup {
+            match services::duplicate_project(&self.paths, &id) {
+                Ok(p) => {
+                    self.toast(format!("已复制为「{}」", p.name), true);
+                    self.reload_projects();
+                }
+                Err(e) => self.toast(format!("复制工程失败：{e}"), false),
+            }
         }
         if let Some(id) = to_delete {
             self.pending_delete = Some(id);
@@ -946,6 +1038,7 @@ fn paint_project_card(
     to_open: &mut Option<String>,
     to_delete: &mut Option<String>,
     to_rename: &mut Option<Project>,
+    to_dup: &mut Option<String>,
 ) {
     let painter = ui.painter().with_clip_rect(ui.clip_rect());
     if hovered {
@@ -1005,20 +1098,24 @@ fn paint_project_card(
     // 右下方工具按钮
     let del_rect = Rect::from_min_size(egui::pos2(rect.right() - 14.0 - 44.0, foot_y - 13.0), Vec2::new(44.0, 26.0));
     let ren_rect = Rect::from_min_size(egui::pos2(del_rect.left() - 54.0, foot_y - 13.0), Vec2::new(52.0, 26.0));
+    let dup_rect = Rect::from_min_size(egui::pos2(ren_rect.left() - 46.0, foot_y - 13.0), Vec2::new(44.0, 26.0));
     let ptr = ui.ctx().pointer_hover_pos().or_else(|| ui.ctx().pointer_interact_pos());
     let del_hover = ptr.map(|q| del_rect.contains(q)).unwrap_or(false);
     let ren_hover = ptr.map(|q| ren_rect.contains(q)).unwrap_or(false);
+    let dup_hover = ptr.map(|q| dup_rect.contains(q)).unwrap_or(false);
     if del_hover {
         painter.rect_filled(del_rect, CornerRadius::same(8), Color32::from_rgba_unmultiplied(194, 54, 41, 20));
     }
-    if ren_hover {
-        painter.rect_filled(ren_rect, CornerRadius::same(8), Color32::from_rgb(241, 244, 250));
+    if ren_hover || dup_hover {
+        painter.rect_filled(if ren_hover { ren_rect } else { dup_rect }, CornerRadius::same(8), Color32::from_rgb(241, 244, 250));
     }
     let tool_c = Color32::from_rgb(138, 141, 153);
     icons::trash(&painter, Rect::from_center_size(egui::pos2(del_rect.left() + 11.0, foot_y), Vec2::splat(11.0)), if del_hover { DANGER } else { tool_c });
     painter.text(egui::pos2(del_rect.left() + 19.0, foot_y), Align2::LEFT_CENTER, "删除", FontId::proportional(10.5), if del_hover { DANGER } else { tool_c });
     icons::pencil(&painter, Rect::from_center_size(egui::pos2(ren_rect.left() + 11.0, foot_y), Vec2::splat(11.0)), if ren_hover { PRIMARY_DARK } else { tool_c });
     painter.text(egui::pos2(ren_rect.left() + 19.0, foot_y), Align2::LEFT_CENTER, "重命名", FontId::proportional(10.5), if ren_hover { PRIMARY_DARK } else { tool_c });
+    icons::copy(&painter, Rect::from_center_size(egui::pos2(dup_rect.left() + 11.0, foot_y), Vec2::splat(11.0)), if dup_hover { PRIMARY_DARK } else { tool_c });
+    painter.text(egui::pos2(dup_rect.left() + 19.0, foot_y), Align2::LEFT_CENTER, "复制", FontId::proportional(10.5), if dup_hover { PRIMARY_DARK } else { tool_c });
 
     let border = if hovered { Color32::from_rgba_unmultiplied(46, 107, 255, 72) } else { Color32::from_rgba_unmultiplied(24, 24, 22, 18) };
     painter.rect_stroke(rect, CornerRadius::same(20), Stroke::new(1.0, border), egui::StrokeKind::Inside);
@@ -1029,6 +1126,8 @@ fn paint_project_card(
             *to_delete = Some(pj.id.clone());
         } else if pointer.map(|q| ren_rect.contains(q)).unwrap_or(false) {
             *to_rename = Some(pj.clone());
+        } else if pointer.map(|q| dup_rect.contains(q)).unwrap_or(false) {
+            *to_dup = Some(pj.id.clone());
         } else {
             *to_open = Some(pj.id.clone());
         }

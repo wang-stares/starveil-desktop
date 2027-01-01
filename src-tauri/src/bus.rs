@@ -31,6 +31,11 @@ pub enum AppEvent {
         items: Vec<(f64, PathBuf)>,
         error: Option<String>,
     },
+    WaveformReady {
+        project_id: String,
+        asset_index: usize,
+        peaks: Vec<f32>,
+    },
     BgImageSelected {
         project_id: String,
         result: Result<String, String>,

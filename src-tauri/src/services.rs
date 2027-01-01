@@ -38,6 +38,22 @@ pub fn save_project(paths: &AppPaths, project: Project) -> Result<Project, Strin
     crate::paths::write_project_to_dir(&dir, project)
 }
 
+/// 读取跨工程共享的自定义场景预设（对应旧版 localStorage 的 starveil.scenePresets）。
+pub fn load_scene_presets(paths: &AppPaths) -> Vec<(String, Scene)> {
+    let file = paths.data_dir.join("scene-presets.json");
+    let Ok(text) = std::fs::read_to_string(file) else { return Vec::new(); };
+    let mut list: Vec<(String, Scene)> = serde_json::from_str(&text).unwrap_or_default();
+    list.truncate(12);
+    list
+}
+
+pub fn save_scene_presets(paths: &AppPaths, list: &[(String, Scene)]) {
+    let file = paths.data_dir.join("scene-presets.json");
+    if let Ok(text) = serde_json::to_string_pretty(list) {
+        let _ = std::fs::write(file, text);
+    }
+}
+
 pub fn delete_project(paths: &AppPaths, id: &str) -> Result<(), String> {
     if !valid_id(id) {
         return Err("工程 ID 不合法".into());
@@ -496,6 +512,119 @@ pub fn asset_poster(paths: &AppPaths, project_id: &str, asset_index: usize) -> R
     Ok(out.to_string_lossy().to_string())
 }
 
+fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), String> {
+    std::fs::create_dir_all(dst).map_err(|e| format!("无法创建副本目录: {e}"))?;
+    let entries = std::fs::read_dir(src).map_err(|e| format!("无法读取工程目录: {e}"))?;
+    for ent in entries.flatten() {
+        let from = ent.path();
+        let to = dst.join(ent.file_name());
+        if from.is_dir() {
+            copy_dir_recursive(&from, &to)?;
+        } else if from.is_file() {
+            std::fs::copy(&from, &to).map_err(|e| format!("复制 {} 失败: {e}", from.display()))?;
+        }
+    }
+    Ok(())
+}
+
+/// 复制整个工程（素材、配乐、背景与剪辑数据都带走），生成一个名称带「副本」的新工程。
+pub fn duplicate_project(paths: &AppPaths, id: &str) -> Result<Project, String> {
+    if !valid_id(id) {
+        return Err("工程 ID 不合法".into());
+    }
+    let src_dir = paths.project_dir(id);
+    if !src_dir.is_dir() {
+        return Err("工程不存在".into());
+    }
+    let mut proj = read_project_from_dir(&src_dir)?;
+    proj.normalize_assets();
+    let new_id = new_id("proj");
+    let dst_dir = paths.project_dir(&new_id);
+    copy_dir_recursive(&src_dir, &dst_dir)?;
+    let base: String = proj.name.trim().chars().take(28).collect();
+    proj.id = new_id;
+    proj.name = if base.is_empty() { "未命名工程 副本".into() } else { format!("{base} 副本") };
+    let now = now_iso();
+    proj.created_at = now.clone();
+    proj.updated_at = now;
+    match crate::paths::write_project_to_dir(&dst_dir, proj) {
+        Ok(saved) => Ok(saved),
+        Err(e) => {
+            let _ = std::fs::remove_dir_all(&dst_dir);
+            Err(e)
+        }
+    }
+}
+
+/// 提取素材原声波形峰值（0–1，按时间均匀采样），并缓存在工程目录 waveforms/ 下。
+pub fn asset_waveform(paths: &AppPaths, project_id: &str, asset_index: usize) -> Result<Vec<f32>, String> {
+    if !valid_id(project_id) {
+        return Err("工程 ID 不合法".into());
+    }
+    let dir = paths.project_dir(project_id);
+    if !dir.is_dir() {
+        return Err("工程不存在".into());
+    }
+    let project = read_project_from_dir(&dir)?;
+    let asset = project.asset_at(asset_index);
+    if !asset.has_audio {
+        return Ok(Vec::new());
+    }
+    let cache_dir = dir.join("waveforms");
+    let cache_file = cache_dir.join(format!("asset-{asset_index}.json"));
+    if let Ok(text) = std::fs::read_to_string(&cache_file) {
+        if let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) {
+            if let Some(arr) = v.get("peaks").and_then(|p| p.as_array()) {
+                return Ok(arr.iter().filter_map(|x| x.as_f64().map(|f| f as f32)).collect());
+            }
+        }
+    }
+    let src = dir.join(&asset.file);
+    if !src.is_file() {
+        return Err("素材文件不存在".into());
+    }
+    let ffmpeg = ffmpeg_or_err(paths)?;
+    let output = command(&ffmpeg)
+        .args(["-v", "error", "-i"])
+        .arg(&src)
+        .args(["-vn", "-ac", "1", "-ar", "8000", "-f", "s16le", "pipe:1"])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .output()
+        .map_err(|e| format!("无法提取音频波形: {e}"))?;
+    if !output.status.success() && output.stdout.is_empty() {
+        return Err("素材没有可读取的音轨".into());
+    }
+    let raw = output.stdout;
+    let samples: Vec<i16> = raw.chunks_exact(2).map(|c| i16::from_le_bytes([c[0], c[1]])).collect();
+    let dur = if asset.duration.is_finite() && asset.duration > 0.05 {
+        asset.duration
+    } else {
+        samples.len() as f64 / 8000.0
+    };
+    let buckets = ((dur * 22.0).round() as usize).clamp(120, 2400);
+    let mut peaks: Vec<f32> = vec![0.0; buckets];
+    if !samples.is_empty() {
+        for (i, v) in samples.iter().enumerate() {
+            let b = (i * buckets / samples.len()).min(buckets - 1);
+            let a = (*v as f32 / 32768.0).abs();
+            if a > peaks[b] { peaks[b] = a; }
+        }
+    }
+    let maxp = peaks.iter().cloned().fold(0.0_f32, f32::max);
+    if maxp > 0.0005 {
+        for p in peaks.iter_mut() {
+            *p = (*p / maxp).min(1.0).sqrt();
+        }
+    } else {
+        for p in peaks.iter_mut() { *p = 0.0; }
+    }
+    let _ = std::fs::create_dir_all(&cache_dir);
+    let payload = serde_json::json!({ "version": 1, "peaks": peaks });
+    let _ = std::fs::write(&cache_file, payload.to_string());
+    Ok(peaks)
+}
+
 pub fn asset_thumbs(paths: &AppPaths, project_id: &str, asset_index: usize, count: Option<u32>) -> Result<Vec<String>, String> {
     if !valid_id(project_id) {
         return Err("工程 ID 不合法".into());
@@ -832,6 +961,21 @@ pub fn start_export(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scene_presets_roundtrip_persists() {
+        let dir = std::env::temp_dir().join(format!("starveil-preset-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let paths = AppPaths { data_dir: dir.clone(), resource_dir: dir.clone() };
+        assert!(load_scene_presets(&paths).is_empty());
+        let list = vec![("我的场景".to_string(), Scene::default())];
+        save_scene_presets(&paths, &list);
+        let got = load_scene_presets(&paths);
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].0, "我的场景");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn preview_scale_filter_caps_long_edge_and_fps() {

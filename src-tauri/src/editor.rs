@@ -81,6 +81,12 @@ pub struct EditorState {
     pub thumb_paths: HashMap<usize, Vec<(f64, PathBuf)>>,
     pub thumb_textures: HashMap<String, egui::TextureHandle>,
     pub thumbs_loading: HashSet<usize>,
+    pub waveforms: HashMap<usize, Vec<f32>>,
+    pub waveform_loading: HashSet<usize>,
+    pub waveforms_started: bool,
+    pub cap_find: String,
+    pub cap_replace: String,
+    pub cap_tools_open: bool,
     pub bg_tex: Option<egui::TextureHandle>,
     pub bg_tex_key: String,
     pub library_music: Vec<LibraryItem>,
@@ -167,6 +173,7 @@ impl EditorState {
             .into_iter()
             .filter(|i| i.kind == "audio")
             .collect();
+        let saved_scene_presets = services::load_scene_presets(&paths);
         let mut ed = Self {
             project,
             paths,
@@ -192,6 +199,12 @@ impl EditorState {
             thumb_paths: HashMap::new(),
             thumb_textures: HashMap::new(),
             thumbs_loading: HashSet::new(),
+            waveforms: HashMap::new(),
+            waveform_loading: HashSet::new(),
+            waveforms_started: false,
+            cap_find: String::new(),
+            cap_replace: String::new(),
+            cap_tools_open: false,
             bg_tex: None,
             bg_tex_key: String::new(),
             library_music,
@@ -230,7 +243,7 @@ impl EditorState {
             helper_pace: false,
             helper_timeline: true,
             helper_subtitle_auto: true,
-            user_scenes: Vec::new(),
+            user_scenes: saved_scene_presets,
             srt_input_open: false,
             new_scene_name: String::new(),
         };
@@ -313,6 +326,84 @@ impl EditorState {
         }
     }
 
+    pub fn start_waveforms(&mut self) {
+        if self.waveforms_started {
+            return;
+        }
+        self.waveforms_started = true;
+        let assets = self.project.asset_list();
+        for (ai, asset) in assets.iter().enumerate() {
+            if !asset.has_audio || self.waveforms.contains_key(&ai) || self.waveform_loading.contains(&ai) {
+                continue;
+            }
+            self.waveform_loading.insert(ai);
+            let paths = self.paths.clone();
+            let bus = self.bus.clone();
+            let pid = self.project.id.clone();
+            std::thread::spawn(move || {
+                let peaks = services::asset_waveform(&paths, &pid, ai).unwrap_or_default();
+                bus.push(AppEvent::WaveformReady { project_id: pid, asset_index: ai, peaks });
+            });
+        }
+    }
+
+    /// 复制当前选中的片段 / 字幕 / 标题（Ctrl+D）。
+    pub fn duplicate_selection(&mut self) {
+        let total = timeline_duration(&self.project);
+        if let Some(cid) = self.selected_caption.clone() {
+            if let Some(idx) = self.project.captions.iter().position(|c| c.id == cid) {
+                let mut copy = self.project.captions[idx].clone();
+                copy.id = paths::new_id("cap");
+                let dur = (copy.end - copy.start).max(0.1);
+                let mut ns = copy.end;
+                if ns + dur > total { ns = (total - dur).max(0.0); }
+                if (ns - copy.start).abs() < 1e-4 { ns = (copy.start + 0.2).min((total - dur).max(0.0)); }
+                copy.start = ns.clamp(0.0, (total - 0.1).max(0.0));
+                copy.end = (copy.start + dur).min(total.max(copy.start + 0.1));
+                self.project.captions.insert(idx + 1, copy.clone());
+                self.selected_caption = Some(copy.id);
+                self.selected_segment = None;
+                self.selected_title = None;
+                self.right_tab = 4;
+                self.mark_dirty();
+                self.toast("已复制字幕", true);
+                return;
+            }
+        }
+        if let Some(tid) = self.selected_title.clone() {
+            if let Some(idx) = self.project.titles.iter().position(|t| t.id == tid) {
+                let mut copy = self.project.titles[idx].clone();
+                copy.id = paths::new_id("ttl");
+                let dur = (copy.end - copy.start).max(0.2);
+                let mut ns = copy.end;
+                if ns + dur > total { ns = (total - dur).max(0.0); }
+                if (ns - copy.start).abs() < 1e-4 { ns = (copy.start + 0.2).min((total - dur).max(0.0)); }
+                copy.start = ns.clamp(0.0, (total - 0.2).max(0.0));
+                copy.end = (copy.start + dur).min(total.max(copy.start + 0.2));
+                self.project.titles.insert(idx + 1, copy.clone());
+                self.selected_title = Some(copy.id);
+                self.selected_segment = None;
+                self.selected_caption = None;
+                self.left_tab = 3;
+                self.mark_dirty();
+                self.toast("已复制标题", true);
+                return;
+            }
+        }
+        if let Some(sid) = self.selected_segment.clone() {
+            if let Some(idx) = self.project.segments.iter().position(|x| x.id == sid) {
+                let mut copy = self.project.segments[idx].clone();
+                copy.id = paths::new_id("seg");
+                self.project.segments.insert(idx + 1, copy.clone());
+                self.selected_segment = Some(copy.id);
+                self.mark_dirty();
+                self.toast("已复制片段", true);
+                return;
+            }
+        }
+        self.toast("先选中一个片段、字幕或标题再复制", false);
+    }
+
     pub fn handle_event(&mut self, ev: &AppEvent) -> bool {
         match ev {
             AppEvent::ProjectPreviews { project_id, paths: list, error } => {
@@ -343,6 +434,16 @@ impl EditorState {
                 self.thumbs_loading.remove(asset_index);
                 if error.is_none() && !items.is_empty() {
                     self.thumb_paths.insert(*asset_index, items.clone());
+                }
+                true
+            }
+            AppEvent::WaveformReady { project_id, asset_index, peaks } => {
+                if *project_id != self.project.id {
+                    return false;
+                }
+                self.waveform_loading.remove(asset_index);
+                if !peaks.is_empty() {
+                    self.waveforms.insert(*asset_index, peaks.clone());
                 }
                 true
             }
@@ -468,6 +569,9 @@ impl EditorState {
         if self.thumb_paths.is_empty() && self.thumbs_loading.is_empty() {
             self.start_thumbs();
         }
+        if !self.waveforms_started && self.waveform_loading.is_empty() {
+            self.start_waveforms();
+        }
         // 播放推进
         let total = timeline_duration(&self.project).max(0.01);
         if self.playing {
@@ -490,6 +594,24 @@ impl EditorState {
         if shortcut_ok && ui.input(|i| i.modifiers.command && i.key_pressed(egui::Key::S)) {
             self.save_now(true);
         }
+        let (dup_key, del_key_evt) = ui.input(|i| {
+            let mut dup = false;
+            let mut del = false;
+            for ev in &i.events {
+                if let egui::Event::Key { key, pressed: true, modifiers, .. } = ev {
+                    let ctrl = modifiers.command || modifiers.ctrl;
+                    if *key == egui::Key::D && ctrl {
+                        dup = true;
+                    } else if (*key == egui::Key::D || *key == egui::Key::Delete) && !ctrl && !modifiers.alt {
+                        del = true;
+                    }
+                }
+            }
+            (dup, del)
+        });
+        if shortcut_ok && dup_key {
+            self.duplicate_selection();
+        }
         if shortcut_ok {
             let undo = ui.input(|i| (i.modifiers.command || i.modifiers.ctrl) && i.key_pressed(egui::Key::Z) && !i.modifiers.shift);
             let redo = ui.input(|i| {
@@ -506,7 +628,7 @@ impl EditorState {
                 self.open_export();
             }
             let split_key = ui.input(|i| i.key_pressed(egui::Key::S) && !i.modifiers.command && !i.modifiers.ctrl && !i.modifiers.alt);
-            let del_key = ui.input(|i| (i.key_pressed(egui::Key::D) || i.key_pressed(egui::Key::Delete)) && !i.modifiers.command && !i.modifiers.ctrl);
+            let del_key = del_key_evt;
             let mark_key = ui.input(|i| i.key_pressed(egui::Key::M) && !i.modifiers.command && !i.modifiers.ctrl && !i.modifiers.alt);
             let esc_key = ui.input(|i| i.key_pressed(egui::Key::Escape));
             if split_key && timeline::split_segment_at(&mut self.project, self.playhead).is_some() {
@@ -552,7 +674,7 @@ impl EditorState {
                     let (logo_r, _) = ui.allocate_exact_size(Vec2::splat(26.0), Sense::hover());
                     theme::draw_logo_at(ui.painter(), logo_r);
                     ui.add_space(8.0);
-                    let name_w = ((self.project.name.chars().count() as f32) * 12.5 + 22.0).clamp(84.0, 260.0);
+                    let name_w = ((self.project.name.chars().count() as f32) * 19.5 + 26.0).clamp(84.0, 340.0);
                     let resp = ui.add(
                         egui::TextEdit::singleline(&mut self.project.name)
                             .desired_width(name_w)
@@ -1115,6 +1237,86 @@ impl EditorState {
                 }
             });
         }
+        ui.add_space(8.0);
+        if theme::action_pill(ui, "查找替换 / 时间平移", Some(icons::search), Some(ui.available_width()), 30.0, theme::PillKind::Ghost).clicked() {
+            self.cap_tools_open = !self.cap_tools_open;
+        }
+        if self.cap_tools_open {
+            let mut do_replace = false;
+            let mut shift_req = 0.0_f64;
+            Frame::new()
+                .fill(Color32::from_rgb(249, 250, 252))
+                .stroke(Stroke::new(1.0, Color32::from_rgba_unmultiplied(24, 24, 22, 14)))
+                .corner_radius(CornerRadius::same(12))
+                .inner_margin(Margin::same(10))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    let w = ((ui.available_width() - 8.0) * 0.5).max(60.0);
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        ui.add(egui::TextEdit::singleline(&mut self.cap_find).hint_text("查找文字").desired_width(w));
+                        ui.add(egui::TextEdit::singleline(&mut self.cap_replace).hint_text("替换为").desired_width(w));
+                    });
+                    ui.add_space(6.0);
+                    if theme::soft_button(ui, "全部替换").clicked() { do_replace = true; }
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 3.0;
+                        ui.label(RichText::new("整体平移").size(10.0).color(MUTED));
+                        for (label, d) in [("-1s", -1.0_f64), ("-0.1s", -0.1), ("+0.1s", 0.1), ("+1s", 1.0)] {
+                            let b = egui::Button::new(RichText::new(label).size(9.5).color(PRIMARY_DARK))
+                                .fill(SURFACE)
+                                .stroke(Stroke::new(1.0, Color32::from_rgba_unmultiplied(46, 107, 255, 60)))
+                                .corner_radius(CornerRadius::same(6));
+                            if ui.add(b).clicked() { shift_req = d; }
+                        }
+                    });
+                });
+            if do_replace {
+                let find = self.cap_find.clone();
+                if find.is_empty() {
+                    self.toast("先输入要查找的文字", false);
+                } else {
+                    let rep = self.cap_replace.clone();
+                    let mut n = 0usize;
+                    for c in self.project.captions.iter_mut() {
+                        let a = c.text.matches(&find).count();
+                        if a > 0 { c.text = c.text.replace(&find, &rep); n += a; }
+                        if let Some(t2) = c.text2.as_mut() {
+                            let b = t2.matches(&find).count();
+                            if b > 0 { *t2 = t2.replace(&find, &rep); n += b; }
+                        }
+                    }
+                    if n > 0 {
+                        self.mark_dirty();
+                        self.toast(format!("已替换 {n} 处字幕"), true);
+                    } else {
+                        self.toast("没有找到匹配的字幕文字", false);
+                    }
+                }
+            }
+            if shift_req != 0.0 {
+                if self.project.captions.is_empty() {
+                    self.toast("还没有字幕可平移", false);
+                } else {
+                    let total = timeline_duration(&self.project);
+                    let min_s = self.project.captions.iter().map(|c| c.start).fold(f64::INFINITY, f64::min);
+                    let max_e = self.project.captions.iter().map(|c| c.end).fold(f64::NEG_INFINITY, f64::max);
+                    let bound = total.max(max_e);
+                    let d = if shift_req < 0.0 { shift_req.max(-min_s) } else { shift_req.min((bound - max_e).max(0.0)) };
+                    if d.abs() < 1e-6 {
+                        self.toast(if shift_req > 0.0 { "已到时间线末尾，无法继续右移" } else { "已到时间线开头，无法继续左移" }, false);
+                    } else {
+                        for c in self.project.captions.iter_mut() {
+                            c.start = (c.start + d).clamp(0.0, bound);
+                            c.end = (c.end + d).clamp(c.start + 0.05, bound);
+                        }
+                        self.mark_dirty();
+                        self.toast(format!("字幕已整体平移 {}{:.1}s", if d > 0.0 { "+" } else { "" }, d), true);
+                    }
+                }
+            }
+        }
         ui.add_space(12.0);
         ui.horizontal(|ui| {
             ui.label(theme::bold(&format!("全部字幕 {}", self.project.captions.len()), 12.0, TEXT2));
@@ -1563,6 +1765,8 @@ impl EditorState {
             }
             if let Some(i) = remove {
                 self.user_scenes.remove(i);
+                services::save_scene_presets(&self.paths, &self.user_scenes);
+                self.toast("已删除我的场景预设", true);
             }
         }
         ui.add_space(8.0);
@@ -1576,6 +1780,7 @@ impl EditorState {
                     self.toast("我的预设已满 12 个，先删除一个再保存", false);
                 } else {
                     self.user_scenes.push((name.clone(), self.project.scene.clone()));
+                    services::save_scene_presets(&self.paths, &self.user_scenes);
                     self.new_scene_name.clear();
                     self.toast(format!("已保存场景预设「{name}」"), true);
                 }
@@ -1860,11 +2065,15 @@ impl EditorState {
         self.thumb_paths.clear();
         self.thumb_textures.clear();
         self.thumbs_loading.clear();
+        self.waveforms.clear();
+        self.waveform_loading.clear();
+        self.waveforms_started = false;
         self.bg_tex = None;
         self.bg_tex_key.clear();
         self.dirty = false;
         self.start_preview_prep();
         self.start_thumbs();
+        self.start_waveforms();
     }
 
     fn show_stage(&mut self, ui: &mut Ui, frame: &eframe::Frame, total: f64) {
@@ -2432,7 +2641,11 @@ impl EditorState {
             self.thumb_paths.clear();
             self.thumb_textures.clear();
             self.thumbs_loading.clear();
+            self.waveforms.clear();
+            self.waveform_loading.clear();
+            self.waveforms_started = false;
             self.start_thumbs();
+            self.start_waveforms();
         }
         let total = timeline_duration(&self.project);
         self.playhead = self.playhead.clamp(0.0, total.max(0.0));
@@ -3395,6 +3608,9 @@ impl EditorState {
                         }
                     }
                 }
+                if timeline_tool_button(ui, icons::copy, "复制", has_selection).clicked() {
+                    self.duplicate_selection();
+                }
                 toolbar_divider(ui);
                 if timeline_tool_icon(ui, icons::undo, "撤销 Ctrl+Z").clicked() { self.undo(); }
                 if timeline_tool_icon(ui, icons::redo, "重做 Ctrl+Shift+Z").clicked() { self.redo(); }
@@ -3436,6 +3652,17 @@ impl EditorState {
                 }
                 if timeline_tool_button(ui, icons::flag, "标记", true).clicked() {
                     self.add_marker_at_playhead();
+                }
+                toolbar_divider(ui);
+                let wf_on = self.settings.timeline_waveform;
+                if timeline_toggle_button(ui, icons::waveform, "波形", wf_on).on_hover_text("在画面片段上显示原声波形").clicked() {
+                    self.settings.timeline_waveform = !wf_on;
+                    self.settings.save(&self.paths);
+                }
+                let snap_on = self.settings.timeline_snap;
+                if timeline_toggle_button(ui, icons::magnet, "吸附", snap_on).on_hover_text("拖动字幕、标题或裁剪片段时吸附播放头与相邻边界").clicked() {
+                    self.settings.timeline_snap = !snap_on;
+                    self.settings.save(&self.paths);
                 }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if timeline_tool_icon(ui, icons::maximize, "适配全部").clicked() {
@@ -3534,6 +3761,9 @@ impl EditorState {
         let selected_segment = self.selected_segment.clone();
         let selected_caption = self.selected_caption.clone();
         let selected_title = self.selected_title.clone();
+        let waveforms = self.waveforms.clone();
+        let show_waveform = self.settings.timeline_waveform;
+        let snap_enabled = self.settings.timeline_snap;
 
         // gutter 标签（旧 .tl-label：icon 蓝、文字 #4b4e5a 11px、计数 em 小胶囊）
         {
@@ -3634,6 +3864,36 @@ impl EditorState {
                             let uv = Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
                             let dst = cover_rect(tex.size_vec2(), cell);
                             clip_p.add(egui::Shape::image(tex.id(), dst, uv, Color32::from_white_alpha(218)));
+                        }
+                    }
+                }
+            }
+            // v0.20：原声波形（画在缩略图条下半部，可随时用工具栏「波形」开关隐藏）
+            if show_waveform {
+                if let Some(peaks) = waveforms.get(&sp.asset_index) {
+                    let adur = assets.get(sp.asset_index).map(|a| a.duration).unwrap_or(0.0);
+                    if !peaks.is_empty() && adur > 0.01 && r.width() > 24.0 {
+                        let band_top = r.top() + 23.0;
+                        let band_bottom = r.bottom() - 20.0;
+                        if band_bottom - band_top > 5.0 {
+                            let band = Rect::from_min_max(egui::pos2(r.left() + 1.0, band_top), egui::pos2(r.right() - 1.0, band_bottom));
+                            let band_clip = band.intersect(r.intersect(content_clip));
+                            if band_clip.width() > 2.0 {
+                                let bp = cp.with_clip_rect(band_clip);
+                                bp.rect_filled(band, CornerRadius::same(3), Color32::from_rgba_unmultiplied(250, 252, 255, 168));
+                                let cy = band.center().y;
+                                let amp = (band.height() * 0.5 - 1.5).max(1.0) * 0.82;
+                                let mut x = band.left() + 1.5;
+                                while x < band.right() - 1.0 {
+                                    let frac = ((x - r.left()) / r.width().max(1.0)).clamp(0.0, 1.0) as f64;
+                                    let src_t = sp.source_start + (sp.source_end - sp.source_start) * frac;
+                                    let pi = ((src_t / adur) * (peaks.len() as f64 - 1.0)).round().clamp(0.0, (peaks.len() - 1) as f64) as usize;
+                                    let p = peaks[pi].clamp(0.0, 1.0);
+                                    let h = (p * amp).max(0.6);
+                                    bp.line_segment([egui::pos2(x, cy - h), egui::pos2(x, cy + h)], Stroke::new(1.0, Color32::from_rgba_unmultiplied(46, 107, 255, 150)));
+                                    x += 2.7;
+                                }
+                            }
                         }
                     }
                 }
@@ -3893,6 +4153,40 @@ impl EditorState {
                         LayerDragKind::TrimLeft => { ns = (ld.orig_start + dt).clamp(0.0, ld.orig_end - 0.1); }
                         LayerDragKind::TrimRight => { ne = (ld.orig_end + dt).clamp(ld.orig_start + 0.1, total.max(ld.orig_start + 0.1)); }
                     }
+                    if snap_enabled {
+                        let thresh = 6.0 / (px_per_sec as f64).max(1.0);
+                        let mut cands = vec![0.0, total, self.playhead];
+                        for (ci, c) in captions.iter().enumerate() {
+                            if !(ld.caption && ci == ld.index) { cands.push(c.start); cands.push(c.end); }
+                        }
+                        for (ti, t) in titles.iter().enumerate() {
+                            if !(!ld.caption && ti == ld.index) { cands.push(t.start); cands.push(t.end); }
+                        }
+                        for sp in &layout.spans { cands.push(sp.start); cands.push(sp.end); }
+                        match ld.kind {
+                            LayerDragKind::Move => {
+                                let sn_s = nearest_snap(ns, &cands, thresh);
+                                let sn_e = nearest_snap(ne, &cands, thresh);
+                                if let Some(v) = sn_s {
+                                    if sn_e.map(|w| (w - ne).abs() < (v - ns).abs()).unwrap_or(true) {
+                                        ns = v; ne = ns + dur;
+                                    } else {
+                                        ne = sn_e.unwrap_or(ne); ns = ne - dur;
+                                    }
+                                } else if let Some(v) = sn_e {
+                                    ne = v; ns = ne - dur;
+                                }
+                                ns = ns.clamp(0.0, (total - dur).max(0.0));
+                                ne = ns + dur;
+                            }
+                            LayerDragKind::TrimLeft => {
+                                if let Some(v) = nearest_snap(ns, &cands, thresh) { ns = v.clamp(0.0, ld.orig_end - 0.1); }
+                            }
+                            LayerDragKind::TrimRight => {
+                                if let Some(v) = nearest_snap(ne, &cands, thresh) { ne = v.clamp(ld.orig_start + 0.1, total.max(ld.orig_start + 0.1)); }
+                            }
+                        }
+                    }
                     let changed = if ld.caption {
                         if let Some(c) = self.project.captions.get_mut(ld.index) {
                             let moved = (c.start - ns).abs() > 1e-4 || (c.end - ne).abs() > 1e-4;
@@ -3908,7 +4202,17 @@ impl EditorState {
                 if let Some(td) = self.trim_drag {
                     if let Some(sp) = layout.spans.get(td.index).cloned() {
                         if let Some(mut seg) = segments.get(td.index).cloned() {
-                            let t_at = ((pos.x - view_x + scroll) / px_per_sec) as f64;
+                            let mut t_at = ((pos.x - view_x + scroll) / px_per_sec) as f64;
+                            if snap_enabled {
+                                let thresh = 6.0 / (px_per_sec as f64).max(1.0);
+                                let mut cands = vec![0.0, total, self.playhead];
+                                for (j, other) in layout.spans.iter().enumerate() {
+                                    if j != td.index { cands.push(other.start); cands.push(other.end); }
+                                }
+                                for c in &captions { cands.push(c.start); cands.push(c.end); }
+                                for t in &titles { cands.push(t.start); cands.push(t.end); }
+                                if let Some(v) = nearest_snap(t_at, &cands, thresh) { t_at = v; }
+                            }
                             let asset = assets.get(seg.asset_index).cloned().unwrap_or_else(|| assets.first().cloned().unwrap_or_default());
                             if td.left {
                                 let delta = (t_at - sp.start) * sp.speed;
@@ -4526,6 +4830,36 @@ fn timeline_tool_button(ui: &mut Ui, icon: theme::IconFn, label: &str, enabled: 
         ui.painter().rect_stroke(r, CornerRadius::same(8), Stroke::new(1.0, BORDER), egui::StrokeKind::Inside);
     }
     let col = if !enabled { FAINT } else if hovered { PRIMARY_DARK } else { Color32::from_rgb(78, 86, 104) };
+    icon(ui.painter(), Rect::from_center_size(egui::pos2(r.left() + 19.5, r.center().y), Vec2::splat(15.0)), col);
+    ui.painter().text(egui::pos2(r.left() + 32.0, r.center().y), Align2::LEFT_CENTER, label, FontId::proportional(11.5), col);
+    resp
+}
+
+fn nearest_snap(v: f64, cands: &[f64], thresh: f64) -> Option<f64> {
+    let mut best: Option<(f64, f64)> = None;
+    for &c in cands {
+        if !c.is_finite() { continue; }
+        let d = (c - v).abs();
+        if d <= thresh && best.map(|(bd, _)| d < bd).unwrap_or(true) {
+            best = Some((d, c));
+        }
+    }
+    best.map(|(_, c)| c)
+}
+
+fn timeline_toggle_button(ui: &mut Ui, icon: theme::IconFn, label: &str, active: bool) -> egui::Response {
+    let text_w = ui.painter().layout_no_wrap(label.to_string(), FontId::proportional(11.5), TEXT).size().x;
+    let w = 12.0 + 15.0 + 5.0 + text_w + 10.0;
+    let (r, resp) = ui.allocate_exact_size(Vec2::new(w, 28.0), Sense::click());
+    let hovered = resp.hovered();
+    if active {
+        ui.painter().rect_filled(r, CornerRadius::same(8), Color32::from_rgba_unmultiplied(46, 107, 255, 22));
+        ui.painter().rect_stroke(r, CornerRadius::same(8), Stroke::new(1.0, Color32::from_rgba_unmultiplied(46, 107, 255, 86)), egui::StrokeKind::Inside);
+    } else if hovered {
+        ui.painter().rect_filled(r, CornerRadius::same(8), SURFACE);
+        ui.painter().rect_stroke(r, CornerRadius::same(8), Stroke::new(1.0, BORDER), egui::StrokeKind::Inside);
+    }
+    let col = if active { PRIMARY_DARK } else if hovered { PRIMARY_DARK } else { Color32::from_rgb(78, 86, 104) };
     icon(ui.painter(), Rect::from_center_size(egui::pos2(r.left() + 19.5, r.center().y), Vec2::splat(15.0)), col);
     ui.painter().text(egui::pos2(r.left() + 32.0, r.center().y), Align2::LEFT_CENTER, label, FontId::proportional(11.5), col);
     resp

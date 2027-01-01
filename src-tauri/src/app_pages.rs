@@ -532,10 +532,11 @@ impl StarVeilApp {
         ui.label(RichText::new("剪辑台常用操作；在输入框打字时不会触发单键快捷键。").size(11.5).color(MUTED));
         ui.add_space(10.0);
         group_card(ui, |ui| {
-            let rows: [(&[&str], &str); 9] = [
+            let rows: [(&[&str], &str); 10] = [
                 (&["空格"], "播放 / 暂停预览"),
                 (&["S"], "在播放头处分割所选片段"),
                 (&["D", "Delete"], "删除所选片段、字幕或标题"),
+                (&["Ctrl", "D"], "复制所选片段、字幕或标题"),
                 (&["M"], "在播放头处添加标记"),
                 (&["Ctrl", "Z"], "撤销上一步操作"),
                 (&["Ctrl", "Shift", "Z"], "重做"),

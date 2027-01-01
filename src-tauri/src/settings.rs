@@ -36,6 +36,10 @@ pub struct AppSettings {
     pub last_seen_version: String,
     /// 最近一次打开过的工程。
     pub last_project: String,
+    /// 时间线在片段上显示原声音频波形。
+    pub timeline_waveform: bool,
+    /// 时间线拖动时自动吸附到播放头与相邻边界。
+    pub timeline_snap: bool,
 }
 
 impl Default for AppSettings {
@@ -58,6 +62,8 @@ impl Default for AppSettings {
             close_to_tray: true,
             last_seen_version: String::new(),
             last_project: String::new(),
+            timeline_waveform: true,
+            timeline_snap: true,
         }
     }
 }
