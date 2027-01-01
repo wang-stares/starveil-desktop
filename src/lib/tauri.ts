@@ -198,6 +198,17 @@ export const api = {
     }
   },
 
+  /** 时间线胶片条：FFmpeg 均匀抽帧并缓存，返回 12 张可给 <img> 使用的 URL；失败返回空数组。 */
+  async assetThumbUrls(projectId: string, assetIndex: number, count = 12): Promise<string[]> {
+    if (!IS_TAURI) return [];
+    try {
+      const paths = await invoke<string[]>("asset_thumbs", { projectId, assetIndex, count });
+      return paths.map((p) => convertFileSrc(p));
+    } catch {
+      return [];
+    }
+  },
+
   async addVideoAsset(projectId: string, srcPath: string): Promise<Asset> {
     if (!IS_TAURI) {
       const stem = srcPath.split(/[\\/]/).pop()?.replace(/\.[^.]+$/, "") || "导入视频";

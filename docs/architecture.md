@@ -264,3 +264,9 @@ GitHub Actions `.github/workflows/build.yml` 在 `windows-latest` 上依次执�
 - **三端一致的布局与动画**：`titles.ts`、`compose.ts drawTitleLayer`、`exporter.rs build_title_raster / composite_title / title_anim_state` 与 Android `core/Titles.kt` / `FrameRenderer.drawTitles` 共用同一组公式与常量（详见 §5）；桌面预览与 Android 均以标题框中心为锚点做缩放 / 上浮位移。
 - **编辑体验**：左侧「标题」页签内联编辑选中标题；时间线新增标题轨（整条拖动、两端手柄改起止、播放头 `8 px/pps` 自动吸附、手势级撤销）；`edit.ts` 的 `remapMarks` 同步重映射字幕、标题与标记。
 - **测试**：前端 `titles.test.ts` 11 项（预设 / 限幅 / 动画 / 删除片段与修剪联动），Rust `exporter.rs title_tests` 4 项，Android `TitlesTest.kt` 8 项。
+## 17. 时间线预览缩略图（v0.18.2）
+
+- 桌面端新增 Tauri 命令 `asset_thumbs(project_id, asset_index, count)`：读取工程素材，按 `strip_offsets(duration, n)` 在时长内均匀取 `n` 个等宽区块中点（`n` 默认 12、限幅 2–16），逐个用 FFmpeg 输入定位 `-ss` 抽帧缩放到 240px 内并输出 `asset-<preview_key>-n<n>-sXX.jpg` 到 `video-previews` 缓存目录。`preview_key` 由素材路径、大小、修改时间哈希得到，素材更新后自动重取。
+- 抽帧函数 `extract_video_frame` 使用每次唯一的临时文件（`.out.<uuid8>.tmp.jpg`），写完后原子改名；若并发请求已写出目标文件则直接复用，避免读到半张图。
+- 前端 `Monitor` 载入素材时：桌面端并发请求 `asset_poster` 与 `asset_thumbs`，先以单张封面填充时间线，胶片条就绪后替换；若胶片条失败则保留封面，若仍为空才回退到浏览器 `generateThumbs`。浏览器演示模式继续使用 `<video>` + canvas 抽帧，并在失败时退回演示封面。
+- 时间线片段根据成片可见宽度决定显示张数（每约 76px 一张，最多 12 张），并按片段变速后的源时间区间从 12 张中均匀取样，转场重叠与修剪后仍对应真实画面。

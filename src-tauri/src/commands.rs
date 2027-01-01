@@ -284,42 +284,74 @@ fn has_thumb(path: &Path) -> bool {
     std::fs::metadata(path).map(|m| m.is_file() && m.len() > 200).unwrap_or(false)
 }
 
-/// 用 FFmpeg 抽一帧生成 JPG 封面；先写临时文件再原子改名，避免并发读到半张图。
-fn extract_video_thumb(ffmpeg: &Path, src: &Path, out: &Path, duration: f64) -> Result<(), String> {
+/// 用 FFmpeg 在指定时间点抽一帧生成 JPG；临时文件名每次唯一，再原子改名，避免并发读到半张图。
+fn extract_video_frame(
+    ffmpeg: &Path,
+    src: &Path,
+    out: &Path,
+    offset: f64,
+    max_side: u32,
+    quality: u32,
+) -> Result<(), String> {
     if has_thumb(out) {
         return Ok(());
     }
-    let dur = if duration.is_finite() && duration > 0.0 { duration } else { 1.0 };
-    let offset = (dur * 0.1).clamp(0.05, 1.2).min((dur - 0.05).max(0.0));
-    let tmp = out.with_extension("tmp.jpg");
+    let stamp = uuid::Uuid::new_v4().simple().to_string();
+    let tmp = out.with_file_name(format!(
+        ".{}.{}.tmp.jpg",
+        out.file_name().and_then(|s| s.to_str()).unwrap_or("frame"),
+        &stamp[..8]
+    ));
     let _ = std::fs::remove_file(&tmp);
     let mut cmd = command(ffmpeg);
     cmd.args(["-y", "-hide_banner", "-loglevel", "error"]);
-    if offset > 0.0 {
+    if offset.is_finite() && offset > 0.0 {
         cmd.arg("-ss").arg(format!("{offset:.3}"));
     }
     cmd.arg("-i").arg(src);
-    cmd.args([
-        "-an",
-        "-frames:v", "1",
-        "-vf", "scale=480:480:force_original_aspect_ratio=decrease",
-        "-q:v", "3",
-    ])
-    .arg(&tmp);
-    let output = cmd.output().map_err(|e| format!("无法启动 FFmpeg 生成视频封面: {e}"))?;
+    let side = max_side.max(64);
+    let vf = format!("scale={side}:{side}:force_original_aspect_ratio=decrease");
+    let q = quality.to_string();
+    cmd.args(["-an", "-frames:v", "1", "-vf", &vf, "-q:v", &q]).arg(&tmp);
+    let output = cmd.output().map_err(|e| format!("无法启动 FFmpeg 生成视频画面: {e}"))?;
     if !output.status.success() || !has_thumb(&tmp) {
         let _ = std::fs::remove_file(&tmp);
         let err = String::from_utf8_lossy(&output.stderr);
         let tail = err.trim().lines().rev().take(2).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join(" ");
-        return Err(if tail.is_empty() { "无法生成视频封面".into() } else { format!("无法生成视频封面：{tail}") });
+        return Err(if tail.is_empty() { "无法生成视频画面".into() } else { format!("无法生成视频画面：{tail}") });
     }
     if out.is_file() {
         let _ = std::fs::remove_file(out);
     }
-    std::fs::rename(&tmp, out).map_err(|e| {
-        let _ = std::fs::remove_file(&tmp);
-        format!("保存视频封面失败: {e}")
-    })
+    match std::fs::rename(&tmp, out) {
+        Ok(()) => Ok(()),
+        // 并发请求可能刚好先一步写出了同一张图，此时直接复用即可
+        Err(_) if has_thumb(out) => {
+            let _ = std::fs::remove_file(&tmp);
+            Ok(())
+        }
+        Err(e) => {
+            let _ = std::fs::remove_file(&tmp);
+            Err(format!("保存视频画面失败: {e}"))
+        }
+    }
+}
+
+/// 用 FFmpeg 抽一帧生成 JPG 封面。
+fn extract_video_thumb(ffmpeg: &Path, src: &Path, out: &Path, duration: f64) -> Result<(), String> {
+    let dur = if duration.is_finite() && duration > 0.0 { duration } else { 1.0 };
+    let offset = (dur * 0.1).clamp(0.05, 1.2).min((dur - 0.05).max(0.0));
+    extract_video_frame(ffmpeg, src, out, offset, 480, 3)
+}
+
+/// 时间线胶片条取样点：在素材时长内均匀取 count 个等宽区块的中点。
+fn strip_offsets(duration: f64, count: usize) -> Vec<f64> {
+    let n = count.clamp(2, 16);
+    let dur = if duration.is_finite() && duration > 0.02 { duration } else { 1.0 };
+    let last = (dur - 0.04).max(0.0);
+    (0..n)
+        .map(|i| (((i as f64 + 0.5) / n as f64) * dur).min(last).max(0.0))
+        .collect()
 }
 
 /// 读取待导入视频的时长、分辨率与封面，供选择弹窗预览；同时临时放行这些文件的本地播放。
@@ -411,6 +443,52 @@ pub async fn asset_poster(app: AppHandle, project_id: String, asset_index: usize
     })
     .await
     .map_err(|e| format!("读取素材封面失败: {e}"))?
+}
+
+/// 为工程内已有素材生成时间线胶片条缩略图：FFmpeg 在素材时长内均匀抽帧并缓存，返回可给 <img> 使用的文件路径。
+/// 仍保留原素材不转码，WebView 无法解码或 canvas 受跨源头限制时也能显示真实预览。
+#[tauri::command]
+pub async fn asset_thumbs(
+    app: AppHandle,
+    project_id: String,
+    asset_index: usize,
+    count: Option<u32>,
+) -> Result<Vec<String>, String> {
+    if !valid_id(&project_id) {
+        return Err("工程 ID 不合法".into());
+    }
+    let n = count.unwrap_or(12).clamp(2, 16) as usize;
+    tauri::async_runtime::spawn_blocking(move || {
+        let dir = projects_root(&app)?.join(&project_id);
+        if !dir.is_dir() {
+            return Err("工程不存在".into());
+        }
+        let project = read_project(&dir)?;
+        let asset = project.asset_at(asset_index);
+        let src = dir.join(&asset.file);
+        if !src.is_file() {
+            return Err("素材文件不存在".into());
+        }
+        let ffmpeg = ffmpeg_or_err(&app)?;
+        let cache = previews_root(&app)?;
+        let key = preview_key(&src);
+        let offsets = strip_offsets(asset.duration, n);
+        let mut out = Vec::with_capacity(offsets.len());
+        let mut last_err: Option<String> = None;
+        for (i, offset) in offsets.iter().enumerate() {
+            let path = cache.join(format!("asset-{key}-n{n}-s{:02}.jpg", i + 1));
+            match extract_video_frame(&ffmpeg, &src, &path, *offset, 240, 5) {
+                Ok(()) => out.push(path.to_string_lossy().to_string()),
+                Err(err) => last_err = Some(err),
+            }
+        }
+        if out.is_empty() {
+            return Err(last_err.unwrap_or_else(|| "无法生成时间线预览图".into()));
+        }
+        Ok(out)
+    })
+    .await
+    .map_err(|e| format!("读取时间线预览图失败: {e}"))?
 }
 
 /// 把新视频转码对齐到当前工程主素材的画幅与帧率，保存为工程目录内的新素材文件，返回素材信息。
@@ -791,4 +869,29 @@ pub async fn write_text_file(path: String, content: String) -> Result<(), String
     })
     .await
     .map_err(|e| format!("写入文件失败: {e}"))?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::strip_offsets;
+
+    #[test]
+    fn strip_offsets_samples_midpoints_evenly() {
+        let offsets = strip_offsets(120.0, 12);
+        assert_eq!(offsets.len(), 12);
+        assert!((offsets[0] - 5.0).abs() < 1e-6);
+        assert!((offsets[11] - 115.0).abs() < 1e-6);
+        for pair in offsets.windows(2) {
+            assert!(pair[1] > pair[0]);
+        }
+    }
+
+    #[test]
+    fn strip_offsets_clamps_count_and_short_video() {
+        assert_eq!(strip_offsets(10.0, 0).len(), 2);
+        assert_eq!(strip_offsets(10.0, 99).len(), 16);
+        let offsets = strip_offsets(0.06, 12);
+        assert_eq!(offsets.len(), 12);
+        assert!(offsets.iter().all(|t| *t >= 0.0 && *t <= 0.02 + 1e-9));
+    }
 }

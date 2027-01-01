@@ -68,6 +68,7 @@ pub fn run() {
             commands::add_video_asset,
             commands::inspect_import_videos,
             commands::asset_poster,
+            commands::asset_thumbs,
             commands::import_background_image,
             library::list_library,
             library::scan_local_media,

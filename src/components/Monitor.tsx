@@ -170,21 +170,45 @@ export function Monitor() {
         }
         if (!alive) return;
         useMedia.getState().setUrls(nextUrls);
+        const pid = project.id;
         for (let i = 0; i < assetsNow.length; i += 1) {
           const u = nextUrls[i];
           const dur = Math.max(0.1, assetsNow[i].duration);
           const cached = getCachedThumbs(u, dur, 12);
-          if (cached) {
+          if (cached && cached.length) {
             useMedia.getState().setThumbs(i, cached);
-          } else {
-            void generateThumbs(u, dur, 12)
-              .then((thumbs) => {
-                if (alive && useMedia.getState().projectId === project.id) useMedia.getState().setThumbs(i, thumbs);
-              })
-              .catch(() => {
-                /* 缩略图失败不影响预览 */
-              });
+            continue;
           }
+          void (async () => {
+            const stillHere = () => alive && useMedia.getState().projectId === pid;
+            if (api.mode === "tauri") {
+              // 桌面端由 FFmpeg 抽帧：不受 WebView 编码支持与 canvas 跨源头限制影响。
+              // 先拿单张封面垫上，再换 12 张胶片条，让时间线尽快有画面。
+              let stripApplied = false;
+              let poster: string | null = null;
+              const posterP = api
+                .assetPosterUrl(pid, i)
+                .then((p) => {
+                  poster = p;
+                  if (p && !stripApplied && stillHere()) useMedia.getState().setThumbs(i, [p]);
+                  return p;
+                })
+                .catch(() => null);
+              const strip = await api.assetThumbUrls(pid, i, 12).catch(() => []);
+              if (strip.length) {
+                stripApplied = true;
+                if (stillHere()) useMedia.getState().setThumbs(i, strip);
+                return;
+              }
+              await posterP;
+              if (poster) return;
+            }
+            let thumbs = await generateThumbs(u, dur, 12);
+            if (!thumbs.length && api.mode === "browser") thumbs = ["/demo/demo-poster.jpg"];
+            if (thumbs.length && stillHere()) useMedia.getState().setThumbs(i, thumbs);
+          })().catch(() => {
+            /* 缩略图失败不影响预览 */
+          });
         }
       } catch (err) {
         if (!alive) return;
