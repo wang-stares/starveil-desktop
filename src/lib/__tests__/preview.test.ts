@@ -35,6 +35,8 @@ class FakeDeck implements PreviewDeck {
   seekTicksLeft = 0;
   pendingTarget = 0;
   rejectPlay: unknown = null;
+  /** 模拟浏览器一直拒绝真正起播（缓冲卡死时 play() 不改变 paused）。 */
+  stuckPlay = false;
   plays = 0;
 
   get currentTime() {
@@ -53,6 +55,7 @@ class FakeDeck implements PreviewDeck {
   play(): Promise<void> {
     this.plays++;
     if (this.rejectPlay) return Promise.reject(this.rejectPlay);
+    if (this.stuckPlay) return Promise.resolve();
     this.paused = false;
     this.ended = false;
     return Promise.resolve();
@@ -304,6 +307,59 @@ describe("PreviewEngine 播放与定位", () => {
     expect(h.stops()).toBe(1);
     expect(h.times[h.times.length - 1]).toBeCloseTo(2, 2);
     expect(h.a.paused).toBe(true);
+  });
+
+  it("暂停定位用另一种时钟、seek 又没落到目标时，后续 tick 会重新发起 seek 而不是永远卡住", () => {
+    const project = makeProject();
+    const h = harness(project, 0);
+    // 模拟 setPausedView 误传 Date.now() 的旧时钟（epoch 毫秒），后续 tick 用 rAF 时间戳（1000 起）。
+    h.engine.setPausedView(h.params({ t: 1 }), 1_700_000_000_000);
+    expect(h.a.seeking).toBe(true);
+    // 模拟这次 seek 被中断 / 落在错误位置：currentTime 离目标 0.1s
+    h.a.jumpTo(0.9);
+    h.engine.tick(h.params({ t: 1 }), 1000);
+    // 即使时钟差为负，也不能被 220ms 节流永久挡住，要重新写目标位置
+    expect(h.a.seeking).toBe(true);
+    for (let i = 0; i < 12; i++) {
+      h.a.frame(1 / 30);
+      h.b.frame(1 / 30);
+      h.engine.tick(h.params({ t: 1 }), 1000 + i * 33.3);
+    }
+    expect(Math.abs(h.a.currentTime - 1)).toBeLessThan(0.001);
+    expect(h.engine.hasPendingSeek()).toBe(false);
+  });
+
+  it("播放中画面超过 8 秒不前进会自动停播并回调错误，不会永远转圈卡住", () => {
+    const project = makeProject();
+    const h = harness(project, 0);
+    h.a.stuckPlay = true;
+    h.engine.start(h.params({ t: 0 }), 0);
+    // 一直无法真正起播 / 画面时间不前进，推进 10 秒
+    for (let i = 0; i < 300; i++) {
+      h.a.frame(1 / 30);
+      h.b.frame(1 / 30);
+      h.engine.tick(h.params({ t: 0 }), 1000 + i * 33.3);
+    }
+    expect(h.errors.length).toBe(1);
+    expect(String(h.errors[0])).toContain("播放卡住");
+    expect(h.engine.isPlaying()).toBe(false);
+  });
+
+  it("起播后视频被浏览器暂停，隔 1.5 秒会重新 play 恢复播放", () => {
+    const project = makeProject();
+    const h = harness(project, 0);
+    h.engine.start(h.params({ t: 0 }), 0);
+    h.run(3);
+    expect(h.a.plays).toBe(1);
+    h.a.paused = true; // 模拟系统挂起 / 解码管线停住
+    const before = h.a.plays;
+    for (let i = 0; i < 70; i++) {
+      h.a.frame(1 / 30);
+      h.b.frame(1 / 30);
+      h.engine.tick(h.params({ t: 0 }), 1000 + i * 33.3);
+    }
+    expect(h.a.plays).toBeGreaterThan(before);
+    expect(h.a.paused).toBe(false);
   });
 });
 

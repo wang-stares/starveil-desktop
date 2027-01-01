@@ -1,5 +1,5 @@
 use crate::exporter;
-use crate::ffmpeg::{command, ffmpeg_or_err, ffmpeg_status, preview_plan, probe_video, PreviewPlan};
+use crate::ffmpeg::{command, ffmpeg_or_err, ffmpeg_status, preview_plan, probe_video, PreviewPlan, VideoMeta};
 use crate::model::*;
 use crate::presenter;
 use crate::recorder::{self, RecordingSession};
@@ -268,6 +268,24 @@ pub async fn preview_file(app: AppHandle, project_id: String) -> Result<String, 
     .map_err(|e| format!("读取预览文件失败: {e}"))?
 }
 
+/// 原始素材是否足够“轻”，可以直接交给 WebView2 预览：
+/// 长边不超过 1920、帧率不超过 31fps、平均码率不超过 16Mbps；否则先生成 720p / 30 的代理。
+fn preview_source_is_light(meta: &VideoMeta, file_bytes: u64) -> bool {
+    if meta.width == 0 || meta.height == 0 {
+        return false;
+    }
+    if meta.width.max(meta.height) > 1920 || meta.fps > 31.0 {
+        return false;
+    }
+    if meta.duration.is_finite() && meta.duration > 0.1 {
+        let mbps = (file_bytes as f64 * 8.0) / meta.duration / 1_000_000.0;
+        if mbps > 16.0 {
+            return false;
+        }
+    }
+    true
+}
+
 /// 确保工程有一个 WebView 能顺畅解码、拖动时间线的预览文件。
 /// 原素材保持不变，导出仍然使用原素材；只有编码 / 容器不适合 WebView 时才在工程目录生成 preview.mp4。
 #[tauri::command]
@@ -297,17 +315,31 @@ pub async fn ensure_project_preview(app: AppHandle, project_id: String) -> Resul
         let meta = probe_video(&ffmpeg, &src)?;
         let ext = src.extension().and_then(|e| e.to_str()).unwrap_or("").to_lowercase();
         let plan = preview_plan(&ext, &meta);
-        // 可直接播放的 MP4 如果 moov 在文件末尾，首次起播和拖动都要等文件读尾再回头；
+        let file_bytes = std::fs::metadata(&src).map(|m| m.len()).unwrap_or(0);
+        let light = preview_source_is_light(&meta, file_bytes);
+        // 可直接播放的轻量 MP4 如果 moov 在文件末尾，首次起播和拖动都要等文件读尾再回头；
         // 无损重封装一次到 faststart 的 preview.mp4（不重编码，很快），之后直接复用缓存。
-        let fix_faststart =
-            plan == PreviewPlan::Playable && matches!(ext.as_str(), "mp4" | "m4v") && mp4_is_faststart(&src) == Some(false);
-        if plan == PreviewPlan::Playable && !fix_faststart {
+        let fix_faststart = plan == PreviewPlan::Playable
+            && light
+            && matches!(ext.as_str(), "mp4" | "m4v")
+            && mp4_is_faststart(&src) == Some(false);
+        if plan == PreviewPlan::Playable && light && !fix_faststart {
             // 原始素材本身兼容且轻量：不生成代理；清掉旧版本遗留的预览，避免继续读旧代理
             let _ = std::fs::remove_file(&out);
             let _ = std::fs::remove_file(preview_marker_path(&dir, preview_name));
             return Ok(PreviewPrep { file: project.asset.file, transcoded: false });
         }
-        let mut effective_plan = if fix_faststart { PreviewPlan::Remux } else { plan };
+        // 4K / 高帧率 / 超高码率的 MP4 即使编码兼容，WebView2 长时间预览也容易解码跟不上而卡住；
+        // 这类“兼容但太重”的素材不直接播原文件，直接生成 720p / 30 的轻量代理。
+        let mut effective_plan = if plan == PreviewPlan::Playable {
+            if fix_faststart {
+                PreviewPlan::Remux
+            } else {
+                PreviewPlan::Transcode
+            }
+        } else {
+            plan
+        };
 
         // 已有旧版本预览时：如果它已经是 1080p 以内、30fps 的 H.264，直接沿用并补缓存标记；
         // 否则优先拿旧预览当转码输入，避免重新解码原始高码率 / 特殊编码素材。
@@ -1052,7 +1084,27 @@ pub async fn write_text_file(path: String, content: String) -> Result<(), String
 
 #[cfg(test)]
 mod tests {
-    use super::{mp4_is_faststart, preview_scale_filter, strip_offsets};
+    use super::{mp4_is_faststart, preview_scale_filter, preview_source_is_light, strip_offsets};
+    use crate::ffmpeg::VideoMeta;
+
+    #[test]
+    fn preview_light_check_flags_4k_high_fps_and_high_bitrate() {
+        let hd = VideoMeta { width: 1080, height: 1920, fps: 24.0, duration: 197.83, ..Default::default() };
+        // 1080×1920 24fps 6.3Mbps：可以直接播
+        assert!(preview_source_is_light(&hd, 161_357_408));
+        // 4K 即使 30fps 也要转代理
+        let uhd = VideoMeta { width: 3840, height: 2160, fps: 30.0, duration: 10.0, ..Default::default() };
+        assert!(!preview_source_is_light(&uhd, 10_000_000));
+        // 1080p 60fps 也要转代理
+        let hfr = VideoMeta { width: 1920, height: 1080, fps: 60.0, duration: 10.0, ..Default::default() };
+        assert!(!preview_source_is_light(&hfr, 10_000_000));
+        // 1080p 30fps 但码率超过 16Mbps 也要转代理
+        let fat = VideoMeta { width: 1920, height: 1080, fps: 30.0, duration: 10.0, ..Default::default() };
+        assert!(!preview_source_is_light(&fat, 25_000_000));
+        // 小分辨率低码率直接播
+        let lite = VideoMeta { width: 1280, height: 720, fps: 30.0, duration: 20.0, ..Default::default() };
+        assert!(preview_source_is_light(&lite, 6_000_000));
+    }
 
     #[test]
     fn detects_moov_position_in_mp4() {

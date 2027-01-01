@@ -181,6 +181,20 @@ export function Monitor() {
     };
   }, [project.id, assetsSig, retryTick]);
 
+  // 载入阶段兜底：视频元素既不触发首帧也不报错时（文件被占用、解码管线卡住），
+  // 不要把“正在载入视频…”无限转下去；超时后切到可重试的错误面板。
+  useEffect(() => {
+    if (phase !== "loading") return;
+    const timer = window.setTimeout(() => {
+      if (useEditor.getState().project?.id !== project.id) return;
+      setPhase("error");
+      setPhaseError("视频载入超时，可能是文件被其他程序占用或编码不受支持，请点“重新加载”再试");
+      useEditor.getState().setPlaying(false);
+      engineRef.current?.reset();
+    }, 20000);
+    return () => window.clearTimeout(timer);
+  }, [phase, project.id, retryTick]);
+
   // 大屏首帧就绪后再依次补封面、逐条生成时间线胶片条：
   // 打开工程时先把 CPU 全部留给预览首帧，避免封面/胶片条的 FFmpeg 抽帧把大屏拖慢。
   useEffect(() => {
@@ -307,8 +321,8 @@ export function Monitor() {
     if (playing) {
       // 播放优先：让后台还在跑的胶片条抽帧尽快停下，等暂停后再补
       void api.cancelAssetThumbs();
-      engine.start(params);
-    } else engine.setPausedView(params);
+      engine.start(params, performance.now());
+    } else engine.setPausedView(params, performance.now());
   }, [playing, hasUrls, urls, isError]);
 
   useEffect(() => {
@@ -380,11 +394,12 @@ export function Monitor() {
       const speedChanged = state.speed !== prev.speed;
       const params = currentParamsRef.current();
       if (!params) return;
+      const frameNow = performance.now();
       if (!state.playing) {
-        if (tChanged || timelineChanged) engine.setPausedView(params);
+        if (tChanged || timelineChanged) engine.setPausedView(params, frameNow);
         else if (speedChanged) engine.refreshSettings(params);
       } else {
-        if (tChanged || timelineChanged) engine.start(params);
+        if (tChanged || timelineChanged) engine.start(params, frameNow);
         else if (speedChanged || projectChanged) engine.refreshSettings(params);
       }
       if (tChanged && state.playing) {

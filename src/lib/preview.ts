@@ -66,6 +66,10 @@ interface SeekWish {
 const SEEK_EPS = 0.035;
 const SEEK_REISSUE_MS = 220;
 const PRIME_AHEAD = 4.0;
+/** 播放中画面连续多久没有前进就判定为卡死，自动停播并给出可重试的错误，避免永远转圈。 */
+const PLAY_STALL_MS = 8000;
+/** 视频元素被浏览器暂停但仍处于“想播放”状态时，隔多久尝试重新 play 一次。 */
+const PAUSED_RETRY_MS = 1500;
 
 function pauseDeck(el: PreviewDeck | undefined | null) {
   if (!el) return;
@@ -108,6 +112,10 @@ export class PreviewEngine {
   private buffering = false;
   private lastEmittedT = 0;
   private runId = 0;
+  private progressT = 0;
+  private progressAt = 0;
+  private lastPausedRetryAt = 0;
+  private pausedRetries = 0;
 
   constructor(private callbacks: PreviewCallbacks) {}
 
@@ -138,6 +146,10 @@ export class PreviewEngine {
     this.deckAsset = [-1, -1];
     this.meta = [null, null];
     this.wish = [null, null];
+    this.progressT = 0;
+    this.progressAt = 0;
+    this.lastPausedRetryAt = 0;
+    this.pausedRetries = 0;
     this.setBuffering(false);
   }
 
@@ -175,6 +187,10 @@ export class PreviewEngine {
     this.playCalled = false;
     this.pauseBoth();
     this.lastEmittedT = params.t;
+    this.progressT = params.t;
+    this.progressAt = now;
+    this.lastPausedRetryAt = now;
+    this.pausedRetries = 0;
     if (!this.decks) return;
     const layout = buildTimelineLayout(params.project.segments);
     if (!layout.spans.length) return;
@@ -222,6 +238,10 @@ export class PreviewEngine {
     this.handoffPending = false;
     this.playCalled = false;
     this.lastEmittedT = params.t;
+    this.progressT = params.t;
+    this.progressAt = now;
+    this.lastPausedRetryAt = now;
+    this.pausedRetries = 0;
     if (!this.decks) return;
     const layout = buildTimelineLayout(params.project.segments);
     if (!layout.spans.length) {
@@ -296,10 +316,18 @@ export class PreviewEngine {
       this.setBuffering(this.hasPendingSeek());
       return;
     }
+    // 已经进入起播 / 播放 / 切镜交接却超过 PLAY_STALL_MS 画面时间没前进：判定卡死，主动停播让界面提示重试。
+    const stalled = this.wantPlaying && now - this.progressAt > PLAY_STALL_MS;
+    const failIfStalled = () => {
+      if (!stalled) return false;
+      this.failStalled();
+      return true;
+    };
 
     if (this.starting) {
       this.tryBeginPlay(now);
       if (!this.playing) {
+        if (failIfStalled()) return;
         this.setBuffering(true);
         return;
       }
@@ -310,6 +338,7 @@ export class PreviewEngine {
     const layout = buildTimelineLayout(p.segments);
     if (this.handoffPending) {
       if (!this.tryHandoff(now)) {
+        if (failIfStalled()) return;
         this.setBuffering(true);
         return;
       }
@@ -322,7 +351,19 @@ export class PreviewEngine {
     const deck = this.decks[this.leadDeck];
 
     // 主轨暂停 / 缓冲 / 尚未真正起播：时间线原地等待，不写 currentTime。
+    // 正常播放中视频元素不应保持 paused；若浏览器因缓冲或系统挂起把它停了，隔一会儿重新唤起一次，
+    // 超过 PLAY_STALL_MS 仍不前进则自动停播报错，避免界面永远停在“缓冲中…”。
     if (deck.paused && !deck.ended) {
+      if (failIfStalled()) return;
+      if (
+        this.pausedRetries < 5 &&
+        now - this.progressAt >= PAUSED_RETRY_MS &&
+        now - this.lastPausedRetryAt >= PAUSED_RETRY_MS
+      ) {
+        this.lastPausedRetryAt = now;
+        this.pausedRetries += 1;
+        this.safePlay(this.leadDeck, this.runId);
+      }
       this.setBuffering(true);
       return;
     }
@@ -368,6 +409,7 @@ export class PreviewEngine {
       const nextStart = nextSpan.start;
       if (t >= nextStart - 0.001 || (atEnd && t >= nextStart - 0.05)) {
         if (this.tryHandoff(now)) return;
+        if (failIfStalled()) return;
         this.setBuffering(true);
         return;
       }
@@ -376,7 +418,8 @@ export class PreviewEngine {
         this.primeDeck(this.leadDeck === 0 ? 1 : 0, nextSpan, p, params, now);
       }
       this.setBuffering(deck.readyState < 3);
-      this.emitTime(t);
+      const advanced = this.emitTime(t, now);
+      if (!advanced && failIfStalled()) return;
       return;
     }
 
@@ -385,7 +428,7 @@ export class PreviewEngine {
       if (params.loop) {
         this.start({ ...params, t: 0 }, now);
         this.lastEmittedT = -1;
-        this.emitTime(0);
+        this.emitTime(0, now);
       } else {
         this.finishAt(layout.total);
       }
@@ -393,13 +436,25 @@ export class PreviewEngine {
     }
 
     this.setBuffering(deck.readyState < 3);
-    this.emitTime(t);
+    const advanced = this.emitTime(t, now);
+    if (!advanced && failIfStalled()) return;
   }
 
-  private emitTime(t: number) {
-    if (Math.abs(t - this.lastEmittedT) < 0.0002) return;
+  /** 返回本次是否真的推进了时间（用于判断画面是否卡住不前进）。 */
+  private emitTime(t: number, now: number): boolean {
+    if (Math.abs(t - this.progressT) > 0.0004) {
+      this.progressT = t;
+      this.progressAt = now;
+      this.pausedRetries = 0;
+    }
+    if (Math.abs(t - this.lastEmittedT) < 0.0002) return false;
     this.lastEmittedT = t;
     this.callbacks.onTime(t);
+    return true;
+  }
+
+  private failStalled() {
+    this.handlePlayError(new Error(`播放卡住超过 ${Math.round(PLAY_STALL_MS / 1000)} 秒，已自动停下，请再点一次播放`));
   }
 
   private finishAt(total: number) {
@@ -630,7 +685,10 @@ export class PreviewEngine {
         this.wish[i] = null;
         continue;
       }
-      if (w.issued && now - w.issuedAt < SEEK_REISSUE_MS) continue;
+      // 注意：暂停定位时可能用 performance.now()，而早期调用可能误传 Date.now()。
+      // 只有时间差为正且未到重发间隔才跳过；时钟回退 / 混用时必须允许重新写 currentTime，否则 wish 永远清不掉。
+      const sinceIssue = now - w.issuedAt;
+      if (w.issued && sinceIssue >= 0 && sinceIssue < SEEK_REISSUE_MS) continue;
       try {
         el.currentTime = target;
         w.issued = true;
