@@ -542,6 +542,7 @@ pub fn stop_recording(app: &AppHandle, mut session: RecordingSession) -> Result<
             ..Default::default()
         }],
         captions: vec![],
+        titles: vec![],
         markers,
         scene: Scene::default(),
         zoom: ZoomStyle::default(),

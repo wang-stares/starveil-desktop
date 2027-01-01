@@ -432,6 +432,7 @@ export function Monitor() {
       lastKey = key;
       renderStage(ctx, cw, ch, leadEl, p2, nowT, {
         selectedCaptionId: nowSt.selectedCaptionId,
+        selectedTitleId: nowSt.selectedTitleId,
         bgImage,
         altSource: hasTransition && prevEl ? prevEl : undefined,
       });

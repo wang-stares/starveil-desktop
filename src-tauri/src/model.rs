@@ -60,6 +60,33 @@ fn default_frame() -> String {
 fn default_codec() -> String {
     "h264".into()
 }
+fn default_title_x() -> f64 {
+    50.0
+}
+fn default_title_y() -> f64 {
+    40.0
+}
+fn default_title_size() -> f64 {
+    6.0
+}
+fn default_title_color() -> String {
+    "#FFFFFF".into()
+}
+fn default_title_bg_color() -> String {
+    "#0B1220".into()
+}
+fn default_title_align() -> String {
+    "center".into()
+}
+fn default_title_enter() -> String {
+    "rise".into()
+}
+fn default_title_exit() -> String {
+    "fade".into()
+}
+fn default_title_anim_duration() -> f64 {
+    0.45
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -188,6 +215,42 @@ pub struct Caption {
     pub text: String,
     #[serde(default)]
     pub text2: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TitleLayer {
+    pub id: String,
+    #[serde(default)]
+    pub text: String,
+    #[serde(default)]
+    pub subtext: String,
+    #[serde(default)]
+    pub start: f64,
+    #[serde(default)]
+    pub end: f64,
+    #[serde(default = "default_title_x")]
+    pub x: f64,
+    #[serde(default = "default_title_y")]
+    pub y: f64,
+    #[serde(default = "default_title_size")]
+    pub size: f64,
+    #[serde(default = "default_title_color")]
+    pub color: String,
+    #[serde(default = "default_title_bg_color")]
+    pub bg_color: String,
+    #[serde(default)]
+    pub bg_opacity: f64,
+    #[serde(default = "default_true")]
+    pub bold: bool,
+    #[serde(default = "default_title_align")]
+    pub align: String,
+    #[serde(default = "default_title_enter")]
+    pub enter: String,
+    #[serde(default = "default_title_exit")]
+    pub exit: String,
+    #[serde(default = "default_title_anim_duration")]
+    pub anim_duration: f64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -375,6 +438,9 @@ pub struct Project {
     pub segments: Vec<Segment>,
     #[serde(default)]
     pub captions: Vec<Caption>,
+    /// 独立文字标题图层；旧工程缺省为空
+    #[serde(default)]
+    pub titles: Vec<TitleLayer>,
     #[serde(default)]
     pub markers: Vec<Marker>,
     #[serde(default)]

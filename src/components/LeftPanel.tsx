@@ -13,10 +13,12 @@ import {
   Layers,
   Music,
   MousePointer2,
+  Pipette,
   Plus,
   Scissors,
   Sparkles,
   Trash2,
+  Type,
   Upload,
   Wand2,
   X,
@@ -32,9 +34,21 @@ import { fmtClock, fmtDuration, fmtTimecode, safeFileName } from "../lib/format"
 import { ratioInfo, BACKGROUNDS, newId } from "../lib/scene";
 import { allPresets, isBuiltinPreset, loadUserPresets, makeUserPreset, MAX_USER_PRESETS, saveUserPresets } from "../lib/presets";
 import { parseSrt, toSrt } from "../lib/srt";
-import { Toggle } from "./ui";
+import {
+  TITLE_ENTER_OPTIONS,
+  TITLE_EXIT_OPTIONS,
+  TITLE_PRESETS,
+  TITLE_SPOTS,
+  TITLE_SIZE_MAX,
+  TITLE_SIZE_MIN,
+  TITLE_ANIM_MIN,
+  TITLE_ANIM_MAX,
+  applyTitlePresetStyle,
+} from "../lib/titles";
+import { ColorPickerDialog } from "./ColorPickerDialog";
+import { Segmented, Slider, Toggle } from "./ui";
 import { LibraryBrowser } from "./LibraryBrowser";
-import type { Asset, ImportVideoCandidate, ScenePreset } from "../lib/types";
+import type { Asset, ImportVideoCandidate, ScenePreset, TitleLayer } from "../lib/types";
 import { ImportPreviewDialog } from "./ImportPreviewDialog";
 
 const ZOOM_QUICK = [
@@ -478,6 +492,375 @@ function CaptionsPanel() {
         <Wand2 size={13} />
         <span>本地语音识别（Whisper）自动打轴已列入路线图；当前可用 SRT 导入或在右侧手工校对。</span>
       </div>
+    </div>
+  );
+}
+
+
+function TitlePanel() {
+  const project = useEditor((s) => s.project)!;
+  const t = useEditor((s) => s.t);
+  const selectedTitleId = useEditor((s) => s.selectedTitleId);
+  const [picker, setPicker] = useState<{ id: string; field: "color" | "bgColor" } | null>(null);
+  const total = timelineDuration(project);
+  const titles = (project.titles ?? []).slice().sort((a, b) => a.start - b.start);
+  const pickerItem = picker ? titles.find((x) => x.id === picker.id) ?? null : null;
+
+  const mutateTitle = (id: string, fn: (item: TitleLayer) => void, coalesce?: string) => {
+    useEditor.getState().mutate(
+      (d) => {
+        const item = (d.titles ?? []).find((x) => x.id === id);
+        if (item) fn(item);
+      },
+      coalesce ? { coalesce } : undefined
+    );
+  };
+
+  return (
+    <div className="panel-scroll title-panel">
+      <div className="panel-head">
+        <h3>标题</h3>
+        <span className="panel-tag">{titles.length} 条</span>
+      </div>
+
+      <div className="title-preset-grid">
+        {TITLE_PRESETS.map((p) => (
+          <button
+            key={p.id}
+            type="button"
+            className="title-preset-card"
+            onClick={() => useEditor.getState().addTitle(p.id)}
+            title={`在播放头添加「${p.name}」：${p.blurb}`}
+          >
+            <span className="title-preset-sample" aria-hidden="true">
+              <Type size={15} />
+              <b>{p.name.slice(0, 2)}</b>
+            </span>
+            <span className="title-preset-copy">
+              <strong>{p.name}</strong>
+              <small>{p.blurb}</small>
+            </span>
+          </button>
+        ))}
+      </div>
+
+      <div className="panel-section-head">
+        <div className="panel-section-title">
+          <Type size={14} />
+          全部标题
+        </div>
+        <span className="panel-section-sub">点选后在下方编辑</span>
+      </div>
+
+      {titles.length === 0 ? (
+        <div className="panel-empty title-empty">
+          <div className="empty-ring">
+            <Type size={20} />
+          </div>
+          <p>还没有标题图层。</p>
+          <span>选一个上面的样式，就能在播放头加入独立文字标题；可叠在画面与字幕上方，位置、颜色、底框和入出场动画都能改。</span>
+        </div>
+      ) : (
+        <div className="title-list">
+          {titles.map((item) => {
+            const active = t >= item.start && t <= item.end;
+            const isSelected = selectedTitleId === item.id;
+            return (
+              <div key={item.id} className={`title-card ${isSelected ? "is-selected" : ""} ${active ? "is-live" : ""}`}>
+                <div
+                  className="title-card-head"
+                  role="button"
+                  tabIndex={0}
+                  onClick={() => useEditor.getState().selectTitle(item.id)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter" || e.key === " ") {
+                      e.preventDefault();
+                      useEditor.getState().selectTitle(item.id);
+                    }
+                  }}
+                  title={`${fmtTimecode(item.start)} → ${fmtTimecode(item.end)} · 点击定位并编辑`}
+                >
+                  <span className="title-card-badge">T</span>
+                  <span className="title-card-main">
+                    <strong>{item.text.trim() ? item.text.split(/\r?\n/)[0] : "（空标题）"}</strong>
+                    <small className="mono">{fmtTimecode(item.start)} → {fmtTimecode(item.end)}</small>
+                  </span>
+                  <button
+                    type="button"
+                    className="title-card-del"
+                    aria-label="删除标题"
+                    title="删除这条标题"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      useEditor.getState().mutate((d) => {
+                        d.titles = (d.titles ?? []).filter((x) => x.id !== item.id);
+                      });
+                    }}
+                  >
+                    <Trash2 size={12} />
+                  </button>
+                </div>
+
+                {isSelected && (
+                  <div className="title-editor">
+                    <textarea
+                      className="field field-area"
+                      rows={2}
+                      value={item.text}
+                      placeholder="主标题文字（可换行）"
+                      onChange={(e) => mutateTitle(item.id, (x) => (x.text = e.target.value), `title-text-${item.id}`)}
+                    />
+                    <input
+                      className="field"
+                      value={item.subtext ?? ""}
+                      placeholder="副标题 / 补充说明（可选）"
+                      onChange={(e) => mutateTitle(item.id, (x) => (x.subtext = e.target.value), `title-sub-${item.id}`)}
+                    />
+
+                    <div className="cap-time-grid title-time-grid">
+                      <label className="cap-time-field">
+                        <span>开始</span>
+                        <input
+                          type="number"
+                          step={0.05}
+                          min={0}
+                          max={Math.max(0, item.end - 0.1)}
+                          value={Number(item.start.toFixed(2))}
+                          onChange={(e) =>
+                            mutateTitle(
+                              item.id,
+                              (x) => (x.start = Math.max(0, Math.min(Number(e.target.value) || 0, x.end - 0.1))),
+                              `title-start-${item.id}`
+                            )
+                          }
+                        />
+                      </label>
+                      <label className="cap-time-field">
+                        <span>结束</span>
+                        <input
+                          type="number"
+                          step={0.05}
+                          min={item.start + 0.1}
+                          max={total}
+                          value={Number(item.end.toFixed(2))}
+                          onChange={(e) =>
+                            mutateTitle(
+                              item.id,
+                              (x) => (x.end = Math.max(x.start + 0.1, Math.min(Number(e.target.value) || 0, total))),
+                              `title-end-${item.id}`
+                            )
+                          }
+                        />
+                      </label>
+                    </div>
+                    <div className="cap-quick-row">
+                      <button
+                        type="button"
+                        className="mini-btn"
+                        onClick={() => mutateTitle(item.id, (x) => (x.start = Math.max(0, Math.min(t, x.end - 0.1))), `title-start-${item.id}`)}
+                      >
+                        起点 = 播放头
+                      </button>
+                      <button
+                        type="button"
+                        className="mini-btn"
+                        onClick={() => mutateTitle(item.id, (x) => (x.end = Math.max(x.start + 0.1, Math.min(t, total))), `title-end-${item.id}`)}
+                      >
+                        终点 = 播放头
+                      </button>
+                    </div>
+
+                    <div className="title-sub-label">套用样式</div>
+                    <div className="title-style-chips">
+                      {TITLE_PRESETS.map((p) => (
+                        <button
+                          key={p.id}
+                          type="button"
+                          className="title-style-chip"
+                          onClick={() =>
+                            useEditor.getState().mutate((d) => {
+                              const arr = d.titles ?? [];
+                              const idx = arr.findIndex((x) => x.id === item.id);
+                              if (idx >= 0) arr[idx] = applyTitlePresetStyle(arr[idx], p.id);
+                            })
+                          }
+                          title="只替换位置、字号、颜色、底框与入出场动画，保留文字和时间"
+                        >
+                          {p.name}
+                        </button>
+                      ))}
+                    </div>
+
+                    <div className="title-sub-label">位置</div>
+                    <div className="title-spot-grid">
+                      {TITLE_SPOTS.map((spot) => {
+                        const on = Math.abs(item.x - spot.x) < 0.6 && Math.abs(item.y - spot.y) < 0.6;
+                        return (
+                          <button
+                            key={spot.id}
+                            type="button"
+                            className={`title-spot ${on ? "is-active" : ""}`}
+                            onClick={() => mutateTitle(item.id, (x) => { x.x = spot.x; x.y = spot.y; }, `title-pos-${item.id}`)}
+                            title={spot.label}
+                          >
+                            {spot.label}
+                          </button>
+                        );
+                      })}
+                    </div>
+                    <Slider
+                      label="水平位置"
+                      value={item.x}
+                      min={0}
+                      max={100}
+                      step={1}
+                      unit="%"
+                      defaultValue={50}
+                      onChange={(v) => mutateTitle(item.id, (x) => (x.x = v), `title-x-${item.id}`)}
+                    />
+                    <Slider
+                      label="垂直位置"
+                      value={item.y}
+                      min={0}
+                      max={100}
+                      step={1}
+                      unit="%"
+                      defaultValue={40}
+                      onChange={(v) => mutateTitle(item.id, (x) => (x.y = v), `title-y-${item.id}`)}
+                    />
+
+                    <Slider
+                      label="字号"
+                      value={item.size}
+                      min={TITLE_SIZE_MIN}
+                      max={TITLE_SIZE_MAX}
+                      step={0.1}
+                      format={(v) => `${v.toFixed(1)}%`}
+                      defaultValue={8.4}
+                      onChange={(v) => mutateTitle(item.id, (x) => (x.size = v), `title-size-${item.id}`)}
+                    />
+                    <div className="title-row">
+                      <span className="title-row-label">对齐</span>
+                      <Segmented
+                        size="sm"
+                        value={item.align}
+                        onChange={(v) => mutateTitle(item.id, (x) => (x.align = v))}
+                        options={[
+                          { value: "left", label: "左" },
+                          { value: "center", label: "中" },
+                          { value: "right", label: "右" },
+                        ]}
+                      />
+                    </div>
+                    <div className="title-row">
+                      <span className="title-row-label">粗体</span>
+                      <Toggle
+                        checked={item.bold}
+                        onChange={(v) => mutateTitle(item.id, (x) => (x.bold = v))}
+                        label="标题粗体"
+                      />
+                    </div>
+
+                    <div className="title-color-row">
+                      <button
+                        type="button"
+                        className="title-color-btn"
+                        onClick={() => setPicker({ id: item.id, field: "color" })}
+                        title="打开取色器调整标题文字颜色"
+                      >
+                        <span className="color-swatch" style={{ background: item.color }} />
+                        <span className="mono">{item.color.toUpperCase()}</span>
+                        <Pipette size={12} />
+                      </button>
+                      <button
+                        type="button"
+                        className="title-color-btn"
+                        onClick={() => setPicker({ id: item.id, field: "bgColor" })}
+                        title="打开取色器调整标题底框颜色"
+                      >
+                        <span className="color-swatch" style={{ background: item.bgColor }} />
+                        <span className="mono">{item.bgColor.toUpperCase()}</span>
+                        <Pipette size={12} />
+                      </button>
+                    </div>
+                    <Slider
+                      label="底框浓度"
+                      value={item.bgOpacity}
+                      min={0}
+                      max={100}
+                      step={1}
+                      unit="%"
+                      defaultValue={0}
+                      onChange={(v) => mutateTitle(item.id, (x) => (x.bgOpacity = v), `title-bg-${item.id}`)}
+                    />
+
+                    <div className="title-sub-label">入场动画</div>
+                    <Segmented
+                      full
+                      size="sm"
+                      value={item.enter}
+                      onChange={(v) => mutateTitle(item.id, (x) => (x.enter = v))}
+                      options={TITLE_ENTER_OPTIONS}
+                    />
+                    <div className="title-sub-label">出场动画</div>
+                    <Segmented
+                      full
+                      size="sm"
+                      value={item.exit}
+                      onChange={(v) => mutateTitle(item.id, (x) => (x.exit = v))}
+                      options={TITLE_EXIT_OPTIONS}
+                    />
+                    <Slider
+                      label="动画时长"
+                      value={item.animDuration}
+                      min={TITLE_ANIM_MIN}
+                      max={TITLE_ANIM_MAX}
+                      step={0.05}
+                      format={(v) => `${v.toFixed(2)} s`}
+                      defaultValue={0.45}
+                      onChange={(v) => mutateTitle(item.id, (x) => (x.animDuration = v), `title-anim-${item.id}`)}
+                    />
+
+                    <div className="title-editor-actions">
+                      <button
+                        type="button"
+                        className="btn btn-ghost btn-sm btn-danger-text"
+                        onClick={() =>
+                          useEditor.getState().mutate((d) => {
+                            d.titles = (d.titles ?? []).filter((x) => x.id !== item.id);
+                          })
+                        }
+                      >
+                        <Trash2 size={13} /> 删除标题
+                      </button>
+                    </div>
+                  </div>
+                )}
+              </div>
+            );
+          })}
+        </div>
+      )}
+
+      <div className="panel-tip">
+        <Type size={13} />
+        <span>标题是独立图层，不改原视频；预览与导出使用同一套位置、字号与动画公式，可直接叠在画面或字幕上方。</span>
+      </div>
+
+      {picker && pickerItem && (
+        <ColorPickerDialog
+          title={picker.field === "color" ? "标题文字颜色" : "标题底框颜色"}
+          initial={picker.field === "color" ? pickerItem.color : pickerItem.bgColor}
+          onClose={() => setPicker(null)}
+          onApply={(hex) => {
+            mutateTitle(picker.id, (x) => {
+              if (picker.field === "color") x.color = hex;
+              else x.bgColor = hex;
+            });
+            setPicker(null);
+          }}
+        />
+      )}
     </div>
   );
 }
@@ -1130,6 +1513,7 @@ export function LeftPanel() {
     <aside className="left-panel glass-panel">
       {tab === "media" && <MediaPanel />}
       {tab === "captions" && <CaptionsPanel />}
+      {tab === "titles" && <TitlePanel />}
       {tab === "motion" && <MotionPanel />}
       {tab === "scenes" && <ScenesPanel />}
       {tab === "music" && <MusicPanel />}

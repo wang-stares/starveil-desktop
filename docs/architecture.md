@@ -19,7 +19,7 @@
 │  input_hook.rs WH_MOUSE_LL 低级钩子 → ClickEvent（归一化） / Marker               │
 │  audio.rs     cpal 麦克风 + WASAPI loopback → mic.wav / sys.wav → 混音             │
 │  sources.rs   显示器 / 窗口枚举                                                    │
-│  exporter.rs  逐帧合成器（背景→阴影→运镜→描边→涟漪→字幕）→ ffmpeg x264 编码        │
+│  exporter.rs  逐帧合成器（背景→阴影→运镜→描边→涟漪→字幕→标题）→ ffmpeg 编码        │
 │  ffmpeg.rs    定位 ffmpeg、无窗口子进程、探测视频元数据                              │
 └──────────────────────────────────────────────────────────────────────────────────┘
 ```
@@ -75,6 +75,9 @@ WGC (windows-capture 2.0.1, 自由线程)
   "clicks":   [{ "id": "clk_…", "t": 2.2, "x": 0.12, "y": 0.3, "button": "left", "enabled": true, "assetIndex": 0 }],
   "segments": [{ "id": "seg_…", "start": 0, "end": 42.0, "assetIndex": 0 }],     // 时间线顺序 = 源时间拼接顺序；assetIndex 指向所属素材
   "captions": [{ "id": "cap_…", "start": 1.0, "end": 4.0, "text": "主行", "text2": "Second line" }],
+  "titles": [{ "id": "ttl_…", "text": "主标题", "subtext": "副标题", "start": 1.0, "end": 4.2,
+               "x": 50, "y": 40, "size": 8.4, "color": "#FFFFFF", "bgColor": "#0B1220", "bgOpacity": 0,
+               "bold": true, "align": "center", "enter": "rise", "exit": "fade", "animDuration": 0.45 }],
   "markers":  [{ "id": "mrk_…", "t": 12.3, "label": "口误" }],
   "scene":  { "ratio": "16:9", "bgFrom": "#22397D", "bgTo": "#080D1F", "bgAngle": 160,
               "padding": 3.2, "radius": 2.2, "shadow": 45, "showClicks": true,
@@ -179,6 +182,7 @@ export_project(options)
 ```
 
 - **字幕图层缓存**：每张字幕按其 `id` 渲成预乘 alpha 的 RGBA f32 图层（含底框与描边），逐帧按 `enter/exit/offsetY` 整层合成，避免每帧重复排版。
+- **标题图层（v0.18.0）**：独立 `titles` 数组按时间线时间叠加，渲染顺序在字幕之后；布局几何在 `src/lib/titles.ts` / `compose.ts drawTitleLayer`、`src-tauri/src/exporter.rs build_title_raster / composite_title` 与 `FrameRenderer.drawTitles` 三端一致：`fs = max(10, H·size/100)`，超宽按 `0.86W` 等比缩小，行高 1.18fs、副标题 0.46fs 与 1.35 行高，内边距 `(0.62fs, 0.34fs)`，圆角 `min(0.34·boxH, 0.42fs)`；带固定偏移轻投影。动画 `title_anim_state`：入场用 `easeOutCubic`（淡入按线性进度；上浮 +0.55em；缩放 0.86→1），出场用剩余比例做 `easeInCubic`（淡出 / 上浮 −0.35em / 缩放 1→0.86）。Rust 导出器按标题 `id` 缓存预乘 RGBA f32 图层，静止帧 1:1 直贴，动画帧用双线性缩放合成。
 - **字体**：`C:\Windows\Fonts\msyhbd.ttc`（主行）/ `msyh.ttc`（副行，回退 `simhei.ttf` / `simsun.ttc`），加载失败时跳过字幕但不中断导出。
 - **成片时间对齐**：v0.3.0 修复——旧版 `timelineT` 直接用源时间 `seg.start + j/fps`，剪掉片头或删除片段后字幕动画整体错位；现在统一用 `timeline_offsets` 的段起点 + 段内局部时间，与 `edit.ts` 的 `sourceToTimeline` 一致。
 - **性能**：2 核环境下以 1080p 输出约 8–15 fps 合成速度（取决于源分辨率与字幕数）；预计算背景+阴影底图 `base` 与布局，帧循环内只做裁剪 / 缩放 / 局部混合。
@@ -218,7 +222,7 @@ export_project(options)
 
 | 位置 | 内容 | 数量 |
 | --- | --- | --- |
-| `src/lib/__tests__/*.test.ts`（Vitest） | `color`（HEX/HSV 往返、亮度）、`edit`（修剪/扩回/删区间/移动字幕的涟漪语义）、`zoom`（会话、连续模式 panBoost）、`srt`（解析/序列化往返）、`format`（毫秒取整、`safeFileName`）、`presets`（校验、重名序号、容量上限）、`scene`（画布基准表、布局）、`fps`（15–240 夹取、素材帧率取默认、120 / 165 / 185 / 240 常用预设）、`update`（字节/速度格式化、发布说明清理、进度百分比）、`preview`（预览引擎 seek 单飞 / 缓冲等待 / 切镜 / 转场 / 变速 / 播放拒绝 / 片尾 / 时间线签名）、`version`（开发阶段 0.x 版本约束） | 99 项（全套前端单测） |
+| `src/lib/__tests__/*.test.ts`（Vitest） | `color`（HEX/HSV 往返、亮度）、`edit`（修剪/扩回/删区间/移动字幕的涟漪语义）、`zoom`（会话、连续模式 panBoost）、`srt`（解析/序列化往返）、`format`（毫秒取整、`safeFileName`）、`presets`（校验、重名序号、容量上限）、`scene`（画布基准表、布局）、`fps`（15–240 夹取、素材帧率取默认、120 / 165 / 185 / 240 常用预设）、`update`（字节/速度格式化、发布说明清理、进度百分比）、`preview`（预览引擎 seek 单飞 / 缓冲等待 / 切镜 / 转场 / 变速 / 播放拒绝 / 片尾 / 时间线签名）、`titles`（预设 / 限幅 / 动画 / 时间线联动）、`version`（开发阶段 0.x 版本约束） | 随 `npm test`（全套前端单测） |
 | `src-tauri/src/exporter.rs` `#[cfg(test)]` | `zoom_at`（恒等/单次/连续 boost）、`visible_rect`、`canvas_size` 基准表、`compute_layout`、`hex_rgb`、`build_audio_filter`（含 `apad`）、`timeline_offsets`（剪片头/多段）、段帧数取整、导出帧率夹取 15–240、高帧率 x264 预设选择、`updater`（SemVer 比较与 1.0.0 上限、Release JSON / Releases 列表解析与 1.x/预发布过滤、下载源 URL 白名单、SHA-256 digest 解析、安装包名校验、防缓存接口地址） | 随 `cargo test --lib` |
 | `src-tauri/src/ffmpeg.rs` `#[cfg(test)]` | 探测输出解析（普通 / NTSC 分数帧率 / 无音频 / 错误与 NaN 时长 / 帧率范围校验）、编码与像素格式解析、WebView 预览兼容方案（可直放 / 重封装 / 转码） | 随 `cargo test --lib` |
 
@@ -252,3 +256,11 @@ GitHub Actions `.github/workflows/build.yml` 在 `windows-latest` 上依次执�
 - **WGC 捕获间隔**：`MinimumUpdateIntervalSettings::Custom` 采用 `max(1 ms, 500 / fps)`（240 fps → 2 ms，120 fps → 4 ms），替代原先的 6 ms 下限，避免高刷屏捕获被压到约 166 fps 以下。
 - **编码预设自适应**：录制端与导出端都按帧率选择 x264 预设——低于 100 fps 维持原预设（录制 veryfast / 导出 medium），100–179 fps 用 superfast，180–240 fps 用 ultrafast；CRF 与画质参数不变。高帧率下渲染与编码吞吐不足时，仍以实际写帧数为准计算成片时长。
 - **UI**：`FpsPicker` 预设按钮所在行改为可换行（前端 CSS `flex-wrap`），窄面板不会溢出；素材帧率元数据解析保持接受 1–240 fps。
+
+
+## 16. 独立标题图层（v0.18.0）
+
+- **数据模型**：`Project.titles: TitleLayer[]`（可选，旧工程缺省为空），字段含 `text / subtext / start / end / x / y / size / color / bgColor / bgOpacity / bold / align / enter / exit / animDuration`；`normalizeProject` 负责时间与数值限幅、颜色 / 枚举兜底并丢弃无效时间条目。
+- **三端一致的布局与动画**：`titles.ts`、`compose.ts drawTitleLayer`、`exporter.rs build_title_raster / composite_title / title_anim_state` 与 Android `core/Titles.kt` / `FrameRenderer.drawTitles` 共用同一组公式与常量（详见 §5）；桌面预览与 Android 均以标题框中心为锚点做缩放 / 上浮位移。
+- **编辑体验**：左侧「标题」页签内联编辑选中标题；时间线新增标题轨（整条拖动、两端手柄改起止、播放头 `8 px/pps` 自动吸附、手势级撤销）；`edit.ts` 的 `remapMarks` 同步重映射字幕、标题与标记。
+- **测试**：前端 `titles.test.ts` 11 项（预设 / 限幅 / 动画 / 删除片段与修剪联动），Rust `exporter.rs title_tests` 4 项，Android `TitlesTest.kt` 8 项。

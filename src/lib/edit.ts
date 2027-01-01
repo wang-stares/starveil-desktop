@@ -1,7 +1,8 @@
-import type { Asset, Caption, Marker, Project, Segment } from "./types";
+import type { Asset, Caption, Marker, Project, Segment, TitleLayer } from "./types";
 import { clamp } from "./zoom";
 import { clampAssetIndex, projectAssets, segmentAsset } from "./assets";
 import { DEFAULT_SCENE, DEFAULT_ZOOM, newId } from "./scene";
+import { sanitizeTitle } from "./titles";
 import {
   buildTimelineLayout,
   clipSpeed,
@@ -50,6 +51,10 @@ export function normalizeProject(p: Project): Project {
         return { ...c, start, end };
       })
       .filter((c) => c.end - c.start > 0.05),
+    titles: (p.titles ?? [])
+      .map((t) => sanitizeTitle(t, total))
+      .filter((t): t is TitleLayer => t !== null)
+      .sort((a, b) => a.start - b.start),
     markers: (p.markers ?? []).map((m) => ({ ...m, t: clamp(Number.isFinite(m.t) ? m.t : 0, 0, total) })),
     scene: {
       ...DEFAULT_SCENE,
@@ -104,8 +109,9 @@ function remapMarks(
   oldSegments: Segment[],
   newSegments: Segment[],
   captions: Caption[],
-  markers: Marker[]
-): { captions: Caption[]; markers: Marker[] } {
+  markers: Marker[],
+  titles: TitleLayer[] = []
+): { captions: Caption[]; markers: Marker[]; titles: TitleLayer[] } {
   const newLayout = buildTimelineLayout(newSegments);
   const spanById = new Map<string, { start: number; end: number; speed: number; seg: Segment }>();
   for (const sp of newLayout.spans) {
@@ -143,32 +149,37 @@ function remapMarks(
     }
     return { time: null, spanStart: 0, spanEnd: newLayout.total, atTrimEdge: false };
   };
-  const nextCaptions: Caption[] = [];
-  for (const c of captions) {
-    const ls = locate(c.start);
-    const le = locate(c.end);
-    if (ls.time === null && le.time === null) {
-      // 两个端点都在被删除 / 裁掉的区域里 → 整条丢弃
-      if (ls.spanStart === le.spanStart && ls.spanEnd === le.spanEnd) continue;
-      const at = le.spanEnd;
-      if (at > 0.05) nextCaptions.push({ ...c, start: 0, end: at });
-      continue;
+  const remapSpans = <T extends { start: number; end: number }>(items: T[]): T[] => {
+    const out: T[] = [];
+    for (const c of items) {
+      const ls = locate(c.start);
+      const le = locate(c.end);
+      if (ls.time === null && le.time === null) {
+        // 两个端点都在被删除 / 裁掉的区域里 → 整条丢弃
+        if (ls.spanStart === le.spanStart && ls.spanEnd === le.spanEnd) continue;
+        const at = le.spanEnd;
+        if (at > 0.05) out.push({ ...c, start: 0, end: at });
+        continue;
+      }
+      const start = ls.time ?? Math.min(le.spanStart, le.time ?? le.spanStart);
+      const end = le.time ?? ls.spanEnd;
+      const total = newLayout.total;
+      const ns = clamp(start, 0, total);
+      const ne = clamp(end, 0, total);
+      const a = Math.min(ns, ne);
+      const b = Math.max(ns, ne);
+      if (b - a > 0.05) out.push({ ...c, start: a, end: b });
     }
-    const start = ls.time ?? Math.min(le.spanStart, le.time ?? le.spanStart);
-    const end = le.time ?? ls.spanEnd;
-    const total = newLayout.total;
-    const ns = clamp(start, 0, total);
-    const ne = clamp(end, 0, total);
-    const a = Math.min(ns, ne);
-    const b = Math.max(ns, ne);
-    if (b - a > 0.05) nextCaptions.push({ ...c, start: a, end: b });
-  }
+    return out;
+  };
+  const nextCaptions = remapSpans(captions);
+  const nextTitles = remapSpans(titles);
   const nextMarkers: Marker[] = [];
   for (const m of markers) {
     const loc = locate(m.t);
     if (loc.time !== null && !loc.atTrimEdge) nextMarkers.push({ ...m, t: loc.time });
   }
-  return { captions: nextCaptions, markers: nextMarkers };
+  return { captions: nextCaptions, markers: nextMarkers, titles: nextTitles };
 }
 
 /** 在成片时间的播放头处切开片段，返回新的工程副本；无法切分或正处转场时返回 null。 */
@@ -188,8 +199,8 @@ export function splitProjectAt(project: Project, timelineT: number): Project | n
     transition: defaultTransition("none"),
   };
   const segments = [...project.segments.slice(0, hit.index), left, right, ...project.segments.slice(hit.index + 1)];
-  const remapped = remapMarks(project.segments, segments, project.captions, project.markers);
-  return { ...project, segments, captions: remapped.captions, markers: remapped.markers };
+  const remapped = remapMarks(project.segments, segments, project.captions, project.markers, project.titles ?? []);
+  return { ...project, segments, captions: remapped.captions, markers: remapped.markers, titles: remapped.titles };
 }
 
 /**
@@ -208,8 +219,8 @@ export function deleteSegment(project: Project, segmentId: string): Project {
       if (i === idx) return { ...s, transition: defaultTransition("none") };
       return s;
     });
-  const remapped = remapMarks(project.segments, segments, project.captions, project.markers);
-  return { ...project, segments, captions: remapped.captions, markers: remapped.markers };
+  const remapped = remapMarks(project.segments, segments, project.captions, project.markers, project.titles ?? []);
+  return { ...project, segments, captions: remapped.captions, markers: remapped.markers, titles: remapped.titles };
 }
 
 /**
@@ -233,8 +244,8 @@ export function trimSegmentAt(project: Project, segmentId: string, edge: "left" 
   }
   if (Math.abs(newStart - seg.start) < 1e-6 && Math.abs(newEnd - seg.end) < 1e-6) return project;
   const segments = project.segments.map((s, i) => (i === idx ? { ...s, start: newStart, end: newEnd } : s));
-  const remapped = remapMarks(project.segments, segments, project.captions, project.markers);
-  return { ...project, segments, captions: remapped.captions, markers: remapped.markers };
+  const remapped = remapMarks(project.segments, segments, project.captions, project.markers, project.titles ?? []);
+  return { ...project, segments, captions: remapped.captions, markers: remapped.markers, titles: remapped.titles };
 }
 
 export function moveMarker(project: Project, id: string, t: number): Project {

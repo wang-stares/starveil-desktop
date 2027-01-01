@@ -82,6 +82,34 @@ export interface Marker {
   label?: string;
 }
 
+/** 文字标题的入场 / 出场动画：无、淡入淡出、上浮、缩放。 */
+export type TitleAnim = "none" | "fade" | "rise" | "scale";
+export type TitleAlign = "left" | "center" | "right";
+
+/** 独立文字标题图层：叠在画面与字幕之上，时间、位置、样式与动画均可调。 */
+export interface TitleLayer {
+  id: string;
+  text: string;
+  subtext: string;
+  start: number;
+  end: number;
+  /** 标题中心在画布中的位置（0–100，占画布宽 / 高百分比） */
+  x: number;
+  y: number;
+  /** 主标题字号（占画布高度百分比） */
+  size: number;
+  color: string;
+  bgColor: string;
+  /** 标题底框浓度 0–100 */
+  bgOpacity: number;
+  bold: boolean;
+  align: TitleAlign;
+  enter: TitleAnim;
+  exit: TitleAnim;
+  /** 入场 / 出场动画时长（秒） */
+  animDuration: number;
+}
+
 export interface Scene {
   ratio: Ratio;
   bgName: string;
@@ -144,6 +172,8 @@ export interface Project {
   clicks: ClickEvent[];
   segments: Segment[];
   captions: Caption[];
+  /** 独立文字标题图层；旧工程缺省为空 */
+  titles?: TitleLayer[];
   markers: Marker[];
   scene: Scene;
   zoom: ZoomStyle;

@@ -619,6 +619,7 @@ pub async fn import_video(app: AppHandle, src_path: String) -> Result<Project, S
             clicks: vec![],
             segments: vec![Segment { id: new_id("seg"), start: 0.0, end: duration, ..Default::default() }],
             captions: vec![],
+            titles: vec![],
             markers: vec![],
             scene: Scene::default(),
             zoom: ZoomStyle::default(),

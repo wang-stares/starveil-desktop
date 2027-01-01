@@ -14,6 +14,7 @@ import {
   Pencil,
   Settings2,
   Sparkles,
+  Type,
 } from "lucide-react";
 import { useApp } from "../store/app";
 import { useEditor, type LeftTab } from "../store/editor";
@@ -36,6 +37,7 @@ const RAIL: { tab: LeftTab; label: string; icon: React.ReactNode }[] = [
   { tab: "media", label: "素材", icon: <Film size={18} /> },
   { tab: "music", label: "音乐", icon: <Music size={18} /> },
   { tab: "captions", label: "字幕", icon: <CaptionsIcon size={18} /> },
+  { tab: "titles", label: "标题", icon: <Type size={18} /> },
   { tab: "motion", label: "运镜", icon: <MousePointer2 size={18} /> },
   { tab: "scenes", label: "场景", icon: <Layers size={18} /> },
   { tab: "assistant", label: "助手", icon: <Sparkles size={18} /> },

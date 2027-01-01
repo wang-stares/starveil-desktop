@@ -389,6 +389,7 @@ pub async fn create_project_from_library(app: AppHandle, item_id: String) -> Res
             clicks: vec![],
             segments: vec![Segment { id: format!("seg_{}", &uuid::Uuid::new_v4().simple().to_string()[..10]), start: 0.0, end: duration, ..Default::default() }],
             captions: vec![],
+            titles: vec![],
             markers: vec![],
             scene: Scene::default(),
             zoom: ZoomStyle::default(),

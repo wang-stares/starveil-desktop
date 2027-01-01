@@ -1,5 +1,6 @@
 import type { Project } from "./types";
 import { createProject, newId } from "./scene";
+import { buildTitleFromPreset } from "./titles";
 
 const clickDefs: [number, number, number, "left" | "right"][] = [
   [2.2, 0.078, 0.28, "left"],
@@ -53,6 +54,10 @@ export const DEMO_PROJECT: Project = createProject({
     text,
     text2,
   })),
+  titles: [
+    buildTitleFromPreset("tag", "ttl_demo_tag", 0.6, 42, "星幕小课堂"),
+    buildTitleFromPreset("quote", "ttl_demo_quote", 38.4, 42, "把下一段故事，录成星幕"),
+  ],
   markers: [
     { id: newId("mk"), t: 6.6, label: "自动运镜" },
     { id: newId("mk"), t: 13.2, label: "剪辑口误" },

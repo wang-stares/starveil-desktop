@@ -4,10 +4,11 @@ import { api } from "../lib/tauri";
 import { deleteSegment, splitProjectAt, trimSegmentAt } from "../lib/edit";
 import { buildZoomSessions, clamp, sourceToTimeline, timelineDuration, timelineToSource } from "../lib/zoom";
 import { newId } from "../lib/scene";
+import { buildTitleFromPreset } from "../lib/titles";
 import { segmentAsset } from "../lib/assets";
 import { useApp } from "./app";
 
-export type LeftTab = "media" | "music" | "captions" | "motion" | "scenes" | "assistant" | "library";
+export type LeftTab = "media" | "music" | "captions" | "titles" | "motion" | "scenes" | "assistant" | "library";
 export type InspectorFocus = "canvas" | "motion" | "grade" | "captions" | "clip";
 
 interface EditorState {
@@ -19,6 +20,7 @@ interface EditorState {
   playing: boolean;
   speed: number;
   selectedCaptionId: string | null;
+  selectedTitleId: string | null;
   selectedSegmentId: string | null;
   selectedMarkerId: string | null;
   selectedZoomId: string | null;
@@ -43,6 +45,8 @@ interface EditorState {
   setInspectorFocus: (focus: InspectorFocus) => void;
   setPickingFocus: (b: boolean) => void;
   selectCaption: (id: string | null, focus?: boolean, seek?: boolean) => void;
+  selectTitle: (id: string | null, seek?: boolean) => void;
+  addTitle: (presetId?: string) => string | null;
   selectSegment: (id: string | null) => void;
   selectMarker: (id: string | null) => void;
   selectZoom: (id: string | null, focus?: boolean) => void;
@@ -62,12 +66,14 @@ let gestureKey: string | null = null;
 /** 工程变化后修正失效的选中项，避免右侧面板对着已经不存在的字幕 / 片段编辑。 */
 function sanitizedSelection(project: Project, state: EditorState) {
   const captions = new Set(project.captions.map((c) => c.id));
+  const titles = new Set((project.titles ?? []).map((t) => t.id));
   const segments = new Set(project.segments.map((s) => s.id));
   const markers = new Set(project.markers.map((m) => m.id));
   const sessions = buildZoomSessions(project.clicks, project.zoom);
   const zooms = new Set(sessions.map((s) => s.id));
   return {
     selectedCaptionId: state.selectedCaptionId && captions.has(state.selectedCaptionId) ? state.selectedCaptionId : null,
+    selectedTitleId: state.selectedTitleId && titles.has(state.selectedTitleId) ? state.selectedTitleId : null,
     selectedSegmentId:
       state.selectedSegmentId && segments.has(state.selectedSegmentId) ? state.selectedSegmentId : project.segments[0]?.id ?? null,
     selectedMarkerId: state.selectedMarkerId && markers.has(state.selectedMarkerId) ? state.selectedMarkerId : null,
@@ -92,6 +98,7 @@ export const useEditor = create<EditorState>((set, get) => {
   const selectExclusive = (patch: Partial<EditorState>) =>
     set({
       selectedCaptionId: null,
+      selectedTitleId: null,
       selectedSegmentId: null,
       selectedMarkerId: null,
       selectedZoomId: null,
@@ -107,6 +114,7 @@ export const useEditor = create<EditorState>((set, get) => {
     playing: false,
     speed: 1,
     selectedCaptionId: null,
+    selectedTitleId: null,
     selectedSegmentId: null,
     selectedMarkerId: null,
     selectedZoomId: null,
@@ -129,6 +137,7 @@ export const useEditor = create<EditorState>((set, get) => {
         playing: false,
         speed: 1,
         selectedCaptionId: null,
+        selectedTitleId: null,
         selectedSegmentId: p.segments[0]?.id ?? null,
         selectedMarkerId: null,
         selectedZoomId: null,
@@ -284,6 +293,39 @@ export const useEditor = create<EditorState>((set, get) => {
       if (id && focus) set({ inspectorFocus: "captions" });
     },
 
+    selectTitle(id, seek = true) {
+      selectExclusive({ selectedTitleId: id });
+      if (id) {
+        const title = get().project?.titles?.find((t) => t.id === id);
+        if (title && seek) {
+          set({ playing: false });
+          // 跳到入场动画完成后的位置，选中即可看到完整标题，而不是停在透明度为 0 的起始帧
+          const showAt = Math.min(0.45, Math.max(0.05, (title.end - title.start) * 0.35));
+          get().setT(title.start + showAt, false);
+        }
+        set({ leftTab: "titles" });
+      }
+    },
+
+    addTitle(presetId = "hero") {
+      const s = get();
+      const p = s.project;
+      if (!p) return null;
+      const total = timelineDuration(p);
+      if (total <= 0.05) {
+        useApp.getState().toast("时间线太短，暂时无法添加标题", "warn");
+        return null;
+      }
+      const id = newId("ttl");
+      const title = buildTitleFromPreset(presetId, id, s.t, total);
+      s.mutate((d) => {
+        d.titles = [...(d.titles ?? []), title].sort((a, b) => a.start - b.start);
+      });
+      s.selectTitle(id, true);
+      useApp.getState().toast("已在播放头添加标题，可在左侧直接编辑", "ok");
+      return id;
+    },
+
     selectSegment(id) {
       selectExclusive({ selectedSegmentId: id });
       if (id) set({ inspectorFocus: "clip" });
@@ -341,6 +383,14 @@ export const useEditor = create<EditorState>((set, get) => {
       const s = get();
       const p = s.project;
       if (!p) return;
+      if (s.selectedTitleId) {
+        const id = s.selectedTitleId;
+        s.mutate((d) => {
+          d.titles = (d.titles ?? []).filter((t) => t.id !== id);
+        });
+        set({ selectedTitleId: null });
+        return;
+      }
       if (s.selectedCaptionId) {
         const id = s.selectedCaptionId;
         s.mutate((d) => {

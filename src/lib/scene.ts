@@ -299,6 +299,7 @@ export function createProject(partial: Partial<Project> & Pick<Project, "asset">
     clicks: [],
     segments: [defaultSegment(newId("seg"), 0, asset.duration)],
     captions: [],
+    titles: [],
     markers: [],
     scene: { ...DEFAULT_SCENE },
     zoom: { ...DEFAULT_ZOOM },

@@ -986,6 +986,330 @@ fn build_caption_layer(W: f64, H: f64, text: &str, text2: Option<&str>, scene: &
     CaptionLayer { box_w, box_h, lw, lh, data: layer }
 }
 
+/* ============================ 独立标题图层 ============================ */
+
+const TITLE_PAD: usize = 8;
+
+#[derive(Debug, Clone, Copy)]
+struct TitleAnimState {
+    alpha: f32,
+    dy_em: f32,
+    scale: f32,
+}
+
+fn ease_out_cubic(p: f64) -> f64 {
+    let q = 1.0 - p;
+    1.0 - q * q * q
+}
+
+fn ease_in_cubic(p: f64) -> f64 {
+    p * p * p
+}
+
+/// 与 src/lib/titles.ts 的 titleAnimState、Android core/Titles.kt 保持一致。
+fn title_anim_state(title: &TitleLayer, time: f64) -> Option<TitleAnimState> {
+    if time < title.start || time > title.end {
+        return None;
+    }
+    let dur = if title.anim_duration.is_finite() { title.anim_duration.clamp(0.15, 1.2) } else { 0.45 };
+    let enter_p = ((time - title.start) / dur).clamp(0.0, 1.0);
+    let exit_r = ((title.end - time) / dur).clamp(0.0, 1.0);
+    let mut alpha = 1.0_f64;
+    let mut dy_em = 0.0_f64;
+    let mut scale = 1.0_f64;
+
+    match title.enter.as_str() {
+        "fade" => alpha *= enter_p,
+        "rise" => {
+            let a = ease_out_cubic(enter_p);
+            alpha *= a;
+            dy_em += (1.0 - a) * 0.55;
+        }
+        "scale" => {
+            let a = ease_out_cubic(enter_p);
+            alpha *= a;
+            scale *= 0.86 + 0.14 * a;
+        }
+        _ => {}
+    }
+
+    let k = ease_in_cubic((1.0 - exit_r).clamp(0.0, 1.0));
+    match title.exit.as_str() {
+        "fade" => alpha *= 1.0 - k,
+        "rise" => {
+            alpha *= 1.0 - k;
+            dy_em -= 0.35 * k;
+        }
+        "scale" => {
+            alpha *= 1.0 - k;
+            scale *= 1.0 - 0.14 * k;
+        }
+        _ => {}
+    }
+
+    if alpha <= 0.001 {
+        return None;
+    }
+    Some(TitleAnimState {
+        alpha: alpha.clamp(0.0, 1.0) as f32,
+        dy_em: dy_em as f32,
+        scale: scale.max(0.05) as f32,
+    })
+}
+
+struct TitleRaster {
+    box_w: f32,
+    box_h: f32,
+    /// 适配画布宽度后的实际主标题字号（像素），用于计算上浮位移
+    fs: f32,
+    lw: usize,
+    lh: usize,
+    /// 预乘 alpha 的 RGBA f32 图层，四周各留 TITLE_PAD 像素
+    data: Vec<f32>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_title_line_to_layer(
+    layer: &mut [f32],
+    lw: usize,
+    text: &str,
+    font: &Font,
+    px: f32,
+    anchor_x: f32,
+    baseline_y: f32,
+    color: [f32; 3],
+    alpha: f32,
+    align: &str,
+) {
+    if text.is_empty() {
+        return;
+    }
+    let width: f32 = text.chars().map(|ch| font.metrics(ch, px).advance_width).sum();
+    let mut pen_x = match align {
+        "left" => anchor_x,
+        "right" => anchor_x - width,
+        _ => anchor_x - width / 2.0,
+    };
+    for ch in text.chars() {
+        let (m, bitmap) = font.rasterize(ch, px);
+        let gx = pen_x + m.xmin as f32;
+        let gy = baseline_y - (m.ymin as f32 + m.height as f32);
+        for row in 0..m.height {
+            for col in 0..m.width {
+                let cov = bitmap[row * m.width + col] as f32 / 255.0;
+                if cov > 0.002 {
+                    let px_i = (gx + col as f32).round() as i32;
+                    let py_i = (gy + row as f32).round() as i32;
+                    layer_blend(layer, lw, px_i, py_i, color[0], color[1], color[2], cov * alpha);
+                }
+            }
+        }
+        pen_x += m.advance_width;
+    }
+}
+
+#[allow(non_snake_case)]
+fn build_title_raster(W: f64, H: f64, title: &TitleLayer, fonts: &FontSet) -> Option<TitleRaster> {
+    let raw_text = title.text.as_str();
+    let raw_sub = title.subtext.trim();
+    let lines: Vec<&str> = if raw_text.is_empty() { Vec::new() } else { raw_text.split('\n').collect() };
+    let has_sub = !raw_sub.is_empty();
+    if !lines.iter().any(|l| !l.trim().is_empty()) && !has_sub {
+        return None;
+    }
+    let bold = title.bold;
+    let base_fs = ((H * (title.size.clamp(2.2, 18.0) / 100.0)).max(10.0)) as f32;
+    let base_fs2 = base_fs * 0.46;
+    let max_m1 = lines.iter().map(|l| fonts.measure(bold, l, base_fs)).fold(0.0_f32, f32::max);
+    let max_m2 = if has_sub { fonts.measure(false, raw_sub, base_fs2) } else { 0.0 };
+    let max_measured = max_m1.max(max_m2);
+    let max_text_w = (W * 0.86) as f32;
+    let fit = if max_measured > max_text_w && max_measured > 0.0 { max_text_w / max_measured } else { 1.0 };
+    let fs = (base_fs * fit).max(1.0);
+    let fs2 = base_fs2 * fit;
+    let pad_x = fs * 0.62;
+    let pad_y = fs * 0.34;
+    let line_h1 = fs * 1.18;
+    let line_h2 = fs2 * 1.35;
+    let gap = if has_sub && !lines.is_empty() { fs * 0.12 } else { 0.0 };
+    let box_w = (max_measured * fit + pad_x * 2.0).max(4.0);
+    let box_h = (pad_y * 2.0 + lines.len() as f32 * line_h1 + gap + if has_sub { line_h2 } else { 0.0 }).max(4.0);
+    let lw = box_w.ceil() as usize + TITLE_PAD * 2;
+    let lh = box_h.ceil() as usize + TITLE_PAD * 2;
+    let mut layer = vec![0f32; lw * lh * 4];
+
+    let bg_alpha = clamp(title.bg_opacity / 100.0, 0.0, 1.0) as f32;
+    let bg = hex_rgb(&title.bg_color);
+    let bgc = [bg[0] as f32 / 255.0, bg[1] as f32 / 255.0, bg[2] as f32 / 255.0];
+    let radius = (box_h * 0.34).min(fs * 0.42);
+    let stroke = ((H * 0.0014) as f32).max(1.0);
+    if bg_alpha > 0.005 {
+        for py in 0..lh {
+            for px in 0..lw {
+                let fx = px as f32 + 0.5 - TITLE_PAD as f32;
+                let fy = py as f32 + 0.5 - TITLE_PAD as f32;
+                let d = rrect_dist(fx, fy, 0.0, 0.0, box_w, box_h, radius);
+                let cov = (0.5 - d).clamp(0.0, 1.0);
+                if cov <= 0.0 {
+                    continue;
+                }
+                layer_blend(&mut layer, lw, px as i32, py as i32, bgc[0], bgc[1], bgc[2], bg_alpha * cov);
+                let band = (stroke * 0.5 + 0.5 - (d + stroke * 0.5).abs()).clamp(0.0, 1.0);
+                if band > 0.0 {
+                    layer_blend(&mut layer, lw, px as i32, py as i32, 1.0, 1.0, 1.0, 0.08 * band * cov);
+                }
+            }
+        }
+    }
+
+    let c = hex_rgb(&title.color);
+    let col = [c[0] as f32 / 255.0, c[1] as f32 / 255.0, c[2] as f32 / 255.0];
+    let align = title.align.as_str();
+    let anchor_x = match align {
+        "left" => TITLE_PAD as f32 + pad_x,
+        "right" => TITLE_PAD as f32 + box_w - pad_x,
+        _ => TITLE_PAD as f32 + box_w / 2.0,
+    };
+    let main_font = if bold { fonts.bold.as_ref() } else { fonts.regular.as_ref() };
+    if let Some(font) = main_font {
+        // 先画一层轻投影，再画正文，浅色画面上也能看清
+        for (i, line) in lines.iter().enumerate() {
+            let center_y = TITLE_PAD as f32 + pad_y + line_h1 * (i as f32 + 0.5);
+            draw_title_line_to_layer(
+                &mut layer,
+                lw,
+                line,
+                font,
+                fs,
+                anchor_x + fs * 0.03,
+                center_y + fs * 0.045 + fs * 0.36,
+                [0.0, 0.0, 0.0],
+                0.42,
+                align,
+            );
+        }
+        for (i, line) in lines.iter().enumerate() {
+            let center_y = TITLE_PAD as f32 + pad_y + line_h1 * (i as f32 + 0.5);
+            draw_title_line_to_layer(&mut layer, lw, line, font, fs, anchor_x, center_y + fs * 0.36, col, 1.0, align);
+        }
+    }
+    if has_sub {
+        if let Some(font) = fonts.regular.as_ref() {
+            let center_y = TITLE_PAD as f32 + pad_y + lines.len() as f32 * line_h1 + gap + line_h2 * 0.5;
+            draw_title_line_to_layer(
+                &mut layer,
+                lw,
+                raw_sub,
+                font,
+                fs2,
+                anchor_x + fs2 * 0.03,
+                center_y + fs2 * 0.045 + fs2 * 0.36,
+                [0.0, 0.0, 0.0],
+                0.32,
+                align,
+            );
+            draw_title_line_to_layer(&mut layer, lw, raw_sub, font, fs2, anchor_x, center_y + fs2 * 0.36, col, 0.82, align);
+        }
+    }
+    Some(TitleRaster { box_w, box_h, fs, lw, lh, data: layer })
+}
+
+#[inline]
+fn title_pixel(layer: &TitleRaster, x: i32, y: i32) -> [f32; 4] {
+    if x < 0 || y < 0 || x >= layer.lw as i32 || y >= layer.lh as i32 {
+        return [0.0; 4];
+    }
+    let i = (y as usize * layer.lw + x as usize) * 4;
+    [layer.data[i], layer.data[i + 1], layer.data[i + 2], layer.data[i + 3]]
+}
+
+fn sample_title_layer(layer: &TitleRaster, fx: f32, fy: f32) -> [f32; 4] {
+    let x0 = fx.floor() as i32;
+    let y0 = fy.floor() as i32;
+    let tx = fx - x0 as f32;
+    let ty = fy - y0 as f32;
+    let p00 = title_pixel(layer, x0, y0);
+    let p10 = title_pixel(layer, x0 + 1, y0);
+    let p01 = title_pixel(layer, x0, y0 + 1);
+    let p11 = title_pixel(layer, x0 + 1, y0 + 1);
+    let mut out = [0.0_f32; 4];
+    for k in 0..4 {
+        let top = p00[k] + (p10[k] - p00[k]) * tx;
+        let bot = p01[k] + (p11[k] - p01[k]) * tx;
+        out[k] = top + (bot - top) * ty;
+    }
+    out
+}
+
+fn composite_title(canvas: &mut [u8], w: u32, h: u32, layer: &TitleRaster, title: &TitleLayer, anim: TitleAnimState) {
+    let wf = w as f32;
+    let hf = h as f32;
+    let cx = wf * (title.x.clamp(0.0, 100.0) as f32) / 100.0;
+    let cy = hf * (title.y.clamp(0.0, 100.0) as f32) / 100.0 + anim.dy_em * layer.fs;
+    let sc = anim.scale.max(0.05);
+
+    // 静止帧走 1:1 直贴，避免每帧对整块标题做双线性采样
+    if (sc - 1.0).abs() < 1e-3 && anim.dy_em.abs() < 1e-3 {
+        let ox = (cx - layer.box_w / 2.0 - TITLE_PAD as f32).round() as i32;
+        let oy = (cy - layer.box_h / 2.0 - TITLE_PAD as f32).round() as i32;
+        for ly in 0..layer.lh {
+            let y = oy + ly as i32;
+            if y < 0 || y >= h as i32 {
+                continue;
+            }
+            let row = (y as usize * w as usize) * 3;
+            for lx in 0..layer.lw {
+                let x = ox + lx as i32;
+                if x < 0 || x >= w as i32 {
+                    continue;
+                }
+                let p = (ly * layer.lw + lx) * 4;
+                let la = layer.data[p + 3];
+                if la <= 0.001 {
+                    continue;
+                }
+                let a = (la * anim.alpha).clamp(0.0, 1.0);
+                let ia = 1.0 - a;
+                let di = row + x as usize * 3;
+                canvas[di] = ((canvas[di] as f32 * ia + layer.data[p] * anim.alpha * 255.0).clamp(0.0, 255.0)) as u8;
+                canvas[di + 1] = ((canvas[di + 1] as f32 * ia + layer.data[p + 1] * anim.alpha * 255.0).clamp(0.0, 255.0)) as u8;
+                canvas[di + 2] = ((canvas[di + 2] as f32 * ia + layer.data[p + 2] * anim.alpha * 255.0).clamp(0.0, 255.0)) as u8;
+            }
+        }
+        return;
+    }
+
+    let src_cx = TITLE_PAD as f32 + layer.box_w / 2.0;
+    let src_cy = TITLE_PAD as f32 + layer.box_h / 2.0;
+    let half_w = layer.box_w * sc * 0.5 + 2.0;
+    let half_h = layer.box_h * sc * 0.5 + 2.0;
+    let x0 = (cx - half_w).floor().max(0.0) as i32;
+    let x1 = (cx + half_w).ceil().min(wf) as i32;
+    let y0 = (cy - half_h).floor().max(0.0) as i32;
+    let y1 = (cy + half_h).ceil().min(hf) as i32;
+    for y in y0..y1 {
+        let src_y = src_cy + (y as f32 + 0.5 - cy) / sc - 0.5;
+        let row = (y as usize * w as usize) * 3;
+        for x in x0..x1 {
+            let src_x = src_cx + (x as f32 + 0.5 - cx) / sc - 0.5;
+            let s = sample_title_layer(layer, src_x, src_y);
+            let sa = s[3];
+            if sa <= 0.001 {
+                continue;
+            }
+            let a = (sa * anim.alpha).clamp(0.0, 1.0);
+            if a <= 0.001 {
+                continue;
+            }
+            let ia = 1.0 - a;
+            let di = row + x as usize * 3;
+            canvas[di] = ((canvas[di] as f32 * ia + s[0] * anim.alpha * 255.0).clamp(0.0, 255.0)) as u8;
+            canvas[di + 1] = ((canvas[di + 1] as f32 * ia + s[1] * anim.alpha * 255.0).clamp(0.0, 255.0)) as u8;
+            canvas[di + 2] = ((canvas[di + 2] as f32 * ia + s[2] * anim.alpha * 255.0).clamp(0.0, 255.0)) as u8;
+        }
+    }
+}
+
 /* ============================ 调色（与预览端一致的亮度/对比度/饱和度/色相顺序） ============================ */
 
 #[derive(Debug, Clone, Copy)]
@@ -1209,11 +1533,13 @@ struct Composer {
     zoom: ZoomStyle,
     clicks: Vec<ClickEvent>,
     captions: Vec<Caption>,
+    titles: Vec<TitleLayer>,
     segments: Vec<Segment>,
     src_w: u32,
     src_h: u32,
     fonts: FontSet,
     cap_cache: HashMap<String, CaptionLayer>,
+    title_cache: HashMap<String, TitleRaster>,
     duration: f64,
 }
 
@@ -1575,6 +1901,22 @@ impl Composer {
                     canvas[di + 1] = ((canvas[di + 1] as f32 * ia + layer.data[p + 1] * alpha * 255.0).clamp(0.0, 255.0)) as u8;
                     canvas[di + 2] = ((canvas[di + 2] as f32 * ia + layer.data[p + 2] * alpha * 255.0).clamp(0.0, 255.0)) as u8;
                 }
+            }
+        }
+
+        // ---------- 独立标题图层（叠在画面与字幕之上） ----------
+        for title in &self.titles {
+            let Some(anim) = title_anim_state(title, timeline_t) else { continue };
+            if title.text.trim().is_empty() && title.subtext.trim().is_empty() {
+                continue;
+            }
+            if !self.title_cache.contains_key(&title.id) {
+                if let Some(raster) = build_title_raster(wf, hf, title, &self.fonts) {
+                    self.title_cache.insert(title.id.clone(), raster);
+                }
+            }
+            if let Some(raster) = self.title_cache.get(&title.id) {
+                composite_title(&mut canvas, w, h, raster, title, anim);
             }
         }
         canvas
@@ -1996,11 +2338,13 @@ pub fn export_project(
         zoom: project.zoom.clone(),
         clicks: project.clicks.clone(),
         captions: project.captions.clone(),
+        titles: project.titles.clone(),
         segments: project.segments.clone(),
         src_w: sw,
         src_h: sh,
         fonts: FontSet::load(),
         cap_cache: HashMap::new(),
+        title_cache: HashMap::new(),
         duration: total_frames as f64 / out_fps as f64,
     };
 
@@ -2193,6 +2537,7 @@ mod tests {
             clicks: vec![],
             segments,
             captions: vec![],
+            titles: vec![],
             markers: vec![],
             scene: Scene::default(),
             zoom: ZoomStyle::default(),
@@ -2613,4 +2958,73 @@ mod tests {
         assert!(!solo.contains("3.0000"));
     }
 
+}
+
+#[cfg(test)]
+mod title_tests {
+    use super::*;
+
+    fn title(enter: &str, exit: &str, anim_duration: f64) -> TitleLayer {
+        TitleLayer {
+            id: "t1".into(),
+            text: "标题".into(),
+            subtext: "".into(),
+            start: 1.0,
+            end: 3.0,
+            x: 50.0,
+            y: 40.0,
+            size: 8.0,
+            color: "#FFFFFF".into(),
+            bg_color: "#0B1220".into(),
+            bg_opacity: 0.0,
+            bold: true,
+            align: "center".into(),
+            enter: enter.into(),
+            exit: exit.into(),
+            anim_duration,
+        }
+    }
+
+    #[test]
+    fn title_is_inactive_outside_its_range() {
+        let t = title("fade", "fade", 0.4);
+        assert!(title_anim_state(&t, 0.99).is_none());
+        assert!(title_anim_state(&t, 3.01).is_none());
+    }
+
+    #[test]
+    fn title_fade_alpha_ramps_in_and_exits_with_acceleration() {
+        let t = title("fade", "fade", 0.4);
+        let early = title_anim_state(&t, 1.2).expect("active while entering");
+        assert!((early.alpha - 0.5).abs() < 1e-4);
+        let hold = title_anim_state(&t, 2.0).expect("active while holding");
+        assert!((hold.alpha - 1.0).abs() < 1e-4);
+        assert!(hold.dy_em.abs() < 1e-6);
+        assert!((hold.scale - 1.0).abs() < 1e-6);
+        let late = title_anim_state(&t, 2.8).expect("active while exiting");
+        // 出场剩余比例 r=0.5 → q=0.5，easeInCubic(q)=0.125 → alpha 0.875
+        assert!((late.alpha - 0.875).abs() < 1e-3);
+    }
+
+    #[test]
+    fn title_rise_starts_lower_and_settles() {
+        let t = title("rise", "none", 0.4);
+        let early = title_anim_state(&t, 1.1).expect("active while rising");
+        assert!(early.dy_em > 0.0);
+        assert!(early.alpha > 0.0 && early.alpha < 1.0);
+        let hold = title_anim_state(&t, 2.5).expect("active hold");
+        assert!(hold.dy_em.abs() < 1e-6);
+        assert!((hold.alpha - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn title_scale_enters_smaller_and_exits_smaller() {
+        let t = title("scale", "scale", 0.4);
+        let early = title_anim_state(&t, 1.1).expect("active while scaling in");
+        assert!(early.scale > 0.86 && early.scale < 1.0);
+        let hold = title_anim_state(&t, 2.0).expect("active hold");
+        assert!((hold.scale - 1.0).abs() < 1e-6);
+        let late = title_anim_state(&t, 2.9).expect("active while scaling out");
+        assert!(late.scale < 1.0 && late.scale >= 0.86);
+    }
 }

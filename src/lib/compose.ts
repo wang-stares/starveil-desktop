@@ -1,9 +1,10 @@
-import type { Project } from "./types";
+import type { Project, TitleLayer } from "./types";
 import type { StageLayout } from "./scene";
 import { computeLayout, hexToRgba } from "./scene";
 import { filterCss } from "./colorGrade";
 import { clamp, smoothstep, timelineDuration, timelineToSource, timelineHits, visibleRect, zoomAt } from "./zoom";
 import { animationAt, effectiveSourceRect, rotationCoverScale } from "./timeline";
+import { titleAnimState } from "./titles";
 
 export type FrameSource = HTMLVideoElement | HTMLImageElement | HTMLCanvasElement | null;
 
@@ -290,6 +291,7 @@ function drawContentEffects(
 
 export interface RenderOptions {
   selectedCaptionId?: string | null;
+  selectedTitleId?: string | null;
   hideCaptions?: boolean;
   emptyLabel?: string;
   bgImage?: HTMLImageElement | null;
@@ -586,7 +588,132 @@ export function renderStage(
     }
   }
 
+  // 独立标题图层（叠在画面与字幕之上；转场期间同样只画一次）
+  for (const title of project.titles ?? []) {
+    drawTitleLayer(ctx, W, H, title, timelineT, opts.selectedTitleId === title.id);
+  }
+
   void layout;
+  ctx.restore();
+}
+
+/**
+ * 绘制一条独立标题图层：位置 (x, y) 为标题框中心，字号按画布高度百分比换算。
+ * 布局比例与 src-tauri/src/exporter.rs 的 build_title_raster / composite_title、Android FrameRenderer 对齐。
+ */
+export function drawTitleLayer(
+  ctx: CanvasRenderingContext2D,
+  W: number,
+  H: number,
+  title: TitleLayer,
+  time: number,
+  selected = false
+) {
+  const anim = titleAnimState(title, time);
+  if (!anim || anim.alpha <= 0.001) return;
+  const rawText = typeof title.text === "string" ? title.text : "";
+  const rawSub = typeof title.subtext === "string" ? title.subtext : "";
+  const hasSub = rawSub.trim().length > 0;
+  let lines = rawText.length ? rawText.split(/\r?\n/) : [];
+  if (!lines.some((l) => l.trim().length > 0) && !hasSub) {
+    if (!selected) return;
+    lines = ["（空标题）"];
+  }
+
+  const baseFs = Math.max(10, H * (Number(title.size) / 100));
+  const baseFs2 = baseFs * 0.46;
+  const bold = title.bold !== false;
+  const fontStack = `"Microsoft YaHei UI", "Noto Sans SC", "PingFang SC", sans-serif`;
+  const font1Base = `${bold ? 700 : 500} ${baseFs}px ${fontStack}`;
+  const font2Base = `500 ${baseFs2}px "Manrope", "Microsoft YaHei UI", "Noto Sans SC", sans-serif`;
+
+  // 先按基准字号测量，超宽时整体等比缩小，保证文字不冲出画布
+  ctx.save();
+  let maxMeasured = 0;
+  if (lines.length) {
+    ctx.font = font1Base;
+    for (const line of lines) maxMeasured = Math.max(maxMeasured, ctx.measureText(line).width);
+  }
+  if (hasSub) {
+    ctx.font = font2Base;
+    maxMeasured = Math.max(maxMeasured, ctx.measureText(rawSub).width);
+  }
+  const maxTextW = W * 0.86;
+  const fit = maxMeasured > maxTextW && maxMeasured > 0 ? maxTextW / maxMeasured : 1;
+  const fs = baseFs * fit;
+  const fs2 = baseFs2 * fit;
+  const font1 = `${bold ? 700 : 500} ${fs}px ${fontStack}`;
+  const font2 = `500 ${fs2}px "Manrope", "Microsoft YaHei UI", "Noto Sans SC", sans-serif`;
+  const padX = fs * 0.62;
+  const padY = fs * 0.34;
+  const lineH1 = fs * 1.18;
+  const lineH2 = fs2 * 1.35;
+  const gap = hasSub && lines.length ? fs * 0.12 : 0;
+  const boxW = Math.max(4, maxMeasured * fit + padX * 2);
+  const boxH = Math.max(4, padY * 2 + lines.length * lineH1 + gap + (hasSub ? lineH2 : 0));
+  const cx = (W * clamp(Number(title.x) || 0, 0, 100)) / 100;
+  const cy = (H * clamp(Number(title.y) || 0, 0, 100)) / 100;
+  const bx = cx - boxW / 2;
+  const by = cy - boxH / 2;
+  const align = title.align === "left" || title.align === "right" ? title.align : "center";
+  const anchorX = align === "left" ? bx + padX : align === "right" ? bx + boxW - padX : cx;
+  const bgAlpha = clamp((Number(title.bgOpacity) || 0) / 100, 0, 1);
+  const color = /^#[0-9a-fA-F]{6}$/.test(title.color || "") ? title.color : "#FFFFFF";
+  const bgColor = /^#[0-9a-fA-F]{6}$/.test(title.bgColor || "") ? title.bgColor : "#0B1220";
+
+  ctx.globalAlpha = anim.alpha;
+  // 以标题框中心缩放，并叠加上浮位移
+  ctx.translate(cx, cy + anim.dyEm * fs);
+  ctx.scale(anim.scale, anim.scale);
+  ctx.translate(-cx, -cy);
+
+  if (bgAlpha > 0.005) {
+    const radius = Math.min(boxH * 0.34, fs * 0.42);
+    roundRectPath(ctx, bx, by, boxW, boxH, radius);
+    ctx.fillStyle = hexToRgba(bgColor, bgAlpha);
+    ctx.fill();
+    ctx.strokeStyle = "rgba(255, 255, 255, 0.08)";
+    ctx.lineWidth = Math.max(1, H * 0.0014);
+    ctx.stroke();
+  }
+
+  ctx.textAlign = align;
+  ctx.textBaseline = "middle";
+  const placeholder = lines[0] === "（空标题）";
+  ctx.font = font1;
+  // 轻投影：浅色画面上也能看清白字（三端一致的固定偏移影）
+  if (!placeholder) {
+    ctx.fillStyle = "rgba(0, 0, 0, 0.42)";
+    for (let i = 0; i < lines.length; i += 1) {
+      const lineY = by + padY + lineH1 * (i + 0.5);
+      ctx.fillText(lines[i], anchorX + fs * 0.03, lineY + fs * 0.045, maxTextW);
+    }
+  }
+  ctx.fillStyle = placeholder ? "rgba(255,255,255,0.55)" : color;
+  for (let i = 0; i < lines.length; i += 1) {
+    const lineY = by + padY + lineH1 * (i + 0.5);
+    ctx.fillText(lines[i], anchorX, lineY, maxTextW);
+  }
+  if (hasSub) {
+    ctx.font = font2;
+    ctx.fillStyle = "rgba(0, 0, 0, 0.32)";
+    const subY = by + padY + lines.length * lineH1 + gap + lineH2 * 0.5;
+    ctx.fillText(rawSub, anchorX + fs2 * 0.03, subY + fs2 * 0.045, maxTextW);
+    ctx.globalAlpha = anim.alpha * 0.82;
+    ctx.fillStyle = color;
+    ctx.fillText(rawSub, anchorX, subY, maxTextW);
+  }
+
+  if (selected) {
+    ctx.globalAlpha = 0.9;
+    const pad = Math.max(6, H * 0.012);
+    roundRectPath(ctx, bx - pad, by - pad, boxW + pad * 2, boxH + pad * 2, Math.min(14, fs * 0.3));
+    ctx.setLineDash([Math.max(4, H * 0.008), Math.max(3, H * 0.006)]);
+    ctx.strokeStyle = "rgba(72, 128, 255, 0.95)";
+    ctx.lineWidth = Math.max(1.5, H * 0.0022);
+    ctx.stroke();
+    ctx.setLineDash([]);
+  }
   ctx.restore();
 }
 

@@ -22,17 +22,19 @@ import { buildZoomSessions, clamp, sourceToTimeline, timelineDuration } from "..
 import { buildTimelineLayout, defaultTransition, TRANSITIONS } from "../lib/timeline";
 import { fmtClock, fmtTimecode } from "../lib/format";
 import { moveMarker } from "../lib/edit";
-import type { Caption } from "../lib/types";
+import type { Caption, TitleLayer } from "../lib/types";
 
 const GUTTER = 92;
 const RULER_H = 36;
 const CAP_H = 28;
+const TITLE_H = 28;
 const VIDEO_H = 62;
 const MOTION_H = 26;
 const ROW_GAP = 8;
 const TOP = RULER_H + 4;
 const CAP_Y = TOP;
-const VIDEO_Y = CAP_Y + CAP_H + ROW_GAP;
+const TITLE_Y = CAP_Y + CAP_H + ROW_GAP;
+const VIDEO_Y = TITLE_Y + TITLE_H + ROW_GAP;
 const MOTION_Y = VIDEO_Y + VIDEO_H + ROW_GAP;
 const TRACKS_H = MOTION_Y + MOTION_H + 10;
 const MIN_CAP = 0.2;
@@ -44,6 +46,7 @@ export function Timeline() {
   const t = useEditor((s) => s.t);
   const playing = useEditor((s) => s.playing);
   const selectedCaptionId = useEditor((s) => s.selectedCaptionId);
+  const selectedTitleId = useEditor((s) => s.selectedTitleId);
   const selectedSegmentId = useEditor((s) => s.selectedSegmentId);
   const selectedZoomId = useEditor((s) => s.selectedZoomId);
   const selectedMarkerId = useEditor((s) => s.selectedMarkerId);
@@ -225,6 +228,82 @@ export function Timeline() {
     target.addEventListener("pointercancel", onUp);
   };
 
+  /** 标题条：与字幕条一致，按住平移，选中后拖两端手柄改起点 / 终点，靠近播放头自动吸附。 */
+  const startTitleDrag = (e: React.PointerEvent, title: TitleLayer, mode: "move" | "left" | "right") => {
+    e.stopPropagation();
+    e.preventDefault();
+    const target = e.currentTarget as HTMLElement;
+    target.setPointerCapture(e.pointerId);
+    const st = useEditor.getState();
+    st.setPlaying(false);
+    st.selectTitle(title.id, false);
+    const baseStart = title.start;
+    const baseEnd = title.end;
+    const startX = e.clientX;
+    const snapTol = 8 / pps;
+    const gesture = `ttl-${title.id}`;
+    let moved = false;
+
+    const onMove = (ev: PointerEvent) => {
+      const dx = ev.clientX - startX;
+      if (!moved && Math.abs(dx) < 4) return;
+      moved = true;
+      const cur = useEditor.getState();
+      const proj = cur.project;
+      if (!proj) return;
+      const dur = timelineDuration(proj);
+      const playT = cur.t;
+      const delta = dx / pps;
+      let ns = baseStart;
+      let ne = baseEnd;
+
+      if (mode === "move") {
+        const len = baseEnd - baseStart;
+        const maxStart = Math.max(0, dur - len);
+        ns = clamp(baseStart + delta, 0, maxStart);
+        if (Math.abs(ns - playT) <= snapTol) ns = clamp(playT, 0, maxStart);
+        else if (Math.abs(ns + len - playT) <= snapTol) ns = clamp(playT - len, 0, maxStart);
+        ne = ns + len;
+        setHint(`标题 ${fmtTimecode(ns)} → ${fmtTimecode(ne)}`);
+      } else if (mode === "left") {
+        ns = clamp(baseStart + delta, 0, baseEnd - MIN_CAP);
+        if (Math.abs(ns - playT) <= snapTol) ns = clamp(playT, 0, baseEnd - MIN_CAP);
+        ne = baseEnd;
+        setHint(`标题起点 ${fmtTimecode(ns)}`);
+      } else {
+        const maxEnd = Math.max(baseStart + MIN_CAP, dur);
+        ne = clamp(baseEnd + delta, baseStart + MIN_CAP, maxEnd);
+        if (Math.abs(ne - playT) <= snapTol) ne = clamp(playT, baseStart + MIN_CAP, maxEnd);
+        ns = baseStart;
+        setHint(`标题终点 ${fmtTimecode(ne)}`);
+      }
+      cur.mutate(
+        (draft) => {
+          const item = (draft.titles ?? []).find((x) => x.id === title.id);
+          if (item) {
+            item.start = ns;
+            item.end = ne;
+          }
+        },
+        { gesture }
+      );
+    };
+    const onUp = () => {
+      target.removeEventListener("pointermove", onMove);
+      target.removeEventListener("pointerup", onUp);
+      target.removeEventListener("pointercancel", onUp);
+      setHint(null);
+      if (moved) {
+        useEditor.getState().endGesture();
+      } else {
+        useEditor.getState().selectTitle(title.id, true);
+      }
+    };
+    target.addEventListener("pointermove", onMove);
+    target.addEventListener("pointerup", onUp);
+    target.addEventListener("pointercancel", onUp);
+  };
+
   const startMarkerDrag = (e: React.PointerEvent, id: string) => {
     e.stopPropagation();
     e.preventDefault();
@@ -302,8 +381,12 @@ export function Timeline() {
           </button>
           <span className="tl-divider" />
           <button type="button" className="tl-btn" onClick={() => useEditor.getState().addCaption()} title="在播放头添加字幕">
-            <Type size={15} />
+            <CaptionsIcon size={15} />
             <span>字幕</span>
+          </button>
+          <button type="button" className="tl-btn" onClick={() => useEditor.getState().addTitle("hero")} title="在播放头添加文字标题">
+            <Type size={15} />
+            <span>标题</span>
           </button>
           <button type="button" className="tl-btn" onClick={() => useEditor.getState().addMarker()} title="在播放头添加标记（M）">
             <Flag size={15} />
@@ -340,6 +423,11 @@ export function Timeline() {
             <CaptionsIcon size={13} />
             <span>字幕</span>
             {project.captions.length > 0 && <em className="mono">{project.captions.length}</em>}
+          </div>
+          <div className="tl-label" style={{ top: TITLE_Y, height: TITLE_H }}>
+            <Type size={13} />
+            <span>标题</span>
+            {(project.titles ?? []).length > 0 && <em className="mono">{project.titles!.length}</em>}
           </div>
           <div className="tl-label" style={{ top: VIDEO_Y, height: VIDEO_H }}>
             <Film size={13} />
@@ -380,6 +468,7 @@ export function Timeline() {
               }}
             >
               <div className="tl-lane lane-cap" style={{ top: 0, height: CAP_H }} />
+              <div className="tl-lane lane-title" style={{ top: TITLE_Y - TOP, height: TITLE_H }} />
               <div className="tl-lane lane-video" style={{ top: VIDEO_Y - TOP, height: VIDEO_H }} />
               <div className="tl-lane lane-motion" style={{ top: MOTION_Y - TOP, height: MOTION_H }} />
             </div>
@@ -429,6 +518,57 @@ export function Timeline() {
                 onClick={() => useEditor.getState().addCaption()}
               >
                 <Plus size={13} /> 在播放头添加第一条字幕
+              </button>
+            )}
+
+            {/* 标题轨 */}
+            {(project.titles ?? []).map((title) => {
+              const selected = selectedTitleId === title.id;
+              return (
+                <div
+                  key={title.id}
+                  role="button"
+                  tabIndex={0}
+                  className={`tl-caption tl-title-bar ${selected ? "is-selected" : ""}`}
+                  style={{ top: TITLE_Y, height: TITLE_H, left: title.start * pps, width: Math.max(20, (title.end - title.start) * pps) }}
+                  onPointerDown={(e) => startTitleDrag(e, title, "move")}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter" || e.key === " ") {
+                      e.preventDefault();
+                      useEditor.getState().selectTitle(title.id, true);
+                    }
+                  }}
+                  title={`${fmtTimecode(title.start)} → ${fmtTimecode(title.end)} · 拖动移动，拖两端改起止 · ${title.text || "（空标题）"}`}
+                >
+                  <span className="tl-caption-text">
+                    <b className="tl-title-tag">T</b>
+                    {title.text.split(/\r?\n/)[0] || "（空标题）"}
+                  </span>
+                  {selected && (
+                    <>
+                      <span
+                        className="tl-cap-handle tl-cap-handle-left"
+                        onPointerDown={(e) => startTitleDrag(e, title, "left")}
+                        title="拖动修改标题起点"
+                      />
+                      <span
+                        className="tl-cap-handle tl-cap-handle-right"
+                        onPointerDown={(e) => startTitleDrag(e, title, "right")}
+                        title="拖动修改标题终点"
+                      />
+                    </>
+                  )}
+                </div>
+              );
+            })}
+            {(project.titles ?? []).length === 0 && (
+              <button
+                type="button"
+                className="tl-empty-hint"
+                style={{ top: TITLE_Y, height: TITLE_H }}
+                onClick={() => useEditor.getState().addTitle("hero")}
+              >
+                <Plus size={13} /> 在播放头添加第一条标题
               </button>
             )}
 
