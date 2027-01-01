@@ -1070,6 +1070,7 @@ mod tests {
         let mut bad = Vec::new();
         bad.extend_from_slice(&[0, 0, 0, 12]);
         bad.extend_from_slice(b"ftyp");
+        bad.extend_from_slice(b"isom");
         bad.extend_from_slice(&[0, 0, 0, 12]);
         bad.extend_from_slice(b"mdat");
         bad.extend_from_slice(&[0, 0, 0, 12]);
