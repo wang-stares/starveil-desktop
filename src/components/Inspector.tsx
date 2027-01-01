@@ -623,7 +623,6 @@ function GradeSection() {
 function CaptionSection() {
   const project = useEditor((s) => s.project)!;
   const selectedCaptionId = useEditor((s) => s.selectedCaptionId);
-  const playT = useEditor((s) => s.t);
   const [pickerOpen, setPickerOpen] = useState(false);
   const scene = project.scene;
   const cap = project.captions.find((c) => c.id === selectedCaptionId) ?? null;
@@ -713,7 +712,7 @@ function CaptionSection() {
                 useEditor.getState().mutate(
                   (d) => {
                     const item = d.captions.find((c) => c.id === cap.id);
-                    if (item) item.start = Math.max(0, Math.min(playT, item.end - 0.2));
+                    if (item) item.start = Math.max(0, Math.min(useEditor.getState().t, item.end - 0.2));
                   },
                   { coalesce: `cap-start-${cap.id}` }
                 )
@@ -728,7 +727,7 @@ function CaptionSection() {
                 useEditor.getState().mutate(
                   (d) => {
                     const item = d.captions.find((c) => c.id === cap.id);
-                    if (item) item.end = Math.max(item.start + 0.2, Math.min(playT, total));
+                    if (item) item.end = Math.max(item.start + 0.2, Math.min(useEditor.getState().t, total));
                   },
                   { coalesce: `cap-end-${cap.id}` }
                 )

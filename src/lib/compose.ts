@@ -25,7 +25,69 @@ function roundRectPath(ctx: CanvasRenderingContext2D, x: number, y: number, w: n
   ctx.closePath();
 }
 
-function drawBackground(ctx: CanvasRenderingContext2D, W: number, H: number, project: Project, bgImage?: HTMLImageElement | null) {
+/* ------------------------------ 静态层缓存 ------------------------------ */
+// 背景渐变、外框阴影和样机轮廓在播放过程中不会逐帧变化；缓存到离屏画布后，
+// 每帧只做一次 drawImage，避免反复创建渐变、计算大半径 shadowBlur 拖慢预览。
+
+interface OffscreenEntry {
+  canvas: HTMLCanvasElement;
+  ctx: CanvasRenderingContext2D;
+  key: string;
+}
+
+function ensureOffscreen(entry: OffscreenEntry | null, key: string, W: number, H: number): OffscreenEntry | null {
+  if (typeof document === "undefined") return null;
+  if (entry && entry.key === key && entry.canvas.width === W && entry.canvas.height === H) return entry;
+  const canvas = entry?.canvas ?? document.createElement("canvas");
+  if (canvas.width !== W) canvas.width = W;
+  if (canvas.height !== H) canvas.height = H;
+  const ctx = entry?.ctx ?? canvas.getContext("2d");
+  if (!ctx) return null;
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  ctx.clearRect(0, 0, W, H);
+  ctx.globalAlpha = 1;
+  ctx.filter = "none";
+  ctx.shadowColor = "transparent";
+  ctx.shadowBlur = 0;
+  ctx.shadowOffsetX = 0;
+  ctx.shadowOffsetY = 0;
+  return { canvas, ctx, key };
+}
+
+let bgCache: OffscreenEntry | null = null;
+let bgCacheImage: HTMLImageElement | null = null;
+
+function drawBackground(
+  ctx: CanvasRenderingContext2D,
+  W: number,
+  H: number,
+  project: Project,
+  bgImage?: HTMLImageElement | null
+) {
+  const scene = project.scene;
+  const hasBgImage = !!(bgImage && bgImage.naturalWidth > 0 && bgImage.naturalHeight > 0);
+  const key = `${W}x${H}|${scene.bgFrom}|${scene.bgTo}|${scene.bgAngle}`;
+  const imageChanged = hasBgImage ? bgCacheImage !== bgImage : bgCacheImage !== null;
+  if (!bgCache || bgCache.key !== key || bgCache.canvas.width !== W || bgCache.canvas.height !== H || imageChanged) {
+    const next = ensureOffscreen(bgCache, key, W, H);
+    if (!next) {
+      drawBackgroundRaw(ctx, W, H, project, bgImage);
+      return;
+    }
+    bgCache = next;
+    bgCacheImage = hasBgImage ? (bgImage ?? null) : null;
+    drawBackgroundRaw(next.ctx, W, H, project, bgImage);
+  }
+  ctx.drawImage(bgCache.canvas, 0, 0);
+}
+
+function drawBackgroundRaw(
+  ctx: CanvasRenderingContext2D,
+  W: number,
+  H: number,
+  project: Project,
+  bgImage?: HTMLImageElement | null
+) {
   if (bgImage && bgImage.naturalWidth > 0 && bgImage.naturalHeight > 0) {
     // 自定义背景图：等比铺满画布（cover），居中裁切
     const iw = bgImage.naturalWidth;
@@ -177,20 +239,81 @@ function drawFrameFront(ctx: CanvasRenderingContext2D, layout: StageLayout) {
   ctx.fill();
 }
 
+let shellCache: OffscreenEntry | null = null;
+
+/** 只缓存外框+阴影的包围盒区域，手机样机等窄画框无需整屏透明 blit。 */
+function frameShellBounds(W: number, H: number, layout: StageLayout, scene: Project["scene"]) {
+  const o = layout.outer;
+  const hasShadow = (scene.shadow ?? 0) > 0;
+  const margin = hasShadow ? Math.ceil(layout.shadowBlur * 1.8 + Math.abs(layout.shadowOffsetY) + 8) : 2;
+  // 只缓存画布范围内真正可见的区域，手机样机等窄画框无需整屏透明 blit
+  const drawX = Math.max(0, Math.floor(o.x - margin));
+  const drawY = Math.max(0, Math.floor(o.y - margin));
+  const drawW = Math.max(1, Math.min(W, Math.ceil(o.x + o.w + margin)) - drawX);
+  const drawH = Math.max(1, Math.min(H, Math.ceil(o.y + o.h + margin)) - drawY);
+  const key = [
+    drawX, drawY, drawW, drawH,
+    layout.frame, scene.frame ?? "none", scene.shadow ?? 0,
+    o.x.toFixed(2), o.y.toFixed(2), o.w.toFixed(2), o.h.toFixed(2),
+    layout.outerRadius.toFixed(2), layout.barHeight.toFixed(2), layout.bezel.toFixed(2),
+    layout.minSide.toFixed(2), layout.shadowAlpha.toFixed(3), layout.shadowBlur.toFixed(2), layout.shadowOffsetY.toFixed(2),
+  ].join("|");
+  return { drawX, drawY, drawW, drawH, key };
+}
+
+function drawFrameShell(ctx: CanvasRenderingContext2D, W: number, H: number, layout: StageLayout, scene: Project["scene"]) {
+  const hasShadow = (scene.shadow ?? 0) > 0;
+  const hasFrame = layout.frame !== "none";
+  if (!hasShadow && !hasFrame) return;
+  const b = frameShellBounds(W, H, layout, scene);
+  if (!shellCache || shellCache.key !== b.key || shellCache.canvas.width !== b.drawW || shellCache.canvas.height !== b.drawH) {
+    if (typeof document === "undefined") {
+      drawFrameShellRaw(ctx, layout, scene);
+      return;
+    }
+    const next = ensureOffscreen(shellCache, b.key, b.drawW, b.drawH);
+    if (!next) {
+      drawFrameShellRaw(ctx, layout, scene);
+      return;
+    }
+    shellCache = next;
+    next.ctx.save();
+    next.ctx.translate(-b.drawX, -b.drawY);
+    drawFrameShellRaw(next.ctx, layout, scene);
+    next.ctx.restore();
+  }
+  ctx.drawImage(shellCache.canvas, b.drawX, b.drawY);
+}
+
+function drawFrameShellRaw(ctx: CanvasRenderingContext2D, layout: StageLayout, scene: Project["scene"]) {
+  if ((scene.shadow ?? 0) > 0) {
+    const o = layout.outer;
+    ctx.save();
+    ctx.shadowColor = `rgba(2, 1, 8, ${layout.shadowAlpha})`;
+    ctx.shadowBlur = layout.shadowBlur;
+    ctx.shadowOffsetY = layout.shadowOffsetY;
+    ctx.fillStyle = "#08060F";
+    roundRectPath(ctx, o.x, o.y, o.w, o.h, layout.outerRadius);
+    ctx.fill();
+    ctx.restore();
+  }
+  drawFrameBack(ctx, layout, scene);
+}
+
+const GRAIN_TILE = 128;
 let noiseTile: HTMLCanvasElement | null = null;
-let noiseKey = "";
-function getNoiseTile(w: number, h: number): HTMLCanvasElement | null {
-  const tw = Math.max(64, Math.floor(w));
-  const th = Math.max(64, Math.floor(h));
-  const key = `${tw}x${th}`;
-  if (noiseTile && noiseKey === key) return noiseTile;
+let grainPattern: CanvasPattern | null = null;
+let grainPatternTile: HTMLCanvasElement | null = null;
+let grainPatternCtx: CanvasRenderingContext2D | null = null;
+function getNoiseTile(): HTMLCanvasElement | null {
+  if (noiseTile) return noiseTile;
   if (typeof document === "undefined") return null;
   const tile = document.createElement("canvas");
-  tile.width = tw;
-  tile.height = th;
+  tile.width = GRAIN_TILE;
+  tile.height = GRAIN_TILE;
   const nctx = tile.getContext("2d");
   if (!nctx) return null;
-  const img = nctx.createImageData(tw, th);
+  const img = nctx.createImageData(GRAIN_TILE, GRAIN_TILE);
   for (let i = 0; i < img.data.length; i += 4) {
     const v = 128 + (Math.random() * 2 - 1) * 48;
     img.data[i] = v;
@@ -200,8 +323,16 @@ function getNoiseTile(w: number, h: number): HTMLCanvasElement | null {
   }
   nctx.putImageData(img, 0, 0);
   noiseTile = tile;
-  noiseKey = key;
   return tile;
+}
+function getGrainPattern(ctx: CanvasRenderingContext2D): CanvasPattern | null {
+  const tile = getNoiseTile();
+  if (!tile) return null;
+  if (grainPattern && grainPatternTile === tile && grainPatternCtx === ctx) return grainPattern;
+  grainPattern = ctx.createPattern(tile, "repeat");
+  grainPatternTile = tile;
+  grainPatternCtx = ctx;
+  return grainPattern;
 }
 
 interface SpotInfo {
@@ -236,8 +367,10 @@ function drawContentEffects(
   assetIndex = 0
 ) {
   const { x, y, w, h } = layout.content;
-  const assetClicks = clicks.filter((c) => (c.assetIndex ?? 0) === assetIndex);
-  const spot = (scene.spotlight ?? 0) > 0.5 ? activeSpotlight(srcT, assetClicks, vis) : null;
+  const spot =
+    (scene.spotlight ?? 0) > 0.5
+      ? activeSpotlight(srcT, clicks.filter((c) => (c.assetIndex ?? 0) === assetIndex), vis)
+      : null;
   // 暗角：径向渐变压暗四角，边缘比中心更暗
   if ((scene.vignette ?? 0) > 0.5) {
     const maxA = (scene.vignette / 100) * 0.72;
@@ -268,23 +401,18 @@ function drawContentEffects(
     ctx.fillStyle = grad;
     ctx.fillRect(x, y, w, h);
   }
-  // 胶片颗粒：叠一层细噪点，随播放头轻微移动
+  // 胶片颗粒：叠一层细噪点，随播放头轻微移动（固定小瓦片 + 复用 pattern，避免每帧重建整屏噪点）
   if ((scene.grain ?? 0) > 0.5) {
-    const tw = ctx.canvas.width;
-    const th = ctx.canvas.height;
-    const tile = getNoiseTile(tw, th);
-    if (tile) {
-      const pat = ctx.createPattern(tile, "repeat");
-      if (pat) {
-        ctx.save();
-        ctx.globalCompositeOperation = "overlay";
-        ctx.globalAlpha = ctx.globalAlpha * clamp((scene.grain / 100) * 0.5, 0, 1);
-        const ox = Math.floor(srcT * 1000) % tw;
-        ctx.translate(ox, 0);
-        ctx.fillStyle = pat;
-        ctx.fillRect(x - ox, y, w, h);
-        ctx.restore();
-      }
+    const pat = getGrainPattern(ctx);
+    if (pat) {
+      ctx.save();
+      ctx.globalCompositeOperation = "overlay";
+      ctx.globalAlpha = ctx.globalAlpha * clamp((scene.grain / 100) * 0.5, 0, 1);
+      const ox = Math.floor(srcT * 1000) % GRAIN_TILE;
+      ctx.translate(ox, 0);
+      ctx.fillStyle = pat;
+      ctx.fillRect(x - ox, y, w, h);
+      ctx.restore();
     }
   }
 }
@@ -329,6 +457,12 @@ function drawRipples(
   rotScale: number
 ) {
   if (!project.scene.showClicks) return;
+  const active = project.clicks.filter((c) => {
+    if (!c.enabled || (c.assetIndex ?? 0) !== hit.assetIndex) return false;
+    const dt = hit.sourceT - c.t;
+    return dt >= 0 && dt <= 0.72;
+  });
+  if (!active.length) return;
   const { x, y, w, h } = layout.content;
   const cx = x + w / 2;
   const cy = y + h / 2;
@@ -338,11 +472,8 @@ function drawRipples(
   ctx.save();
   roundRectPath(ctx, x, y, w, h, layout.radius);
   ctx.clip();
-  for (const c of project.clicks) {
-    if (!c.enabled) continue;
-    if ((c.assetIndex ?? 0) !== hit.assetIndex) continue;
+  for (const c of active) {
     const dt = hit.sourceT - c.t;
-    if (dt < 0 || dt > 0.72) continue;
     const p = clamp(dt / 0.72, 0, 1);
     const eased = 1 - Math.pow(1 - p, 3);
     const alpha = Math.pow(1 - p, 1.4);
@@ -398,21 +529,8 @@ function drawClipLayer(
   ctx.save();
   ctx.globalAlpha = clamp(anim.alpha, 0, 1);
 
-  // 阴影（落在样机 / 窗口外框上）
-  if (project.scene.shadow > 0) {
-    const o = layout.outer;
-    ctx.save();
-    ctx.shadowColor = `rgba(2, 1, 8, ${layout.shadowAlpha})`;
-    ctx.shadowBlur = layout.shadowBlur;
-    ctx.shadowOffsetY = layout.shadowOffsetY;
-    ctx.fillStyle = "#08060F";
-    roundRectPath(ctx, o.x, o.y, o.w, o.h, layout.outerRadius);
-    ctx.fill();
-    ctx.restore();
-  }
-
-  // 样机 / 窗口 / 浏览器外框
-  drawFrameBack(ctx, layout, project.scene);
+  // 阴影 + 样机 / 窗口 / 浏览器外框（静态层，缓存后每帧只 blit 一次）
+  drawFrameShell(ctx, W, H, layout, project.scene);
 
   // 画面内容区
   const cropPxW = Math.max(1, seg.crop.w * src.w);
@@ -455,7 +573,8 @@ function drawClipLayer(
         ctx.scale(rotScale, rotScale);
       }
       ctx.translate(-cx, -cy);
-      ctx.filter = cssFilter;
+      const useFilter = cssFilter !== "none";
+      if (useFilter) ctx.filter = cssFilter;
       ctx.drawImage(
         source,
         eff.x * src.w,
@@ -467,7 +586,7 @@ function drawClipLayer(
         vw,
         vh
       );
-      ctx.filter = "none";
+      if (useFilter) ctx.filter = "none";
       ctx.restore();
     } catch {
       ctx.filter = "none";

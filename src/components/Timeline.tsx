@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState, type RefObject } from "react";
 import {
   Bookmark,
   Captions as CaptionsIcon,
@@ -22,7 +22,7 @@ import { buildZoomSessions, clamp, sourceToTimeline, timelineDuration } from "..
 import { buildTimelineLayout, defaultTransition, TRANSITIONS } from "../lib/timeline";
 import { fmtClock, fmtTimecode } from "../lib/format";
 import { moveMarker } from "../lib/edit";
-import type { Caption, TitleLayer } from "../lib/types";
+import type { Caption, Project, TitleLayer } from "../lib/types";
 
 const GUTTER = 92;
 const RULER_H = 36;
@@ -43,7 +43,6 @@ const NICE_STEPS = [0.25, 0.5, 1, 2, 5, 10, 15, 30, 60, 120];
 
 export function Timeline() {
   const project = useEditor((s) => s.project)!;
-  const t = useEditor((s) => s.t);
   const playing = useEditor((s) => s.playing);
   const selectedCaptionId = useEditor((s) => s.selectedCaptionId);
   const selectedTitleId = useEditor((s) => s.selectedTitleId);
@@ -77,20 +76,6 @@ export function Timeline() {
   const basePps = usable / total;
   const pps = basePps * zoom;
   const innerW = Math.max(usable, total * pps) + 12;
-
-  // 时间线放大后，播放头走出可视区域时自动滚动跟随
-  useEffect(() => {
-    const el = scrollRef.current;
-    if (!el) return;
-    const maxScroll = el.scrollWidth - el.clientWidth;
-    if (maxScroll <= 2) return;
-    const x = t * pps;
-    const margin = 56;
-    if (x < el.scrollLeft + margin || x > el.scrollLeft + el.clientWidth - margin) {
-      const target = clamp(x - el.clientWidth * 0.38, 0, maxScroll);
-      el.scrollTo({ left: target, behavior: playing ? "auto" : "smooth" });
-    }
-  }, [t, pps, innerW, playing]);
 
   const sessions = useMemo(() => buildZoomSessions(project.clicks, project.zoom), [project.clicks, project.zoom]);
 
@@ -358,8 +343,6 @@ export function Timeline() {
     }
     st.selectSegment(segId);
   };
-
-  const playheadX = t * pps;
 
   return (
     <div className="timeline">
@@ -685,37 +668,10 @@ export function Timeline() {
               );
             })}
 
-            {/* 运镜轨 */}
-            {sessions.map((s) => {
-              const sai = s.assetIndex ?? 0;
-              const sDur = assets[sai]?.duration ?? project.asset.duration;
-              const startTl = sourceToTimeline(project, clamp(s.start, 0, sDur), sai);
-              if (startTl === null) return null;
-              const endTlRaw = sourceToTimeline(project, clamp(s.end, 0, sDur), sai);
-              const endTl = endTlRaw === null ? Math.min(total, startTl + (s.end - s.start)) : endTlRaw;
-              const left = startTl * pps;
-              const w = Math.max(26, (endTl - startTl) * pps);
-              const active = t >= startTl && t <= endTl;
-              return (
-                <button
-                  type="button"
-                  key={s.id}
-                  className={`tl-motion ${selectedZoomId === s.id ? "is-selected" : ""} ${active ? "is-live" : ""}`}
-                  style={{ top: MOTION_Y, height: MOTION_H, left, width: w }}
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    useEditor.getState().selectZoom(s.id);
-                    useEditor.getState().setT(startTl + 0.05, false);
-                    useEditor.getState().setPlaying(false);
-                  }}
-                  title={`自动运镜 ${project.zoom.scale.toFixed(1)}× · ${s.clicks.length} 次点击`}
-                >
-                  <MousePointer2 size={11} />
-                  <span className="mono">{project.zoom.scale.toFixed(1)}×</span>
-                  {s.clicks.length > 1 && <em>{s.clicks.length} 击</em>}
-                </button>
-              );
-            })}
+            {/* 运镜轨（每项自己订阅播放头，只重绘高亮状态，不带动整条时间线重渲染） */}
+            {sessions.map((s) => (
+              <MotionBar key={s.id} project={project} session={s} pps={pps} />
+            ))}
 
             {/* 标记 */}
             {project.markers.map((m) => (
@@ -732,9 +688,7 @@ export function Timeline() {
             ))}
 
             {/* 播放头 */}
-            <div className="tl-playhead" style={{ left: playheadX, height: TRACKS_H }}>
-              <span className="tl-playhead-cap" />
-            </div>
+            <TimelinePlayhead pps={pps} scrollRef={scrollRef} innerW={innerW} />
           </div>
         </div>
         {hint && <div className="tl-drag-hint mono">{hint}</div>}
@@ -761,9 +715,73 @@ export function Timeline() {
               />
             );
           })}
-          <span className="tl-overview-head" style={{ left: `${(t / total) * 100}%` }} />
+          <OverviewHead total={total} />
         </div>
       </div>
     </div>
+  );
+}
+
+/** 播放头与自动滚动：单独订阅 t，播放时只重绘这一根线和移动滚动条，时间线其余 DOM 不跟着 60fps 重渲染。 */
+function TimelinePlayhead({ pps, scrollRef, innerW }: { pps: number; scrollRef: RefObject<HTMLDivElement>; innerW: number }) {
+  const t = useEditor((s) => s.t);
+  const playing = useEditor((s) => s.playing);
+  useEffect(() => {
+    const el = scrollRef.current;
+    if (!el) return;
+    const maxScroll = el.scrollWidth - el.clientWidth;
+    if (maxScroll <= 2) return;
+    const x = t * pps;
+    const margin = 56;
+    if (x < el.scrollLeft + margin || x > el.scrollLeft + el.clientWidth - margin) {
+      const target = clamp(x - el.clientWidth * 0.38, 0, maxScroll);
+      el.scrollTo({ left: target, behavior: playing ? "auto" : "smooth" });
+    }
+  }, [t, pps, innerW, playing, scrollRef]);
+  return (
+    <div className="tl-playhead" style={{ left: t * pps, height: TRACKS_H }}>
+      <span className="tl-playhead-cap" />
+    </div>
+  );
+}
+
+function OverviewHead({ total }: { total: number }) {
+  const t = useEditor((s) => s.t);
+  return <span className="tl-overview-head" style={{ left: `${(t / Math.max(0.01, total)) * 100}%` }} />;
+}
+
+function MotionBar({ project, session, pps }: { project: Project; session: ReturnType<typeof buildZoomSessions>[number]; pps: number }) {
+  const t = useEditor((s) => s.t);
+  const selectedZoomId = useEditor((s) => s.selectedZoomId);
+  const geom = useMemo(() => {
+    const assets = projectAssets(project);
+    const sai = session.assetIndex ?? 0;
+    const sDur = assets[sai]?.duration ?? project.asset.duration;
+    const startTl = sourceToTimeline(project, clamp(session.start, 0, sDur), sai);
+    if (startTl === null) return null;
+    const total = Math.max(0.1, timelineDuration(project));
+    const endTlRaw = sourceToTimeline(project, clamp(session.end, 0, sDur), sai);
+    const endTl = endTlRaw === null ? Math.min(total, startTl + (session.end - session.start)) : endTlRaw;
+    return { startTl, endTl, left: startTl * pps, w: Math.max(26, (endTl - startTl) * pps) };
+  }, [project, session, pps]);
+  if (!geom) return null;
+  const active = t >= geom.startTl && t <= geom.endTl;
+  return (
+    <button
+      type="button"
+      className={`tl-motion ${selectedZoomId === session.id ? "is-selected" : ""} ${active ? "is-live" : ""}`}
+      style={{ top: MOTION_Y, height: MOTION_H, left: geom.left, width: geom.w }}
+      onClick={(e) => {
+        e.stopPropagation();
+        useEditor.getState().selectZoom(session.id);
+        useEditor.getState().setT(geom.startTl + 0.05, false);
+        useEditor.getState().setPlaying(false);
+      }}
+      title={`自动运镜 ${project.zoom.scale.toFixed(1)}× · ${session.clicks.length} 次点击`}
+    >
+      <MousePointer2 size={11} />
+      <span className="mono">{project.zoom.scale.toFixed(1)}×</span>
+      {session.clicks.length > 1 && <em>{session.clicks.length} 击</em>}
+    </button>
   );
 }

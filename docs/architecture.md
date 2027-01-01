@@ -106,6 +106,8 @@ WGC (windows-capture 2.0.1, 自由线程)
 | `add_video_asset` | `{ projectId, srcPath }` | `Asset`（追加素材：转码统一到工程画幅与帧率，存为 `source_N.mp4`，不改 `project.json`，由前端追加并保存） |
 | `inspect_import_videos` | `{ paths }` | `ImportVideoCandidate[]`（探测待导入视频的元数据，用 FFmpeg 抽帧生成封面缓存并暂放行本地预览） |
 | `asset_poster` | `{ projectId, assetIndex }` | `string`（工程素材的 FFmpeg 封面缓存路径，供素材列表在 WebView 无法解码时兜底显示） |
+| `asset_thumbs` | `{ projectId, assetIndex, count? }` | `string[]`（工程素材的 12 张时间线胶片条缓存路径，最多 4 路并发抽帧） |
+| `cancel_asset_thumbs` | — | `()`（开始播放时取消正在后台运行的时间线抽帧，暂停后由前端重试补齐） |
 | `get_autostart` | — | `boolean`（当前用户注册表 Run 项是否存在星幕自启动项） |
 | `set_autostart` | `{ enabled }` | `()`（写入 / 移除 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` 下的 `StarVeil` 项；写入命令带 `--autostart`） |
 | `start_recording` | `{ req: RecordRequest }` | `{ projectId }` |
@@ -273,6 +275,14 @@ GitHub Actions `.github/workflows/build.yml` 在 `windows-latest` 上依次执�
 
 ## 18. 预览速度优化（v0.18.3）
 
-- **大屏优先**：`Monitor` 载入工程只负责 `ensure_project_preview` 与并行解析各素材预览 URL；封面（`asset_poster`）与胶片条（`asset_thumbs`）统一等 `phase === "ready"` 后延迟 200ms 依次请求。封面先进 `media.postersByAsset` 共享，胶片条生成后进 `thumbsByAsset`；素材面板与时间线不再重复发起封面请求，胶片条未就绪时时间线用共享封面垫底。
+- **大屏优先**：`Monitor` 载入工程只负责 `ensure_project_preview` 与并行解析各素材预览 URL；封面（`asset_poster`）与胶片条（`asset_thumbs`）统一等 `phase === "ready"` 后延迟 450ms 依次请求。封面先进 `media.postersByAsset` 共享，胶片条生成后进 `thumbsByAsset`；素材面板与时间线不再重复发起封面请求，胶片条未就绪时时间线用共享封面垫底。
 - **并行抽帧**：`asset_thumbs` 用 `std::thread::scope` 最多 4 个 worker 并发抽帧，按序号写入各自槽位保持返回顺序；`extract_video_frame` 带 `-noaccurate_seek`，预览图取最近关键帧，省去长视频回解帧。
 - **更轻的兼容预览代理**：`ensure_project_preview` 的 Transcode 分支缩放到宽不超过 1280（`scale='min(1280,iw)':-2`），源帧率高于 31fps 时先 `fps=30`，用 `libx264 -preset ultrafast -crf 22` 与 128k AAC 快速生成，关键帧仍保持 `-g 30 -keyint_min 30` 便于拖动播放头；导出继续直接读原素材。
+
+## 19. 预览流畅度优化（v0.18.4）
+
+- **画布静态层缓存**：`compose.ts` 的 `renderStage` 不再每帧重建背景渐变与样机阴影。背景按画布宽高、渐变起止色、角度与背景图对象缓存到离屏画布；样机外框与阴影只缓存包围盒区域（包围盒按 `shadowBlur` 与偏移外扩），每帧整块贴回；胶片颗粒改为 128px 固定瓦片并复用 `CanvasPattern`；点击涟漪先筛出活跃点击，没有就不逐个计算。
+- **播放期间零整树重渲染**：`PreviewEngine.onTime` 每帧只写 `editor.t`，`Timeline`、`Monitor`、`Inspector` 根组件不再订阅 `t`。播放头（`TimelinePlayhead`）、总览播放头（`OverviewHead`）、运镜条（`MotionBar`）、时间码（`LiveTimecode`）与进度填充（`LiveScrubFill`）各自订阅 `t`，只重绘自身；字幕检查器改为在点击时才读取当前时间。
+- **后台 FFmpeg 让路**：`Monitor` 仅在 `phase === "ready"` 后延迟 450ms 再依次生成封面与胶片条；每次抽帧前调用 `waitIdle()`，播放中暂停等待。`asset_thumbs` 使用 `AppState.thumbs_epoch` 取消代次，`cancel_asset_thumbs` 在开始播放时自增代次，worker 在每帧前比较代次并提前收手；被取消且未产出时返回空数组，暂停后前端重试补齐。单帧 `asset_poster` 在播放开始后由前端等待空闲再发。
+- **主轨就绪才撤遮罩**：`<video>` 的 `loadeddata` 只触发重绘，不再直接把 `phase` 置为 `ready`；由 RAF 合成循环在领衔片段 `readyState >= 2 && videoWidth > 0` 时置为 `ready`，避免备用轨先加载导致黑屏闪烁。`preview.ts` 的 `PRIME_AHEAD` 从 1.4 秒提前到 4.0 秒，为多素材切换预留预载时间。
+- **兼容预览缓存 v2**：`commands.rs` 在工程目录写入 `preview.meta.json` 标记（`PREVIEW_CACHE_VERSION = 2`，记录素材路径 / 大小 / 修改时间 / 输出文件签名）。`ensure_project_preview` 先查标记；未命中时若存在旧代理，先探测：H.264、长边 ≤1920、帧率 ≤31、时长覆盖源 92% 以上则直接沿用并补写标记，否则把旧代理当作转码输入（省去重新解码 HEVC 源）再按 `preview_scale_filter` 输出长边 ≤1280、宽高偶数、高于 31fps 时先 `fps=30` 的代理。可直接播放的 MP4 / M4V 如果 `mp4_is_faststart` 判定 `moov` 在 `mdat` 之后，则用 `-c copy -movflags +faststart` 无损重封装一次 `preview.mp4` 并缓存；本身兼容且 faststart 的素材继续直接用原文件，不生成代理。

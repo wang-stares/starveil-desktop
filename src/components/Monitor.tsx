@@ -51,7 +51,6 @@ export function Monitor() {
   const assetList = projectAssets(project);
   const assetsSig = assetList.map((a) => `${a.file}:${a.duration.toFixed(3)}`).join("|");
   const hasUrls = assetList.length > 0 && assetList.every((_, i) => !!urls[i]);
-  const t = useEditor((s) => s.t);
   const playing = useEditor((s) => s.playing);
   const speed = useEditor((s) => s.speed);
   const picking = useEditor((s) => s.pickingFocus);
@@ -191,9 +190,17 @@ export function Monitor() {
     const assetsNow = projectAssets(project);
     const timer = window.setTimeout(() => {
       void (async () => {
+        const sleep = (ms: number) => new Promise<void>((resolve) => window.setTimeout(resolve, ms));
+        // 播放中不启动新的 FFmpeg 抽帧，等暂停/停播后再补，避免抢 CPU 让大屏卡顿
+        const waitIdle = async () => {
+          while (alive && useMedia.getState().projectId === pid && useEditor.getState().playing) {
+            await sleep(180);
+          }
+          return alive && useMedia.getState().projectId === pid;
+        };
         // 先补单张封面（素材列表与时间线先垫上），由 Monitor 统一加载到 store，避免重复请求
         for (let i = 0; i < assetsNow.length; i += 1) {
-          if (!alive || useMedia.getState().projectId !== pid) return;
+          if (!(await waitIdle())) return;
           if (useMedia.getState().postersByAsset[i]) continue;
           try {
             const poster = await api.assetPosterUrl(pid, i);
@@ -205,13 +212,20 @@ export function Monitor() {
           }
         }
         for (let i = 0; i < assetsNow.length; i += 1) {
-          if (!alive || useMedia.getState().projectId !== pid) return;
+          if (!(await waitIdle())) return;
           if ((useMedia.getState().thumbsByAsset[i]?.length ?? 0) > 0) continue;
           // 胶片条逐个素材生成，不和后续素材同时抢 CPU
           try {
             if (api.mode === "tauri") {
-              // 桌面端由 FFmpeg 抽帧：不受 WebView 编码支持与 canvas 跨源头限制影响
-              const strip = await api.assetThumbUrls(pid, i, 12);
+              // 桌面端由 FFmpeg 抽帧：不受 WebView 编码支持与 canvas 跨源头限制影响；
+              // 如果中途因为开始播放被取消，等暂停后再补一次
+              let strip: string[] = [];
+              for (let attempt = 0; attempt < 2 && alive; attempt += 1) {
+                if (!(await waitIdle())) return;
+                strip = await api.assetThumbUrls(pid, i, 12).catch(() => []);
+                if (strip.length) break;
+                if (!useEditor.getState().playing) break;
+              }
               if (strip.length && alive && useMedia.getState().projectId === pid) {
                 useMedia.getState().setThumbs(i, strip);
               }
@@ -229,7 +243,7 @@ export function Monitor() {
           }
         }
       })();
-    }, 200);
+    }, 450);
     return () => {
       alive = false;
       window.clearTimeout(timer);
@@ -290,8 +304,11 @@ export function Monitor() {
     if (!hasUrls || isError) return;
     const params = currentParamsRef.current();
     if (!params) return;
-    if (playing) engine.start(params);
-    else engine.setPausedView(params);
+    if (playing) {
+      // 播放优先：让后台还在跑的胶片条抽帧尽快停下，等暂停后再补
+      void api.cancelAssetThumbs();
+      engine.start(params);
+    } else engine.setPausedView(params);
   }, [playing, hasUrls, urls, isError]);
 
   useEffect(() => {
@@ -551,8 +568,9 @@ export function Monitor() {
   const retryMedia = () => setRetryTick((n) => n + 1);
 
   const onVideoReady = () => {
+    // 只催促画布重绘；phase 由合成循环在真正拿到主轨首帧（videoWidth > 0）后才切到 ready，
+    // 避免备用轨提前 loadeddata 就把加载遮罩撤掉并启动后台抽帧。
     useEditor.getState().bumpRevision();
-    setPhase((prev) => (prev === "error" ? prev : "ready"));
   };
 
   const onVideoError = (e: React.SyntheticEvent<HTMLVideoElement>) => {
@@ -565,7 +583,10 @@ export function Monitor() {
     engineRef.current?.reset();
   };
 
-  const loadingText = phase === "preparing" ? "正在准备预览（不兼容格式会自动转换一次）…" : "正在载入视频…";
+  const loadingText =
+    phase === "preparing"
+      ? "正在准备流畅预览（高清或特殊编码素材仅首次自动优化，之后秒开）…"
+      : "正在载入视频…";
 
   return (
     <div className={`monitor ${fullscreen ? "is-fullscreen" : ""}`}>
@@ -617,7 +638,9 @@ export function Monitor() {
         )}
         <div className="stage-badges">
           <span className="stage-badge mono">{project.scene.ratio}</span>
-          <span className="stage-badge">{fmtTimecode(t, project.asset.fps)}</span>
+          <span className="stage-badge">
+            <LiveTimecode fps={project.asset.fps} />
+          </span>
         </div>
         <button
           type="button"
@@ -631,7 +654,9 @@ export function Monitor() {
 
       <div className="transport">
         <div className="transport-left mono">
-          <span>{fmtTimecode(t, project.asset.fps)}</span>
+          <span>
+            <LiveTimecode fps={project.asset.fps} />
+          </span>
           <span className="dim">/ {fmtTimecode(total, project.asset.fps)}</span>
         </div>
         <div className="transport-center">
@@ -689,7 +714,7 @@ export function Monitor() {
       </div>
 
       <div className="monitor-scrub" onClick={seekTo}>
-        <div className="monitor-scrub-fill" style={{ width: `${total ? (t / total) * 100 : 0}%` }} />
+        <LiveScrubFill total={total} />
         {project.clicks
           .filter((c) => c.enabled)
           .map((c) => {
@@ -722,4 +747,15 @@ export function Monitor() {
       />
     </div>
   );
+}
+
+/** 只让时间文本跟着播放头刷新，避免整个 Monitor 在播放时每帧重渲染。 */
+function LiveTimecode({ fps }: { fps: number }) {
+  const t = useEditor((s) => s.t);
+  return <>{fmtTimecode(t, fps)}</>;
+}
+
+function LiveScrubFill({ total }: { total: number }) {
+  const t = useEditor((s) => s.t);
+  return <div className="monitor-scrub-fill" style={{ width: `${total ? (t / total) * 100 : 0}%` }} />;
 }

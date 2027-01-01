@@ -8,7 +8,7 @@ use parking_lot::Mutex;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use tauri::{AppHandle, Emitter, Manager, State};
 
@@ -16,6 +16,8 @@ pub struct AppState {
     pub cancel_export: Arc<AtomicBool>,
     pub recording: Mutex<Option<RecordingSession>>,
     pub exporting: AtomicBool,
+    /// 时间线胶片条抽帧的取消代次；播放开始时自增，让正在后台抽帧的 worker 尽快收手。
+    pub thumbs_epoch: Arc<AtomicU64>,
 }
 
 impl Default for AppState {
@@ -24,6 +26,7 @@ impl Default for AppState {
             cancel_export: Arc::new(AtomicBool::new(false)),
             recording: Mutex::new(None),
             exporting: AtomicBool::new(false),
+            thumbs_epoch: Arc::new(AtomicU64::new(1)),
         }
     }
 }
@@ -142,6 +145,110 @@ fn has_compat_preview(dir: &std::path::Path) -> bool {
     std::fs::metadata(&p).map(|m| m.is_file() && m.len() > 1024).unwrap_or(false)
 }
 
+/// 兼容预览缓存版本。旧版本生成的高分辨率 / 高帧率预览没有缓存标记，
+/// 首次打开时会按新参数重新生成更轻的流媒体代理，避免一直复用又大又卡的旧文件。
+const PREVIEW_CACHE_VERSION: u64 = 2;
+
+fn file_signature(path: &Path) -> Option<(u64, u64)> {
+    let meta = std::fs::metadata(path).ok()?;
+    let mtime = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    Some((meta.len(), mtime))
+}
+
+fn preview_marker_path(dir: &Path, preview_name: &str) -> PathBuf {
+    dir.join(format!("{preview_name}.v{PREVIEW_CACHE_VERSION}.json"))
+}
+
+fn preview_cache_valid(dir: &Path, src: &Path, preview_name: &str) -> bool {
+    let out = dir.join(preview_name);
+    if !std::fs::metadata(&out).map(|m| m.is_file() && m.len() > 1024).unwrap_or(false) {
+        return false;
+    }
+    let Some((size, mtime)) = file_signature(src) else { return false };
+    let Some(file_name) = src.file_name().and_then(|s| s.to_str()) else { return false };
+    let Ok(text) = std::fs::read_to_string(preview_marker_path(dir, preview_name)) else {
+        return false;
+    };
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else { return false };
+    v.get("version").and_then(|x| x.as_u64()) == Some(PREVIEW_CACHE_VERSION)
+        && v.get("source").and_then(|x| x.as_str()) == Some(file_name)
+        && v.get("size").and_then(|x| x.as_u64()) == Some(size)
+        && v.get("mtimeMs").and_then(|x| x.as_u64()) == Some(mtime)
+}
+
+fn write_preview_marker(dir: &Path, src: &Path, preview_name: &str) {
+    let Some((size, mtime)) = file_signature(src) else { return };
+    let Some(file_name) = src.file_name().and_then(|s| s.to_str()) else { return };
+    let marker = serde_json::json!({
+        "version": PREVIEW_CACHE_VERSION,
+        "source": file_name,
+        "size": size,
+        "mtimeMs": mtime,
+    });
+    let _ = std::fs::write(preview_marker_path(dir, preview_name), marker.to_string());
+}
+
+/// 预览代理的缩放滤镜：长边限制在 1280 内，宽高都取偶数，避免 yuv420p 编码失败。
+fn preview_scale_filter(width: u32, height: u32, fps: f64) -> String {
+    let scale = if width > 0 && height > 0 {
+        let long = width.max(height) as f64;
+        let k = (1280.0 / long).min(1.0);
+        let tw = (((width as f64 * k).round() as u32).max(2)) & !1;
+        let th = (((height as f64 * k).round() as u32).max(2)) & !1;
+        format!("scale={tw}:{th}")
+    } else {
+        "scale='min(1280,iw)':-2".to_string()
+    };
+    if fps > 31.0 {
+        format!("fps=30,{scale}")
+    } else {
+        scale
+    }
+}
+
+/// 粗略扫描 MP4 顶层 box：moov 在 mdat 之前就说明可以直接边下边播 / 快速起播。
+/// 返回 None 表示文件结构无法识别（按正常兼容文件处理）。
+fn mp4_is_faststart(path: &Path) -> Option<bool> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut f = std::fs::File::open(path).ok()?;
+    let len = f.metadata().ok()?.len();
+    let mut pos = 0u64;
+    for _ in 0..128 {
+        if pos + 8 > len {
+            break;
+        }
+        f.seek(SeekFrom::Start(pos)).ok()?;
+        let mut head = [0u8; 8];
+        f.read_exact(&mut head).ok()?;
+        let size32 = u32::from_be_bytes([head[0], head[1], head[2], head[3]]);
+        let typ = [head[4], head[5], head[6], head[7]];
+        let mut size = size32 as u64;
+        if size == 1 {
+            let mut ext = [0u8; 8];
+            f.read_exact(&mut ext).ok()?;
+            size = u64::from_be_bytes(ext);
+        } else if size == 0 {
+            size = len.saturating_sub(pos);
+        }
+        if size < 8 {
+            return Some(true);
+        }
+        if &typ == b"moov" {
+            return Some(true);
+        }
+        if &typ == b"mdat" {
+            return Some(false);
+        }
+        pos = pos.checked_add(size)?;
+    }
+    Some(true)
+}
+
 /// 读取工程当前应该用于预览的文件名：存在兼容预览文件就用它，否则返回原始素材。
 /// 只做文件系统检查，不启动 FFmpeg；首页封面、缩略图等热路径都用它。
 #[tauri::command]
@@ -177,40 +284,68 @@ pub async fn ensure_project_preview(app: AppHandle, project_id: String) -> Resul
         if project.asset.file == "preview.mp4" {
             return Ok(PreviewPrep { file: "preview.mp4".into(), transcoded: false });
         }
-        if has_compat_preview(&dir) {
-            return Ok(PreviewPrep { file: "preview.mp4".into(), transcoded: false });
-        }
         let src = dir.join(&project.asset.file);
         if !src.is_file() {
             return Err("工程视频文件丢失，无法载入预览".into());
         }
+        let preview_name = "preview.mp4";
+        let out = dir.join(preview_name);
         let ffmpeg = ffmpeg_or_err(&app)?;
+        if preview_cache_valid(&dir, &src, preview_name) {
+            return Ok(PreviewPrep { file: preview_name.into(), transcoded: false });
+        }
         let meta = probe_video(&ffmpeg, &src)?;
         let ext = src.extension().and_then(|e| e.to_str()).unwrap_or("").to_lowercase();
         let plan = preview_plan(&ext, &meta);
-        if plan == PreviewPlan::Playable {
+        // 可直接播放的 MP4 如果 moov 在文件末尾，首次起播和拖动都要等文件读尾再回头；
+        // 无损重封装一次到 faststart 的 preview.mp4（不重编码，很快），之后直接复用缓存。
+        let fix_faststart =
+            plan == PreviewPlan::Playable && matches!(ext.as_str(), "mp4" | "m4v") && mp4_is_faststart(&src) == Some(false);
+        if plan == PreviewPlan::Playable && !fix_faststart {
+            // 原始素材本身兼容且轻量：不生成代理；清掉旧版本遗留的预览，避免继续读旧代理
+            let _ = std::fs::remove_file(&out);
+            let _ = std::fs::remove_file(preview_marker_path(&dir, preview_name));
             return Ok(PreviewPrep { file: project.asset.file, transcoded: false });
         }
+        let mut effective_plan = if fix_faststart { PreviewPlan::Remux } else { plan };
+
+        // 已有旧版本预览时：如果它已经是 1080p 以内、30fps 的 H.264，直接沿用并补缓存标记；
+        // 否则优先拿旧预览当转码输入，避免重新解码原始高码率 / 特殊编码素材。
+        let mut input = src.clone();
+        if std::fs::metadata(&out).map(|m| m.is_file() && m.len() > 1024).unwrap_or(false) {
+            if let Ok(pm) = probe_video(&ffmpeg, &out) {
+                let covers = pm.duration <= 0.0 || pm.duration >= meta.duration * 0.92;
+                if pm.video_codec == "h264"
+                    && pm.width.max(pm.height) <= 1920
+                    && pm.fps <= 31.0
+                    && covers
+                {
+                    write_preview_marker(&dir, &src, preview_name);
+                    return Ok(PreviewPrep { file: preview_name.into(), transcoded: false });
+                }
+                if covers && pm.width > 0 && pm.height > 0 {
+                    // 旧预览不够轻但够完整：拿它当转码输入，再压成轻量代理（不能直接重封装旧代理）
+                    input = out.clone();
+                    effective_plan = PreviewPlan::Transcode;
+                }
+            }
+        }
+
         let tmp = dir.join("preview.tmp.mp4");
-        let out = dir.join("preview.mp4");
         let _ = std::fs::remove_file(&tmp);
         let mut cmd = command(&ffmpeg);
-        cmd.args(["-y", "-hide_banner", "-loglevel", "error", "-i"]).arg(&src);
-        match plan {
+        cmd.args(["-y", "-hide_banner", "-loglevel", "error", "-i"]).arg(&input);
+        match effective_plan {
             PreviewPlan::Remux => {
                 cmd.args(["-map", "0:v:0", "-map", "0:a:0?", "-c", "copy", "-movflags", "+faststart"]);
             }
             PreviewPlan::Transcode | PreviewPlan::Playable => {
-                // 预览代理只用于画面预览：缩到 1280 宽以内、高帧率压到 30fps，编码用 ultrafast，
-                // 4K 长视频也能明显加快生成速度；导出仍使用原素材不变。
-                let vf = if meta.fps > 31.0 {
-                    "fps=30,scale='min(1280,iw)':-2"
-                } else {
-                    "scale='min(1280,iw)':-2"
-                };
+                // 预览代理只用于画面预览：长边限制在 1280 内、高帧率压到 30fps，编码用 ultrafast；
+                // 导出仍使用原素材，画质不受影响。
+                let vf = preview_scale_filter(meta.width, meta.height, meta.fps);
                 cmd.args([
                     "-map", "0:v:0", "-map", "0:a:0?",
-                    "-vf", vf,
+                    "-vf", &vf,
                     "-c:v", "libx264", "-preset", "ultrafast", "-crf", "22", "-pix_fmt", "yuv420p",
                     // 关键帧密一点，WebView 拖动播放头时不用从很久以前的关键帧重新解码。
                     "-g", "30", "-keyint_min", "30",
@@ -240,7 +375,8 @@ pub async fn ensure_project_preview(app: AppHandle, project_id: String) -> Resul
             let _ = std::fs::remove_file(&tmp);
             format!("保存兼容预览失败: {e}")
         })?;
-        Ok(PreviewPrep { file: "preview.mp4".into(), transcoded: true })
+        write_preview_marker(&dir, &src, preview_name);
+        Ok(PreviewPrep { file: preview_name.into(), transcoded: true })
     })
     .await
     .map_err(|e| format!("准备预览失败: {e}"))?
@@ -454,11 +590,18 @@ pub async fn asset_poster(app: AppHandle, project_id: String, asset_index: usize
     .map_err(|e| format!("读取素材封面失败: {e}"))?
 }
 
+/// 播放开始时调用：让仍在后台运行的时间线抽帧 worker 在完成当前帧后停止，把 CPU 让给大屏预览。
+#[tauri::command]
+pub fn cancel_asset_thumbs(state: State<'_, AppState>) {
+    state.thumbs_epoch.fetch_add(1, Ordering::SeqCst);
+}
+
 /// 为工程内已有素材生成时间线胶片条缩略图：FFmpeg 在素材时长内均匀抽帧并缓存，返回可给 <img> 使用的文件路径。
 /// 仍保留原素材不转码，WebView 无法解码或 canvas 受跨源头限制时也能显示真实预览。
 #[tauri::command]
 pub async fn asset_thumbs(
     app: AppHandle,
+    state: State<'_, AppState>,
     project_id: String,
     asset_index: usize,
     count: Option<u32>,
@@ -467,7 +610,9 @@ pub async fn asset_thumbs(
         return Err("工程 ID 不合法".into());
     }
     let n = count.unwrap_or(12).clamp(2, 16) as usize;
+    let epoch_counter = state.thumbs_epoch.clone();
     tauri::async_runtime::spawn_blocking(move || {
+        let start_epoch = epoch_counter.load(Ordering::SeqCst);
         let dir = projects_root(&app)?.join(&project_id);
         if !dir.is_dir() {
             return Err("工程不存在".into());
@@ -490,6 +635,9 @@ pub async fn asset_thumbs(
         std::thread::scope(|scope| {
             for _ in 0..workers {
                 scope.spawn(|| loop {
+                    if epoch_counter.load(Ordering::SeqCst) != start_epoch {
+                        break;
+                    }
                     let i = next.fetch_add(1, Ordering::Relaxed);
                     if i >= offsets.len() {
                         break;
@@ -508,7 +656,11 @@ pub async fn asset_thumbs(
             }
         });
         let out: Vec<String> = slots.into_iter().filter_map(|slot| slot.lock().take()).collect();
+        let cancelled = epoch_counter.load(Ordering::SeqCst) != start_epoch;
         if out.is_empty() {
+            if cancelled {
+                return Ok(Vec::new());
+            }
             let err = first_err.lock().take();
             return Err(err.unwrap_or_else(|| "无法生成时间线预览图".into()));
         }
@@ -900,7 +1052,44 @@ pub async fn write_text_file(path: String, content: String) -> Result<(), String
 
 #[cfg(test)]
 mod tests {
-    use super::strip_offsets;
+    use super::{mp4_is_faststart, preview_scale_filter, strip_offsets};
+
+    #[test]
+    fn detects_moov_position_in_mp4() {
+        let dir = std::env::temp_dir();
+        let a = dir.join(format!("starveil-faststart-{}.mp4", uuid::Uuid::new_v4().simple()));
+        let b = dir.join(format!("starveil-tailmoov-{}.mp4", uuid::Uuid::new_v4().simple()));
+        let mut good = Vec::new();
+        good.extend_from_slice(&[0, 0, 0, 16]);
+        good.extend_from_slice(b"ftyp");
+        good.extend_from_slice(b"isom0000");
+        good.extend_from_slice(&[0, 0, 0, 12]);
+        good.extend_from_slice(b"moov");
+        good.extend_from_slice(&[0, 0, 0, 8]);
+        good.extend_from_slice(b"mdat");
+        let mut bad = Vec::new();
+        bad.extend_from_slice(&[0, 0, 0, 12]);
+        bad.extend_from_slice(b"ftyp");
+        bad.extend_from_slice(&[0, 0, 0, 12]);
+        bad.extend_from_slice(b"mdat");
+        bad.extend_from_slice(&[0, 0, 0, 12]);
+        bad.extend_from_slice(b"moov");
+        std::fs::write(&a, good).unwrap();
+        std::fs::write(&b, bad).unwrap();
+        assert_eq!(mp4_is_faststart(&a), Some(true));
+        assert_eq!(mp4_is_faststart(&b), Some(false));
+        let _ = std::fs::remove_file(&a);
+        let _ = std::fs::remove_file(&b);
+    }
+
+    #[test]
+    fn preview_scale_caps_long_side_to_1280_and_even() {
+        assert_eq!(preview_scale_filter(3840, 2160, 60.0), "fps=30,scale=1280:720");
+        assert_eq!(preview_scale_filter(2160, 2880, 60.0), "fps=30,scale=960:1280");
+        assert_eq!(preview_scale_filter(1080, 1920, 30.0), "scale=720:1280");
+        assert_eq!(preview_scale_filter(720, 1280, 30.0), "scale=720:1280");
+        assert_eq!(preview_scale_filter(640, 360, 30.0), "scale=640:360");
+    }
 
     #[test]
     fn strip_offsets_samples_midpoints_evenly() {

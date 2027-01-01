@@ -252,6 +252,16 @@ export const api = {
     return convertFileSrc(path);
   },
 
+  /** 播放开始时取消仍在后台运行的时间线胶片条抽帧，避免和预览解码抢 CPU。 */
+  async cancelAssetThumbs(): Promise<void> {
+    if (!IS_TAURI) return;
+    try {
+      await invoke("cancel_asset_thumbs");
+    } catch {
+      /* 忽略：旧版本后端可能没有这个命令 */
+    }
+  },
+
   /** 确保工程有一个 WebView 能顺畅解码 / 拖动的预览文件；原素材保持不动，导出仍用原素材。 */
   async ensureProjectPreview(projectId: string): Promise<{ file: string; transcoded: boolean }> {
     if (!IS_TAURI) {

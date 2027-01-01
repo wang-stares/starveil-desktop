@@ -65,7 +65,7 @@ interface SeekWish {
 
 const SEEK_EPS = 0.035;
 const SEEK_REISSUE_MS = 220;
-const PRIME_AHEAD = 1.4;
+const PRIME_AHEAD = 4.0;
 
 function pauseDeck(el: PreviewDeck | undefined | null) {
   if (!el) return;
@@ -88,7 +88,7 @@ function clipSourceDuration(el: PreviewDeck): number {
  * 1. 成片时间只由当前主视频的真实 currentTime 反推，不再用墙钟强行推进；
  * 2. 视频缓冲、seek、play() 未就绪时时间线自动停住等待，绝不反复写 currentTime；
  * 3. 每个视频元素同一时间最多只有一个 seek 在途，拖动播放头时只保留最新目标；
- * 4. 下一片段会在进入边界前 1.4 秒预载到备用轨，硬切 / 转场时交换主轨。
+ * 4. 下一片段会在进入边界前 4 秒预载到备用轨，给大文件留足加载与定位时间，硬切 / 转场时交换主轨。
  */
 export class PreviewEngine {
   private decks: [PreviewDeck, PreviewDeck] | null = null;
