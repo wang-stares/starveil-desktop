@@ -416,11 +416,9 @@ impl StarVeilApp {
                 ui.add_space(left);
                 ui.vertical(|ui| {
                     ui.set_width(w);
-                    ui.label(theme::bold("STARVEIL · 录制", 11.5, PRIMARY));
-                    ui.add_space(4.0);
-                    ui.label(theme::bold("录制屏幕", 30.0, TEXT));
-                    ui.label(RichText::new("开始后主窗口会自动收起，只在屏幕上方（或你选的位置）保留一个小悬浮岛。").size(13.5).color(MUTED));
-                    ui.add_space(20.0);
+                    ui.label(RichText::new("录制屏幕").strong().size(25.0).color(TEXT));
+                    ui.label(RichText::new("开始后主窗口会自动收起，只在屏幕上方（或你选的位置）保留一个小悬浮岛。").size(13.0).color(MUTED));
+                    ui.add_space(14.0);
 
                     if let Some(e) = self.record.error.clone() {
                         Frame::new().fill(DANGER_SOFT).corner_radius(CornerRadius::same(12)).inner_margin(Margin::same(12)).show(ui, |ui| {
@@ -623,12 +621,12 @@ impl StarVeilApp {
         ui.centered_and_justified(|ui| {
             theme::card().inner_margin(Margin::same(30)).show(ui, |ui| {
                 ui.vertical_centered(|ui| {
-                    ui.label(theme::bold("● 正在录制", 16.0, DANGER));
+                    ui.label(RichText::new("● 正在录制").strong().size(16.0).color(DANGER));
                     ui.add_space(8.0);
                     let snap = self.record.snapshot.clone();
                     let elapsed = snap.as_ref().map(|s| s.elapsed).unwrap_or(0.0);
                     let paused = snap.as_ref().map(|s| s.paused).unwrap_or(false);
-                    ui.label(theme::bold(&format_time(elapsed), 54.0, TEXT));
+                    ui.label(RichText::new(format_time(elapsed)).strong().size(54.0).color(TEXT));
                     ui.add_space(4.0);
                     ui.label(RichText::new(format!("{}　{}", self.record.target_label, self.record.res_label)).size(13.0).color(MUTED));
                     ui.add_space(14.0);
