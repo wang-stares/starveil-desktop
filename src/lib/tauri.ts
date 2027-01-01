@@ -152,6 +152,12 @@ export const api = {
   },
 
   /** 把新视频转码对齐到当前工程画幅 / 帧率后放进工程目录，返回新素材信息（不改 project.json）。 */
+  /** 写入 / 移除 Windows 开机自启动项（HKCU Run）。 */
+  async setAutostart(enabled: boolean): Promise<void> {
+    if (!IS_TAURI) return;
+    await invoke("set_autostart", { enabled });
+  },
+
   /** 读取待导入视频的元数据与 FFmpeg 封面，供导入前预览选择。 */
   async inspectImportVideos(paths: string[]): Promise<ImportVideoCandidate[]> {
     if (!IS_TAURI) {

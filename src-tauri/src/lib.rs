@@ -1,4 +1,5 @@
 pub mod audio;
+pub mod autostart;
 pub mod commands;
 pub mod exporter;
 mod library;
@@ -14,6 +15,7 @@ pub mod updater;
 pub mod winhttp;
 
 use commands::AppState;
+use tauri::Manager;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
@@ -22,10 +24,18 @@ pub fn run() {
     let quitting = Arc::new(AtomicBool::new(false));
     let quitting_for_tray = quitting.clone();
     let quitting_for_window = quitting.clone();
+    let launched_hidden = autostart::launched_by_autostart();
     tauri::Builder::default()
         .setup(move |app| {
             if let Err(err) = tray::setup(app, quitting_for_tray) {
                 eprintln!("创建系统托盘失败：{err}");
+            }
+            if launched_hidden {
+                if let Some(window) = app.get_webview_window("main") {
+                    if let Err(err) = window.hide() {
+                        eprintln!("开机自启动隐藏主窗口失败：{err}");
+                    }
+                }
             }
             Ok(())
         })
@@ -81,6 +91,8 @@ pub fn run() {
             updater::download_update,
             updater::cancel_update_download,
             updater::install_update,
+            autostart::get_autostart,
+            autostart::set_autostart,
         ])
         .run(tauri::generate_context!())
         .expect("error while running StarVeil");

@@ -20,6 +20,7 @@ import { formatSpeed, progressPercent } from "../lib/update";
 import { ratioInfo, SCENE_PRESETS } from "../lib/scene";
 import { LibraryBrowser } from "./LibraryBrowser";
 import type { LibraryKind } from "../lib/types";
+import { applyAutostartPreference, loadAutostartPreference } from "../lib/autostart";
 
 export const SHORTCUTS: [string, string][] = [
   ["Space", "播放 / 暂停"],
@@ -85,7 +86,9 @@ const GUIDE_STEPS: [string, string, string][] = [
 
 export function SettingsDialog({ open, onClose }: { open: boolean; onClose: () => void }) {
   const ffmpeg = useApp((s) => s.ffmpeg);
+  const toast = useApp((s) => s.toast);
   const [tab, setTab] = useState<SettingsTab>("general");
+  const [launchOnStartup, setLaunchOnStartup] = useState(loadAutostartPreference);
   const [libraryKind, setLibraryKind] = useState<LibraryKind>("video");
 
   const phase = useUpdate((s) => s.phase);
@@ -133,6 +136,17 @@ export function SettingsDialog({ open, onClose }: { open: boolean; onClose: () =
   } else if (phase === "upToDate") {
     updateSub = "当前已是最新版本，星幕会在启动时按设置自动检查更新。";
   }
+
+  const toggleAutostart = async (next: boolean) => {
+    const prev = launchOnStartup;
+    setLaunchOnStartup(next);
+    try {
+      await applyAutostartPreference(next);
+    } catch (err) {
+      setLaunchOnStartup(prev);
+      toast(`设置开机自启动失败：${String(err)}`, "warn");
+    }
+  };
 
   const onUpdateAction = () => {
     if (phase === "checking") return;
@@ -193,6 +207,23 @@ export function SettingsDialog({ open, onClose }: { open: boolean; onClose: () =
                       <strong>工程与素材保存位置</strong>
                       <span>每个工程单独存放在应用数据目录的 projects 下，包含原片、project.json 与预览缓存；素材库独立保存在同一数据目录中。</span>
                     </div>
+                  </div>
+                </div>
+              </section>
+
+              <section className="settings-group">
+                <h3 className="settings-group-title">启动</h3>
+                <div className="settings-card">
+                  <div className="settings-row">
+                    <div className="settings-row-copy">
+                      <strong>开机自启动</strong>
+                      <span>登录 Windows 后自动在系统托盘启动星幕，不弹出主窗口。默认开启，可随时在这里关闭。</span>
+                    </div>
+                    <Toggle
+                      checked={launchOnStartup}
+                      onChange={(v) => void toggleAutostart(v)}
+                      label="开机自启动"
+                    />
                   </div>
                 </div>
               </section>

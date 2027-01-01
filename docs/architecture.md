@@ -103,6 +103,8 @@ WGC (windows-capture 2.0.1, 自由线程)
 | `add_video_asset` | `{ projectId, srcPath }` | `Asset`（追加素材：转码统一到工程画幅与帧率，存为 `source_N.mp4`，不改 `project.json`，由前端追加并保存） |
 | `inspect_import_videos` | `{ paths }` | `ImportVideoCandidate[]`（探测待导入视频的元数据，用 FFmpeg 抽帧生成封面缓存并暂放行本地预览） |
 | `asset_poster` | `{ projectId, assetIndex }` | `string`（工程素材的 FFmpeg 封面缓存路径，供素材列表在 WebView 无法解码时兜底显示） |
+| `get_autostart` | — | `boolean`（当前用户注册表 Run 项是否存在星幕自启动项） |
+| `set_autostart` | `{ enabled }` | `()`（写入 / 移除 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` 下的 `StarVeil` 项；写入命令带 `--autostart`） |
 | `start_recording` | `{ req: RecordRequest }` | `{ projectId }` |
 | `pause_recording` | `{ paused }` | `()` |
 | `add_recording_marker` | — | `()` |
@@ -203,12 +205,16 @@ export_project(options)
 
 共享状态：`AppState { recording: Mutex<Option<RecordingSession>>, cancel_export: Arc<AtomicBool>, exporting: AtomicBool }`。
 
-## 9. 三条设计与工程原则
+## 9. 开机自启动（v0.17.0）
+
+- `src-tauri/src/autostart.rs`：通过当前用户的 Windows `Run` 注册表项管理开机自启动，默认开启；偏好保存在前端 `localStorage`，启动时同步到系统，用户关闭后不会再次写回。由自启动拉起时进程带 `--autostart` 参数，`lib.rs` 的 setup 会创建托盘并隐藏主窗口驻留后台。浏览器演示模式为无操作桩。
+
+## 10. 三条设计与工程原则
 
 1. **点击是最好的镜头语言**：把光标轨迹当剪辑素材，而不是事后手动打关键帧——产品提供两种运镜风格 + 三档节奏预设，并在剪辑台可视化每一次运镜。
 2. **画布是一块「舞台」**：录屏内容放在带圆角、阴影与渐变背景的画布上，立刻有了发布质感——用 Rust 离线 SDF 合成，支持 4K 与逐帧涟漪。
 3. **原始素材不动**：所有效果是参数化的、可撤销的——StarVeil 的 `project.json` 完全独立于画面，录制原片与导入素材统一进同一模型。
-## 10. 自动化测试与 CI
+## 11. 自动化测试与 CI
 
 | 位置 | 内容 | 数量 |
 | --- | --- | --- |
@@ -218,7 +224,7 @@ export_project(options)
 
 GitHub Actions `.github/workflows/build.yml` 在 `windows-latest` 上依次执行：`npm ci` → `npm test`（Vitest）→ `npm run build` → `cargo test --lib` → `npm run tauri build` → 上传 `starveil-desktop-windows-x64`（NSIS 安装包）。推 `v*` 标签时自动创建 Release 并附加安装包。
 
-## 11. 版本更新（v0.4.0）
+## 12. 版本更新（v0.4.0）
 
 - **后端**：`src-tauri/src/updater.rs`（`check_update` / `download_update` / `cancel_update_download` / `install_update`）+ `winhttp.rs`（原生 WinHTTP：系统代理、HTTPS、手动跟随最多 6 次重定向、连接/接收超时、Range 请求、Content-Type 与 Content-Range 读取）。检查更新在 GitHub API 直连失败时依次走 `gh-proxy.com` / `gh-proxy.org` 兜底；下载按 2 MiB 分块 Range 请求，遇到连接/读取超时、过慢线路、返回 HTML、分段不一致自动换源，失败或取消保留 `.part` 续传，完成校验大小、SHA-256 与 PE `MZ` 头后原子重命名。下载目录为 `%APPDATA%/cn.wangstares.starveil/updates/v<version>/`。
 - **前端**：`src/store/update.ts` 维护更新状态机（idle → checking → available → downloading → verifying → ready/error），`UpdateDialog.tsx` 展示版本对比、自动检查/下载开关、更新说明、单条下载进度与浏览器兜底入口；`HomeView` 左下角常驻入口显示进度，就绪时点击即可启动安装。
@@ -226,12 +232,12 @@ GitHub Actions `.github/workflows/build.yml` 在 `windows-latest` 上依次执�
 - **开发阶段版本闸门（v0.10.4）**：`is_development_version` 与 `is_newer_version` 拒绝任何 ≥1.0.0 的版本；`scripts/check-version.mjs`（`npm run check:version`，CI 在构建前执行）校验 `package.json` / `package-lock.json` / `Cargo.toml` / `Cargo.lock` / `tauri.conf.json` 版本一致、主版本为 0、CHANGELOG 已写当版公告，并校验 `GITHUB_REF_NAME` 的 `v*` 标签等于当前版本且低于 1.0.0。
 - **安全**：下载源 URL 必须是以本仓库 Release 资产直链或 4 个内置镜像前缀包裹的链接；版本号 / 资产名仅允许安全字符；安装路径必须经 canonicalize 后位于应用数据目录的 `updates` 内且为 `.exe`。
 
-## 12. 系统托盘（v0.10.2）
+## 13. 系统托盘（v0.10.2）
 
 - `src-tauri/src/tray.rs`：通过 Tauri 2 `tray-icon` 创建常驻托盘图标，使用默认应用图标与「显示主窗口 / 隐藏到托盘 / 退出星幕」菜单；左键单击或双击调用 `show` / `unminimize` / `set_focus` 唤回主窗口。
 - `src-tauri/src/lib.rs`：在 `setup` 注册托盘；`on_window_event` 拦截主窗口的 `CloseRequested` 并 `prevent_close()` + `hide()`，仅托盘「退出星幕」设置退出标记后调用 `app.exit(0)` 真正退出。
 
-## 13. 预览播放引擎与兼容预览（v0.10.3）
+## 14. 预览播放引擎与兼容预览（v0.10.3）
 
 - **双轨预览控制器**：`src/lib/preview.ts` 的 `PreviewEngine` 管理主轨与备用轨两个 `<video>`。成片时间只从主轨真实 `currentTime` 按片段变速映射反推，不再用 `requestAnimationFrame` 墙钟推进；视频暂停 / 缓冲时时间线原地等待，不写 `currentTime`。
 - **seek 单飞与预载换轨**：每个 `<video>` 同时最多一个 seek 在途，拖动播放头时只保留最新目标；距下一片段 1.4 秒时把下一片段起点预载到备用轨，到边界后交换主轨。硬切暂停旧轨，转场保留旧轨播放尾部并交叉调音量，转场结束暂停旧轨。
@@ -239,7 +245,7 @@ GitHub Actions `.github/workflows/build.yml` 在 `windows-latest` 上依次执�
 - **兼容预览链路**：`src-tauri/src/commands.rs` 的 `ensure_project_preview` 与 `preview_file` 负责确认预览文件。`ffmpeg.rs` 的 `preview_plan` 判定：MP4 / M4V 内 H.264 8-bit `yuv420p` + AAC / MP3（或无声）直接播放；MOV 中满足条件的流用 `-c copy` 重封装为 `preview.mp4`；HEVC、10-bit、MKV / WebM / AVI 等转为 H.264 8-bit + AAC 的 `preview.mp4`（`-preset veryfast -crf 19 -g 30`，关键帧间隔 1 秒便于拖动定位）。原素材保持不动，导出仍用原素材；`preview.mp4` 放在工程目录，删除工程时一并清理。
 - **测试**：前端新增 `src/lib/__tests__/preview.test.ts` 9 项时序测试；Rust 新增编码 / 像素格式解析与 `preview_plan` 单测。CI 在 `windows-latest` 上运行全部前端与 Rust 单测。
 
-## 14. 高帧率录制与导出（v0.11.0）
+## 15. 高帧率录制与导出（v0.11.0）
 
 - **统一区间**：`src/lib/fps.ts`、`src-tauri/src/recorder.rs`、`src-tauri/src/exporter.rs` 三处帧率上下限统一为 15–240 fps；`FPS_PRESETS` 为 24 / 30 / 50 / 60 / 90 / 120 / 144 / 165 / 180 / 185 / 240，滑杆仍为 1 fps 步进的整数帧率，导出默认帧率沿用 `fpsFromAsset`（300 fps 以上夹到 240）。
 - **定速写帧精度**：录制时 `starveil-pacer` 按 `1.0 / fps` 安排下一次写帧时刻；Windows 上通过 `winmm::timeBeginPeriod(1)` 把定时器精度降到 1 ms（`RecordingSession` 持有 RAII 守卫，结束或取消录制自动恢复），`wait_until` 在最后 500 μs 自旋对齐，避免 120 / 240 fps 被 15.6 ms 默认睡眠粒度拖慢。

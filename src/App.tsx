@@ -7,6 +7,7 @@ import { EditorView } from "./components/EditorView";
 import { Toasts } from "./components/Toasts";
 import { UpdateDialog } from "./components/UpdateDialog";
 import { useUpdate } from "./store/update";
+import { syncAutostartPreference } from "./lib/autostart";
 
 export default function App() {
   const screen = useApp((s) => s.screen);
@@ -14,6 +15,9 @@ export default function App() {
   useEffect(() => {
     void useApp.getState().init();
     useUpdate.getState().init();
+    void syncAutostartPreference().catch((err) => {
+      useApp.getState().toast(`同步开机自启动设置失败：${String(err)}`, "warn");
+    });
   }, []);
 
   return (
