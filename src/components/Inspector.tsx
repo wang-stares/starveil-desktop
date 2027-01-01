@@ -11,6 +11,7 @@ import {
   Palette,
   Pipette,
   Play,
+  Plus,
   RotateCcw,
   RotateCw,
   SlidersHorizontal,
@@ -18,13 +19,13 @@ import {
   Trash2,
 } from "lucide-react";
 import { useEditor } from "../store/editor";
-import { BACKGROUNDS, DEFAULT_SCENE, FRAME_STYLES, RATIOS } from "../lib/scene";
+import { BACKGROUNDS, DEFAULT_SCENE, FRAME_STYLES, RATIOS, newId } from "../lib/scene";
 import { FILTER_PRESETS, filterCss, gradeFromPreset } from "../lib/colorGrade";
-import { buildZoomSessions, sourceToTimeline, timelineDuration } from "../lib/zoom";
+import { buildZoomSessions, sourceToTimeline, timelineDuration, timelineToSource } from "../lib/zoom";
 import { fmtTimecode } from "../lib/format";
 import { api } from "../lib/tauri";
 import { useApp } from "../store/app";
-import { assetHasAudio, segmentAsset } from "../lib/assets";
+import { assetHasAudio, clampAssetIndex, clickAssetIndex, projectAssets, segmentAsset } from "../lib/assets";
 import { Segmented, Slider, Toggle } from "./ui";
 import { ColorPickerDialog } from "./ColorPickerDialog";
 import type { ClipAnimationType, FrameStyle, Ratio, Segment, TransitionType } from "../lib/types";
@@ -283,6 +284,113 @@ function CanvasSection() {
   );
 }
 
+function ClickRecordsSection() {
+  const project = useEditor((s) => s.project)!;
+  const assets = projectAssets(project);
+
+  const addManualClick = () => {
+    const st = useEditor.getState();
+    const hit = timelineToSource(project.segments, st.t);
+    const first = project.segments[0];
+    const ai = hit
+      ? clampAssetIndex(hit.assetIndex, assets)
+      : first
+        ? clampAssetIndex(first.assetIndex ?? 0, assets)
+        : 0;
+    const asset = assets[ai] ?? project.asset;
+    const rawT = hit ? hit.sourceT : first ? first.start + Math.min(0.5, asset.duration / 2) : 0;
+    const srcT = Math.max(0, Math.min(rawT, Math.max(0, asset.duration - 0.05)));
+    st.mutate((d) => {
+      d.clicks.push({
+        id: newId("clk"),
+        assetIndex: ai,
+        t: srcT,
+        x: 0.5,
+        y: 0.5,
+        button: "left",
+        enabled: true,
+      });
+    });
+    useApp.getState().toast("已在播放头添加一次缩放", "ok");
+  };
+
+  const sortedClicks = project.clicks
+    .map((c) => {
+      const ai = clickAssetIndex(c, assets);
+      return { click: c, ai, tl: sourceToTimeline(project, c.t, ai) };
+    })
+    .sort((a, b) => (a.tl ?? a.click.t) - (b.tl ?? b.click.t));
+
+  return (
+    <Section icon={<MousePointer2 size={14} />} title="点击记录" hint={`${project.clicks.length} 次 · 开关决定是否生成运镜`}>
+      {project.clicks.length === 0 ? (
+        <div className="insp-empty insp-click-empty">
+          <MousePointer2 size={16} />
+          <div>
+            <span>还没有点击记录。打开自动运镜后，每次点击都会在对应位置推近；也可以先手动加一次。</span>
+            <button type="button" className="btn btn-ghost btn-sm insp-add-click" onClick={addManualClick}>
+              <Plus size={13} /> 在播放头添加一次缩放
+            </button>
+          </div>
+        </div>
+      ) : (
+        <>
+          <div className="click-list insp-click-list">
+            {sortedClicks.map(({ click: c, ai, tl }, idx) => (
+              <div
+                key={c.id}
+                className={`click-row ${c.enabled ? "" : "is-off"} ${tl === null ? "is-cut" : ""}`}
+                onClick={() => useEditor.getState().jumpToSource(c.t, ai)}
+                title={tl === null ? "所在片段已被剪掉" : "点击跳转到这次运镜"}
+              >
+                <span className="click-idx mono">{String(idx + 1).padStart(2, "0")}</span>
+                <div className="click-main">
+                  <span className="click-time mono">{fmtTimecode(tl ?? c.t)}</span>
+                  <span className="click-pos mono">
+                    {assets.length > 1 ? `素材 ${ai + 1} · ` : ""}位置 {Math.round(c.x * 100)}% · {Math.round(c.y * 100)}%
+                  </span>
+                </div>
+                <div onClick={(e) => e.stopPropagation()}>
+                  <Toggle
+                    checked={c.enabled}
+                    label="启用运镜"
+                    onChange={(v) =>
+                      useEditor.getState().mutate((d) => {
+                        const item = d.clicks.find((x) => x.id === c.id);
+                        if (item) item.enabled = v;
+                      })
+                    }
+                  />
+                </div>
+                <button
+                  type="button"
+                  className="icon-btn click-del"
+                  title="删除这次运镜"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    useEditor.getState().mutate((d) => {
+                      d.clicks = d.clicks.filter((x) => x.id !== c.id);
+                    });
+                    if (useEditor.getState().selectedZoomId === c.id) useEditor.getState().selectZoom(null, false);
+                  }}
+                >
+                  <Trash2 size={13} />
+                </button>
+              </div>
+            ))}
+          </div>
+          <button type="button" className="btn btn-ghost btn-sm insp-add-click" onClick={addManualClick}>
+            <Plus size={13} /> 在播放头添加一次缩放
+          </button>
+        </>
+      )}
+      <p className="insp-desc">
+        也可以直接点预览上方的「拾取焦点」在画面上点一下，或在时间线上拖动片段两端微调。
+      </p>
+    </Section>
+  );
+}
+
 function MotionSection() {
   const project = useEditor((s) => s.project)!;
   const selectedZoomId = useEditor((s) => s.selectedZoomId);
@@ -365,6 +473,8 @@ function MotionSection() {
           </div>
         </Section>
       )}
+
+      <ClickRecordsSection />
 
       <Section icon={<MousePointer2 size={14} />} title="选中的运镜">
         {selectedSession ? (

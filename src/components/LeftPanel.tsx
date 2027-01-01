@@ -29,7 +29,7 @@ import { useApp } from "../store/app";
 import { api } from "../lib/tauri";
 import { buildZoomSessions, clamp, sourceToTimeline, timelineDuration, timelineToSource } from "../lib/zoom";
 import { buildTimelineLayout, defaultSegment } from "../lib/timeline";
-import { appendAssetToProject, assetHasAudio, clickAssetIndex, clampAssetIndex, projectAssets, segmentAsset, segmentAssetIndex } from "../lib/assets";
+import { appendAssetToProject, clickAssetIndex, clampAssetIndex, projectAssets, segmentAsset, segmentAssetIndex } from "../lib/assets";
 import { fmtClock, fmtDuration, fmtTimecode, safeFileName } from "../lib/format";
 import { ratioInfo, BACKGROUNDS, newId } from "../lib/scene";
 import { allPresets, isBuiltinPreset, loadUserPresets, makeUserPreset, MAX_USER_PRESETS, saveUserPresets } from "../lib/presets";
@@ -183,33 +183,6 @@ function MediaPanel() {
     if (span) useEditor.getState().setT(span.start + 0.02, false);
   };
 
-  const addManualClick = () => {
-    const first = project.segments[0];
-    const ai = first ? clampAssetIndex(first.assetIndex ?? 0, assets) : 0;
-    const asset = assets[ai] ?? project.asset;
-    const srcT = first ? first.start + Math.min(0.5, asset.duration / 2) : 0;
-    const hit = first ? sourceToTimeline(project, first.start + 0.5, ai) : null;
-    useEditor.getState().mutate((d) => {
-      d.clicks.push({
-        id: newId("clk"),
-        assetIndex: ai,
-        t: srcT,
-        x: 0.5,
-        y: 0.5,
-        button: "left",
-        enabled: true,
-      });
-    });
-    if (hit !== null) useEditor.getState().setT(hit);
-  };
-
-  const sortedClicks = project.clicks
-    .map((c) => {
-      const ai = clickAssetIndex(c, assets);
-      return { click: c, ai, tl: sourceToTimeline(project, c.t, ai) };
-    })
-    .sort((a, b) => (a.tl ?? a.click.t) - (b.tl ?? b.click.t));
-
   return (
     <>
     <div className="panel-scroll">
@@ -271,110 +244,6 @@ function MediaPanel() {
         })}
       </div>
 
-      {assetHasAudio(project) && (
-        <div className="music-card">
-          <div className="music-card-head">
-            <div className="music-card-title">
-              <Music size={14} />
-              原声音量
-              {project.audioMute && <span className="mini-tag">已静音</span>}
-            </div>
-            <span className="mono music-volume-val">{project.audioMute ? "静音" : `${Math.round(project.originalVolume ?? 100)}%`}</span>
-          </div>
-          <div className="music-volume">
-            <span>原声</span>
-            <input
-              type="range"
-              min={0}
-              max={200}
-              step={1}
-              value={Math.round(project.originalVolume ?? 100)}
-              disabled={project.audioMute}
-              aria-label="原声音量"
-              onChange={(e) =>
-                useEditor.getState().mutate(
-                  (d) => {
-                    d.originalVolume = Number(e.target.value);
-                  },
-                  { coalesce: "original-volume" },
-                )
-              }
-            />
-            <span className="mono music-volume-val">{Math.round(project.originalVolume ?? 100)}%</span>
-          </div>
-          <p className="music-hint">100% 为原始响度，最高可放大到 200%；转场处两段原声会随画面交叉淡化。</p>
-        </div>
-      )}
-
-      <div className="panel-section-head">
-        <div className="panel-section-title">
-          <MousePointer2 size={14} />
-          点击记录
-          <em className="mono">{project.clicks.length}</em>
-        </div>
-        <span className="panel-section-sub">开关决定是否生成运镜</span>
-      </div>
-
-      {project.clicks.length === 0 ? (
-        <div className="panel-empty">
-          <p>这段素材还没有点击记录。</p>
-          <button type="button" className="btn btn-ghost btn-sm" onClick={addManualClick}>
-            <Plus size={13} /> 添加一次手动缩放
-          </button>
-        </div>
-      ) : (
-        <div className="click-list">
-          {sortedClicks.map(({ click: c, ai, tl }, idx) => {
-            return (
-              <div
-                key={c.id}
-                className={`click-row ${c.enabled ? "" : "is-off"} ${tl === null ? "is-cut" : ""}`}
-                onClick={() => useEditor.getState().jumpToSource(c.t, ai)}
-                title={tl === null ? "所在片段已被剪掉" : "点击跳转到这次运镜"}
-              >
-                <span className="click-idx mono">{String(idx + 1).padStart(2, "0")}</span>
-                <div className="click-main">
-                  <span className="click-time mono">{fmtTimecode(tl ?? c.t)}</span>
-                  <span className="click-pos mono">
-                    {assets.length > 1 ? `素材 ${ai + 1} · ` : ""}位置 {Math.round(c.x * 100)}% · {Math.round(c.y * 100)}%
-                  </span>
-                </div>
-                <div onClick={(e) => e.stopPropagation()}>
-                  <Toggle
-                    checked={c.enabled}
-                    label="启用运镜"
-                    onChange={(v) =>
-                      useEditor.getState().mutate((d) => {
-                        const item = d.clicks.find((x) => x.id === c.id);
-                        if (item) item.enabled = v;
-                      })
-                    }
-                  />
-                </div>
-                <button
-                  type="button"
-                  className="icon-btn click-del"
-                  title="删除这次运镜"
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    useEditor.getState().mutate((d) => {
-                      d.clicks = d.clicks.filter((x) => x.id !== c.id);
-                    });
-                    if (useEditor.getState().selectedZoomId === c.id) useEditor.getState().selectZoom(null, false);
-                  }}
-                >
-                  <Trash2 size={13} />
-                </button>
-              </div>
-            );
-          })}
-        </div>
-      )}
-
-      <div className="panel-tip">
-        <MousePointer2 size={13} />
-        <span>也可以直接点右侧「拾取焦点」在画面上点一下，或在时间线上拖动片段两端微调。</span>
-      </div>
     </div>
     <ImportPreviewDialog
       open={previewOpen}
