@@ -2,6 +2,7 @@ import { useMemo, useState } from "react";
 import {
   ArrowLeftRight,
   Captions as CaptionsIcon,
+  ChevronDown,
   Crop,
   Film,
   Gauge,
@@ -13,10 +14,10 @@ import {
   Play,
   Plus,
   RotateCcw,
-  RotateCw,
   SlidersHorizontal,
   Sparkles,
   Trash2,
+  Volume2,
 } from "lucide-react";
 import { useEditor } from "../store/editor";
 import { BACKGROUNDS, DEFAULT_SCENE, FRAME_STYLES, RATIOS, newId } from "../lib/scene";
@@ -51,28 +52,107 @@ import {
   sanitizeCrop,
 } from "../lib/timeline";
 
+const SECTION_PREFS_KEY = "starveil.inspector.sections.v1";
+
+function readSectionPrefs(): Record<string, boolean> {
+  try {
+    const raw = localStorage.getItem(SECTION_PREFS_KEY);
+    const parsed = raw ? JSON.parse(raw) : null;
+    return parsed && typeof parsed === "object" ? (parsed as Record<string, boolean>) : {};
+  } catch {
+    return {};
+  }
+}
+
+function useSectionOpen(id: string, defaultOpen: boolean) {
+  const [open, setOpen] = useState(() => {
+    const pref = readSectionPrefs()[id];
+    return typeof pref === "boolean" ? pref : defaultOpen;
+  });
+  const update = (next: boolean) => {
+    setOpen(next);
+    try {
+      const prefs = readSectionPrefs();
+      prefs[id] = next;
+      localStorage.setItem(SECTION_PREFS_KEY, JSON.stringify(prefs));
+    } catch {
+      /* localStorage 不可用时只保留当前会话状态 */
+    }
+  };
+  return [open, update] as const;
+}
+
 function Section({
+  id,
   icon,
   title,
   children,
   hint,
+  defaultOpen = true,
 }: {
+  id?: string;
   icon?: React.ReactNode;
   title: string;
   children: React.ReactNode;
   hint?: string;
+  defaultOpen?: boolean;
 }) {
+  const [open, setOpen] = useSectionOpen(id ?? title, defaultOpen);
   return (
-    <section className="insp-section">
+    <section className={`insp-section ${open ? "is-open" : "is-collapsed"}`}>
       <div className="insp-section-head">
-        <span className="insp-section-title">
-          {icon}
-          {title}
-        </span>
-        {hint && <span className="insp-section-hint">{hint}</span>}
+        <button
+          type="button"
+          className="insp-section-toggle"
+          aria-expanded={open}
+          title={open ? "收起" : "展开"}
+          onClick={() => setOpen(!open)}
+        >
+          <span className="insp-section-title">
+            {icon}
+            {title}
+          </span>
+          <span className="insp-section-meta">
+            {hint && <span className="insp-section-hint">{hint}</span>}
+            <ChevronDown size={14} className="insp-section-chevron" />
+          </span>
+        </button>
       </div>
-      {children}
+      {open && <div className="insp-section-body">{children}</div>}
     </section>
+  );
+}
+
+function InlineDisclosure({
+  id,
+  label,
+  summary,
+  defaultOpen = false,
+  children,
+}: {
+  id: string;
+  label: string;
+  summary?: React.ReactNode;
+  defaultOpen?: boolean;
+  children: React.ReactNode;
+}) {
+  const [open, setOpen] = useSectionOpen(`inline-${id}`, defaultOpen);
+  return (
+    <div className={`insp-inline ${open ? "is-open" : "is-collapsed"}`}>
+      <button
+        type="button"
+        className="insp-inline-toggle"
+        aria-expanded={open}
+        onClick={() => setOpen(!open)}
+      >
+        <span>{label}</span>
+        <span className="insp-inline-meta">
+          {summary}
+          <ChevronDown size={13} className="insp-section-chevron" />
+        </span>
+      </button>
+      {open && <div className="insp-inline-body">{children}</div>}
+    </div>
   );
 }
 
@@ -84,6 +164,9 @@ function CanvasSection() {
   const toast = useApp((s) => s.toast);
   const mutateScene = (fn: (d: typeof project.scene) => void, coalesce?: string) =>
     useEditor.getState().mutate((d) => fn(d.scene), { coalesce });
+  const frameLabel = FRAME_STYLES.find((f) => f.id === scene.frame)?.label ?? "无外框";
+  const hasAudio = assetHasAudio(project);
+  const volume = Math.round(project.originalVolume ?? 100);
 
   const chooseBackgroundImage = async () => {
     if (bgBusy) return;
@@ -104,12 +187,19 @@ function CanvasSection() {
 
   return (
     <>
-      <Section icon={<Layers size={14} />} title="画布比例">
+      <Section
+        id="canvas-frame"
+        icon={<Layers size={14} />}
+        title="画幅与外框"
+        hint={`${scene.ratio} · ${frameLabel}`}
+      >
+        <div className="insp-subhead">画幅比例</div>
         <div className="ratio-grid">
           {RATIOS.map((r) => (
             <button
               key={r.id}
               type="button"
+              title={r.label}
               className={`ratio-chip ${scene.ratio === r.id ? "is-active" : ""}`}
               onClick={() => mutateScene((d) => (d.ratio = r.id as Ratio))}
             >
@@ -118,9 +208,7 @@ function CanvasSection() {
             </button>
           ))}
         </div>
-      </Section>
-
-      <Section icon={<Layers size={14} />} title="样机外框" hint={FRAME_STYLES.find((f) => f.id === scene.frame)?.label ?? "无外框"}>
+        <div className="insp-subhead">样机外框</div>
         <div className="frame-grid">
           {FRAME_STYLES.map((f) => (
             <button
@@ -137,7 +225,12 @@ function CanvasSection() {
         </div>
       </Section>
 
-      <Section icon={<Palette size={14} />} title="背景" hint={scene.bgName}>
+      <Section
+        id="canvas-bg"
+        icon={<Palette size={14} />}
+        title="背景"
+        hint={scene.bgImage ? "自定义图片" : scene.bgName}
+      >
         <div className="insp-swatches">
           {BACKGROUNDS.map((bg) => {
             const active = scene.bgFrom === bg.from && scene.bgTo === bg.to;
@@ -161,25 +254,31 @@ function CanvasSection() {
             );
           })}
         </div>
-        <div className="color-row">
-          <button type="button" className="color-field color-field-btn" onClick={() => setPicker("from")} title="打开取色器调整渐变起始色">
-            <span className="color-swatch" style={{ background: scene.bgFrom }} />
-            <span className="mono">{scene.bgFrom.toUpperCase()}</span>
-            <Pipette size={12} />
-          </button>
-          <button type="button" className="color-field color-field-btn" onClick={() => setPicker("to")} title="打开取色器调整渐变结束色">
-            <span className="color-swatch" style={{ background: scene.bgTo }} />
-            <span className="mono">{scene.bgTo.toUpperCase()}</span>
-            <Pipette size={12} />
-          </button>
-        </div>
-        <Slider label="渐变角度" value={scene.bgAngle} min={0} max={360} step={1} unit="°" defaultValue={160}
-          onChange={(v) => mutateScene((d) => (d.bgAngle = v), "bg-angle")} />
+        <InlineDisclosure
+          id="canvas-bg-gradient"
+          label="自定义渐变色"
+          summary={<span className="mono">{scene.bgFrom.toUpperCase()} → {scene.bgTo.toUpperCase()}</span>}
+        >
+          <div className="color-row">
+            <button type="button" className="color-field color-field-btn" onClick={() => setPicker("from")} title="打开取色器调整渐变起始色">
+              <span className="color-swatch" style={{ background: scene.bgFrom }} />
+              <span className="mono">{scene.bgFrom.toUpperCase()}</span>
+              <Pipette size={12} />
+            </button>
+            <button type="button" className="color-field color-field-btn" onClick={() => setPicker("to")} title="打开取色器调整渐变结束色">
+              <span className="color-swatch" style={{ background: scene.bgTo }} />
+              <span className="mono">{scene.bgTo.toUpperCase()}</span>
+              <Pipette size={12} />
+            </button>
+          </div>
+          <Slider label="渐变角度" value={scene.bgAngle} min={0} max={360} step={1} unit="°" defaultValue={160}
+            onChange={(v) => mutateScene((d) => (d.bgAngle = v), "bg-angle")} />
+        </InlineDisclosure>
         <div className="bg-image-row">
           <div className="bg-image-copy">
             <div className="switch-title"><ImageIcon size={13} /> 背景图片</div>
-            <div className="switch-sub">
-              {scene.bgImage ? "已使用自定义图片，自动铺满画布；选择渐变色可切回" : "可选：JPG / PNG，自动铺满画布并居中裁切"}
+            <div className="switch-sub" title="可选 JPG / PNG，自动铺满画布并居中裁切；选择渐变色可切回">
+              {scene.bgImage ? "已应用 · 自动铺满居中裁切" : "JPG / PNG · 自动铺满居中裁切"}
             </div>
           </div>
           <div className="bg-image-actions">
@@ -195,51 +294,57 @@ function CanvasSection() {
         </div>
       </Section>
 
-      <Section icon={<SlidersHorizontal size={14} />} title="布局与边框" hint="双击滑杆复位">
+      <Section
+        id="canvas-look"
+        icon={<SlidersHorizontal size={14} />}
+        title="版式与质感"
+        defaultOpen={false}
+        hint={`边距 ${scene.padding}% · 圆角 ${scene.radius}%`}
+      >
+        <div className="insp-subhead">布局与边框</div>
         <Slider label="边距" value={scene.padding} min={0} max={10} step={0.1} unit="%" defaultValue={DEFAULT_SCENE.padding}
           onChange={(v) => mutateScene((d) => (d.padding = v), "padding")} />
         <Slider label="圆角" value={scene.radius} min={0} max={6} step={0.1} unit="%" defaultValue={DEFAULT_SCENE.radius}
           onChange={(v) => mutateScene((d) => (d.radius = v), "radius")} />
         <Slider label="阴影" value={scene.shadow} min={0} max={100} step={1} unit="" defaultValue={DEFAULT_SCENE.shadow}
           onChange={(v) => mutateScene((d) => (d.shadow = v), "shadow")} />
-        <div className="switch-row">
-          <div>
-            <div className="switch-title">点击涟漪</div>
-            <div className="switch-sub">在每次点击的位置显示一圈柔光反馈</div>
-          </div>
-          <Toggle checked={scene.showClicks} onChange={(v) => mutateScene((d) => (d.showClicks = v))} label="点击涟漪" />
-        </div>
-      </Section>
 
-      <Section icon={<Sparkles size={14} />} title="镜头质感" hint="全片统一">
+        <div className="insp-subhead">镜头质感</div>
         <Slider label="暗角" value={scene.vignette} min={0} max={100} step={1} unit="%" defaultValue={0}
           onChange={(v) => mutateScene((d) => (d.vignette = v), "vignette")} />
         <Slider label="胶片颗粒" value={scene.grain} min={0} max={100} step={1} unit="%" defaultValue={0}
           onChange={(v) => mutateScene((d) => (d.grain = v), "grain")} />
         <Slider label="点击聚光" value={scene.spotlight} min={0} max={100} step={1} unit="%" defaultValue={0}
           onChange={(v) => mutateScene((d) => (d.spotlight = v), "spotlight")} />
-        <p className="insp-desc">暗角与颗粒为整片增加镜头质感；点击聚光会在点击后短暂压暗四周，把视线聚到操作位置。</p>
+
+        <div className="insp-subhead">效果与方向</div>
+        <div className="switch-row insp-switch-row-compact">
+          <div>
+            <div className="switch-title">点击涟漪</div>
+            <div className="switch-sub">每次点击处显示一圈柔光反馈</div>
+          </div>
+          <Toggle checked={scene.showClicks} onChange={(v) => mutateScene((d) => (d.showClicks = v))} label="点击涟漪" />
+        </div>
+        <div className="insp-toggle-grid">
+          <div className="insp-toggle-chip">
+            <span className="switch-title">水平镜像</span>
+            <Toggle checked={scene.flipH} onChange={(v) => mutateScene((d) => (d.flipH = v))} label="水平镜像" />
+          </div>
+          <div className="insp-toggle-chip">
+            <span className="switch-title">垂直翻转</span>
+            <Toggle checked={scene.flipV} onChange={(v) => mutateScene((d) => (d.flipV = v))} label="垂直翻转" />
+          </div>
+        </div>
       </Section>
 
-      <Section icon={<RotateCcw size={14} />} title="画面方向" hint="剪映式镜像翻转">
-        <div className="switch-row">
-          <div>
-            <div className="switch-title">水平镜像</div>
-            <div className="switch-sub">左右翻转画面，适合自拍或纠正镜像录屏</div>
-          </div>
-          <Toggle checked={scene.flipH} onChange={(v) => mutateScene((d) => (d.flipH = v))} label="水平镜像" />
-        </div>
-        <div className="switch-row">
-          <div>
-            <div className="switch-title">垂直翻转</div>
-            <div className="switch-sub">上下翻转画面，字幕、涟漪与外框不受影响</div>
-          </div>
-          <Toggle checked={scene.flipV} onChange={(v) => mutateScene((d) => (d.flipV = v))} label="垂直翻转" />
-        </div>
-      </Section>
-
-      <Section icon={<SlidersHorizontal size={14} />} title="声音" hint={project.audioMute ? "已静音" : "保留原声"}>
-        <div className="switch-row">
+      <Section
+        id="canvas-audio"
+        icon={<Volume2 size={14} />}
+        title="声音"
+        defaultOpen={false}
+        hint={project.audioMute ? "已静音" : hasAudio ? `原声 ${volume}%` : "无原声"}
+      >
+        <div className="switch-row insp-switch-row-compact">
           <div>
             <div className="switch-title">静音原声</div>
             <div className="switch-sub">预览与导出都不使用原视频音轨</div>
@@ -250,10 +355,10 @@ function CanvasSection() {
             label="静音原声"
           />
         </div>
-        {assetHasAudio(project) && !project.audioMute && (
+        {hasAudio && !project.audioMute && (
           <Slider
             label="原声音量"
-            value={Math.round(project.originalVolume ?? 100)}
+            value={volume}
             min={0}
             max={200}
             step={1}
@@ -262,7 +367,6 @@ function CanvasSection() {
             onChange={(v) => useEditor.getState().mutate((d) => (d.originalVolume = v), { coalesce: "original-volume" })}
           />
         )}
-        <p className="insp-desc">原声、配乐与片段变速会按同一时间线混合；转场处的两段原声自动交叉淡化。</p>
       </Section>
 
       {picker && (
@@ -322,7 +426,7 @@ function ClickRecordsSection() {
     .sort((a, b) => (a.tl ?? a.click.t) - (b.tl ?? b.click.t));
 
   return (
-    <Section icon={<MousePointer2 size={14} />} title="点击记录" hint={`${project.clicks.length} 次 · 开关决定是否生成运镜`}>
+    <Section id="motion-clicks" icon={<MousePointer2 size={14} />} title="点击记录" defaultOpen={false} hint={`${project.clicks.length} 次`}>
       {project.clicks.length === 0 ? (
         <div className="insp-empty insp-click-empty">
           <MousePointer2 size={16} />
@@ -412,7 +516,7 @@ function MotionSection() {
         <Toggle checked={zoom.enabled} onChange={(v) => mutateZoom((d) => (d.enabled = v))} label="自动运镜" />
       </div>
 
-      <Section icon={<Sparkles size={14} />} title="运镜风格">
+      <Section id="motion-style" icon={<Sparkles size={14} />} title="运镜风格">
         <Segmented
           full
           value={zoom.mode}
@@ -443,14 +547,14 @@ function MotionSection() {
       </Section>
 
       {zoom.mode === "push" ? (
-        <Section icon={<SlidersHorizontal size={14} />} title="缓慢推进幅度">
+        <Section id="motion-rhythm" icon={<SlidersHorizontal size={14} />} title="缓慢推进幅度">
           <Slider label="推进倍率" value={zoom.scale} min={1.02} max={1.8} step={0.01} unit="×"
             format={(v) => `${v.toFixed(2)}×`} defaultValue={1.12}
             onChange={(v) => mutateZoom((d) => (d.scale = v), "zoom-scale")} />
           <p className="insp-desc">从片头 1.00× 平滑推进到片尾倍率，适合讲解、开箱和氛围感成片。</p>
         </Section>
       ) : (
-        <Section icon={<SlidersHorizontal size={14} />} title="节奏">
+        <Section id="motion-rhythm" icon={<SlidersHorizontal size={14} />} title="节奏">
           <Slider label="推近倍率" value={zoom.scale} min={1.2} max={3} step={0.05} unit="×"
             format={(v) => `${v.toFixed(2)}×`} defaultValue={1.9}
             onChange={(v) => mutateZoom((d) => (d.scale = v), "zoom-scale")} />
@@ -476,7 +580,7 @@ function MotionSection() {
 
       <ClickRecordsSection />
 
-      <Section icon={<MousePointer2 size={14} />} title="选中的运镜">
+      <Section id="motion-selected" icon={<MousePointer2 size={14} />} title="选中的运镜" defaultOpen={Boolean(selectedSession)} hint={selectedSession ? `第 ${selectedIndex + 1} 次` : "未选中"}>
         {selectedSession ? (
           <div className="selected-zoom-card">
             <div className="selected-zoom-head">
@@ -533,7 +637,7 @@ function GradeSection() {
 
   return (
     <>
-      <Section icon={<Palette size={14} />} title="滤镜" hint="剪映式预设 · 可继续微调">
+      <Section id="grade-filters" icon={<Palette size={14} />} title="滤镜" hint="剪映式预设">
         <div className="grade-grid">
           {FILTER_PRESETS.map((preset) => {
             const active = scene.filterId === preset.id;
@@ -563,7 +667,7 @@ function GradeSection() {
         </div>
       </Section>
 
-      <Section icon={<SlidersHorizontal size={14} />} title="调节" hint="双击滑杆复位">
+      <Section id="grade-adjust" icon={<SlidersHorizontal size={14} />} title="调节" defaultOpen={false} hint="双击滑杆复位">
         <Slider
           label="亮度"
           value={scene.brightness}
@@ -633,7 +737,7 @@ function CaptionSection() {
   return (
     <>
       {cap ? (
-        <Section icon={<CaptionsIcon size={14} />} title="选中的字幕" hint={fmtTimecode(cap.start) + " 开始"}>
+        <Section id="caption-selected" icon={<CaptionsIcon size={14} />} title="选中的字幕" hint={fmtTimecode(cap.start) + " 开始"}>
           <textarea
             className="field field-area"
             rows={2}
@@ -754,7 +858,7 @@ function CaptionSection() {
           </div>
         </Section>
       ) : (
-        <Section icon={<CaptionsIcon size={14} />} title="选中的字幕">
+        <Section id="caption-selected" icon={<CaptionsIcon size={14} />} title="选中的字幕">
           <div className="insp-empty">
             <CaptionsIcon size={16} />
             <span>在左侧列表或时间线上选一条字幕，就可以在这里修改文字、第二语言与起止时间。</span>
@@ -762,7 +866,7 @@ function CaptionSection() {
         </Section>
       )}
 
-      <Section icon={<SlidersHorizontal size={14} />} title="全部字幕样式" hint="作用于全片">
+      <Section id="caption-style" icon={<SlidersHorizontal size={14} />} title="全部字幕样式" defaultOpen={false} hint="作用于全片">
         <div className="color-row">
           <button type="button" className="color-field color-field-btn color-field-grow" onClick={() => setPickerOpen(true)} title="打开取色器调整字幕颜色">
             <span className="color-swatch" style={{ background: scene.captionColor }} />
@@ -847,6 +951,9 @@ function ClipSection() {
   const isFirst = idx === 0;
   const tr = seg.transition ?? defaultTransition("none");
   const trActive = tr.type !== "none";
+  const rotation = seg.rotation ?? 0;
+  const enterLabel = ENTER_ANIMATIONS.find((a) => a.id === (seg.enter?.type ?? "none"))?.label ?? "无";
+  const exitLabel = EXIT_ANIMATIONS.find((a) => a.id === (seg.exit?.type ?? "none"))?.label ?? "无";
 
   const applyCropPreset = (presetId: string) => {
     mutateSeg((s) => {
@@ -856,7 +963,12 @@ function ClipSection() {
 
   return (
     <>
-      <Section icon={<Film size={14} />} title={`片段 ${idx + 1} / ${project.segments.length}`} hint={`${fmtTimecode(seg.start)} → ${fmtTimecode(seg.end)} 源`}>
+      <Section
+        id="clip-summary"
+        icon={<Film size={14} />}
+        title={`片段 ${idx + 1} / ${project.segments.length}`}
+        hint={`${fmtTimecode(seg.start)} → ${fmtTimecode(seg.end)} 源`}
+      >
         <div className="clip-summary">
           <div>
             <b className="mono">{fmtTimecode(sourceDur)}</b>
@@ -871,9 +983,24 @@ function ClipSection() {
             <span>当前速度</span>
           </div>
         </div>
+        <button
+          type="button"
+          className="btn btn-ghost btn-sm clip-reset-line"
+          onClick={() =>
+            mutateSeg((s) => {
+              s.speed = 1;
+              s.crop = { ...FULL_CROP };
+              s.rotation = 0;
+              s.enter = defaultAnimation("none");
+              s.exit = defaultAnimation("none");
+            })
+          }
+        >
+          <RotateCcw size={12} /> 还原片段效果
+        </button>
       </Section>
 
-      <Section icon={<Gauge size={14} />} title="变速" hint="0.25× – 4× · 保持音高">
+      <Section id="clip-speed" icon={<Gauge size={14} />} title="变速" hint="0.25× – 4× · 保持音高">
         <Slider
           label="播放速度"
           value={speed}
@@ -899,7 +1026,14 @@ function ClipSection() {
         <p className="insp-desc">慢动作最低 0.25×，快进最高 4×；时间线、字幕位置与导出会一起重算，原声变速时保持音高。</p>
       </Section>
 
-      <Section icon={<Crop size={14} />} title="画面裁剪" hint={activeCropPreset?.label ?? "自定义"}>
+      <Section
+        id="clip-geometry"
+        icon={<Crop size={14} />}
+        title="裁剪与旋转"
+        defaultOpen={false}
+        hint={`${activeCropPreset?.label ?? "自定义"} · ${rotation === 0 ? "未旋转" : `${rotation}°`}`}
+      >
+        <div className="insp-subhead">画面裁剪</div>
         <div className="clip-presets">
           {CROP_PRESETS.map((preset) => (
             <button
@@ -952,12 +1086,11 @@ function ClipSection() {
         <button type="button" className="btn btn-ghost btn-sm clip-reset-line" onClick={() => mutateSeg((s) => (s.crop = { ...FULL_CROP }))}>
           <RotateCcw size={12} /> 还原完整画面
         </button>
-      </Section>
 
-      <Section icon={<RotateCw size={14} />} title="旋转" hint="自动放大铺满，不露黑边">
+        <div className="insp-subhead">旋转</div>
         <Slider
           label="旋转角度"
-          value={seg.rotation ?? 0}
+          value={rotation}
           min={-ROTATION_LIMIT}
           max={ROTATION_LIMIT}
           step={1}
@@ -970,16 +1103,23 @@ function ClipSection() {
             <button
               key={v}
               type="button"
-              className={`clip-chip ${Math.abs((seg.rotation ?? 0) - v) < 0.5 ? "is-active" : ""}`}
+              className={`clip-chip ${Math.abs(rotation - v) < 0.5 ? "is-active" : ""}`}
               onClick={() => mutateSeg((s) => (s.rotation = v))}
             >
               {v === 0 ? "回正" : `${v > 0 ? "+" : ""}${v}°`}
             </button>
           ))}
         </div>
+        <p className="insp-desc">旋转会自动放大铺满，不露黑边。</p>
       </Section>
 
-      <Section icon={<Sparkles size={14} />} title="入场 / 出场动画" hint="缩放、位移与透明度">
+      <Section
+        id="clip-animation"
+        icon={<Sparkles size={14} />}
+        title="入场 / 出场动画"
+        defaultOpen={false}
+        hint={`入场 ${enterLabel} · 出场 ${exitLabel}`}
+      >
         <div className="clip-anim-block">
           <div className="clip-anim-title">入场</div>
           <div className="clip-presets">
@@ -1047,7 +1187,13 @@ function ClipSection() {
         <p className="insp-desc">动画只作用于画面内容，画布背景、样机外框、字幕与点击涟漪保持稳定；入场和出场合计不超过片段时长的 80%。</p>
       </Section>
 
-      <Section icon={<ArrowLeftRight size={14} />} title="片头转场" hint={isFirst ? "首段无片头" : trActive ? "与上一段重叠过渡" : "直接硬切"}>
+      <Section
+        id="clip-transition"
+        icon={<ArrowLeftRight size={14} />}
+        title="片头转场"
+        defaultOpen={false}
+        hint={isFirst ? "首段无片头" : trActive ? `${TRANSITIONS.find((t) => t.id === tr.type)?.label ?? "转场"} · ${tr.duration.toFixed(1)}s` : "直接硬切"}
+      >
         {isFirst ? (
           <p className="insp-desc">这是第一段画面，没有上一段可以衔接；转场添加在两个片段之间的接缝上。</p>
         ) : (
@@ -1089,23 +1235,6 @@ function ClipSection() {
         )}
       </Section>
 
-      <Section icon={<RotateCcw size={14} />} title="重置片段" hint="不影响相邻转场">
-        <button
-          type="button"
-          className="btn btn-ghost btn-sm clip-reset-line"
-          onClick={() =>
-            mutateSeg((s) => {
-              s.speed = 1;
-              s.crop = { ...FULL_CROP };
-              s.rotation = 0;
-              s.enter = defaultAnimation("none");
-              s.exit = defaultAnimation("none");
-            })
-          }
-        >
-          <RotateCcw size={12} /> 还原变速、裁剪、旋转与动画
-        </button>
-      </Section>
     </>
   );
 }
