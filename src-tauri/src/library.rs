@@ -1,6 +1,7 @@
 use crate::ffmpeg::{ffmpeg_or_err, probe_audio_duration, probe_video};
 use crate::model::*;
 use serde::{Deserialize, Serialize};
+use std::cmp::Ordering;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -35,6 +36,13 @@ pub struct LibraryItem {
     pub added_at: i64,
     #[serde(default)]
     pub modified_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FolderScanResult {
+    pub paths: Vec<String>,
+    pub truncated: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -170,6 +178,147 @@ fn scan_dirs(app: &AppHandle, kind: &str) -> Vec<PathBuf> {
     push(resolver.download_dir());
     push(resolver.desktop_dir());
     dirs
+}
+
+const FOLDER_SCAN_LIMIT: usize = 200;
+const FOLDER_SCAN_DEPTH: usize = 8;
+
+/// 文件名 / 相对路径自然排序：第 2 集排在 第 10 集前面，大小写不敏感。
+fn natural_cmp(a: &str, b: &str) -> Ordering {
+    let a: Vec<char> = a.to_lowercase().chars().collect();
+    let b: Vec<char> = b.to_lowercase().chars().collect();
+    let (mut i, mut j) = (0usize, 0usize);
+    while i < a.len() && j < b.len() {
+        let ca = a[i];
+        let cb = b[j];
+        if ca.is_ascii_digit() && cb.is_ascii_digit() {
+            let si = i;
+            while i < a.len() && a[i].is_ascii_digit() {
+                i += 1;
+            }
+            let sj = j;
+            while j < b.len() && b[j].is_ascii_digit() {
+                j += 1;
+            }
+            let na: String = a[si..i].iter().copied().skip_while(|c| *c == '0').collect();
+            let nb: String = b[sj..j].iter().copied().skip_while(|c| *c == '0').collect();
+            let ord = na.len().cmp(&nb.len()).then_with(|| na.cmp(&nb));
+            if ord != Ordering::Equal {
+                return ord;
+            }
+            let lead_ord = (i - si).cmp(&(j - sj));
+            if lead_ord != Ordering::Equal {
+                return lead_ord;
+            }
+        } else {
+            if ca != cb {
+                return ca.cmp(&cb);
+            }
+            i += 1;
+            j += 1;
+        }
+    }
+    a.len().cmp(&b.len())
+}
+
+fn collect_folder_media(
+    root: &Path,
+    dir: &Path,
+    kind: &str,
+    depth: usize,
+    out: &mut Vec<(String, PathBuf)>,
+    cap: usize,
+    visited: &mut HashSet<PathBuf>,
+) {
+    if depth > FOLDER_SCAN_DEPTH || out.len() >= cap {
+        return;
+    }
+    let canonical_dir = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+    if !visited.insert(canonical_dir) {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    for ent in entries.flatten() {
+        if out.len() >= cap {
+            break;
+        }
+        let name = ent.file_name().to_string_lossy().to_string();
+        if name.starts_with('.') {
+            continue;
+        }
+        let Ok(ft) = ent.file_type() else {
+            continue;
+        };
+        if ft.is_symlink() {
+            continue;
+        }
+        let path = ent.path();
+        let Ok(meta) = ent.metadata() else {
+            continue;
+        };
+        if meta.is_dir() {
+            dirs.push(path);
+        } else if meta.is_file() && meta.len() >= 512 {
+            let ext = file_ext(&path);
+            if allowed_ext(kind, &ext) {
+                let rel = path
+                    .strip_prefix(root)
+                    .unwrap_or(&path)
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                out.push((rel, path));
+            }
+        }
+    }
+    dirs.sort_by(|a, b| {
+        let an = a.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+        let bn = b.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+        natural_cmp(&an, &bn)
+    });
+    for d in dirs {
+        if out.len() >= cap {
+            break;
+        }
+        collect_folder_media(root, &d, kind, depth + 1, out, cap, visited);
+    }
+}
+
+fn scan_media_folder_paths(folder: &Path, kind: &str, limit: usize) -> Result<FolderScanResult, String> {
+    if kind != "audio" && kind != "video" {
+        return Err("不支持的素材类型".into());
+    }
+    if !folder.is_dir() {
+        return Err("找不到这个文件夹".into());
+    }
+    let root = folder.to_path_buf();
+    let mut found: Vec<(String, PathBuf)> = Vec::new();
+    let mut visited: HashSet<PathBuf> = HashSet::new();
+    collect_folder_media(&root, &root, kind, 0, &mut found, limit + 1, &mut visited);
+    found.sort_by(|a, b| natural_cmp(&a.0, &b.0));
+    let truncated = found.len() > limit;
+    if truncated {
+        found.truncate(limit);
+    }
+    Ok(FolderScanResult {
+        paths: found
+            .into_iter()
+            .map(|(_, path)| path.to_string_lossy().to_string())
+            .collect(),
+        truncated,
+    })
+}
+
+/// 递归扫描用户选择的文件夹，返回支持导入的媒体文件（按相对路径自然排序）。
+#[tauri::command]
+pub async fn scan_media_folder(folder: String, kind: String) -> Result<FolderScanResult, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        scan_media_folder_paths(Path::new(&folder), &kind, FOLDER_SCAN_LIMIT)
+    })
+    .await
+    .map_err(|e| format!("读取文件夹失败: {e}"))?
 }
 
 #[tauri::command]
@@ -460,4 +609,62 @@ pub async fn attach_library_music(app: AppHandle, project_id: String, item_id: S
     })
     .await
     .map_err(|e| format!("添加配乐失败: {e}"))?
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!("starveil_{tag}_{}_{}", std::process::id(), nonce));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn natural_cmp_orders_numbered_episodes() {
+        let mut names = vec!["第10集.mp4", "第2集.mp4", "第1集.mp4", "第02集.mp4"];
+        names.sort_by(|a, b| natural_cmp(*a, *b));
+        assert_eq!(names, vec!["第1集.mp4", "第2集.mp4", "第02集.mp4", "第10集.mp4"]);
+    }
+
+    #[test]
+    fn scan_media_folder_recurses_filters_and_sorts() {
+        let root = temp_dir("folder_scan");
+        let sub = root.join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::create_dir_all(root.join(".hidden")).unwrap();
+        std::fs::write(root.join("clip 10.mp4"), vec![0u8; 1024]).unwrap();
+        std::fs::write(root.join("clip 2.mp4"), vec![0u8; 1024]).unwrap();
+        std::fs::write(root.join("clip 1.mp4"), vec![0u8; 1024]).unwrap();
+        std::fs::write(sub.join("clip 3.MP4"), vec![0u8; 1024]).unwrap();
+        std::fs::write(root.join("note.txt"), vec![b'x'; 1024]).unwrap();
+        std::fs::write(root.join("music.mp3"), vec![0u8; 1024]).unwrap();
+        std::fs::write(root.join(".hidden/secret.mp4"), vec![0u8; 1024]).unwrap();
+
+        let video = scan_media_folder_paths(&root, "video", 300).unwrap();
+        assert!(!video.truncated);
+        let names: Vec<String> = video
+            .paths
+            .iter()
+            .map(|p| Path::new(p.as_str()).file_name().unwrap().to_string_lossy().to_string())
+            .collect();
+        assert_eq!(names, vec!["clip 1.mp4", "clip 2.mp4", "clip 10.mp4", "clip 3.MP4"]);
+
+        let audio = scan_media_folder_paths(&root, "audio", 300).unwrap();
+        assert_eq!(audio.paths.len(), 1);
+        assert!(audio.paths[0].ends_with("music.mp3"));
+
+        let limited = scan_media_folder_paths(&root, "video", 2).unwrap();
+        assert_eq!(limited.paths.len(), 2);
+        assert!(limited.truncated);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

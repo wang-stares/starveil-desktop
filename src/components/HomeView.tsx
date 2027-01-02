@@ -176,6 +176,7 @@ export function HomeView() {
   const [importProgress, setImportProgress] = useState<{ done: number; total: number } | null>(null);
   const [previewOpen, setPreviewOpen] = useState(false);
   const [inspecting, setInspecting] = useState(false);
+  const [scanningFolder, setScanningFolder] = useState(false);
   const [importCandidates, setImportCandidates] = useState<ImportVideoCandidate[]>([]);
   const [renaming, setRenaming] = useState<Project | null>(null);
   const [renameDraft, setRenameDraft] = useState("");
@@ -209,15 +210,7 @@ export function HomeView() {
     setImportCandidates([]);
   };
 
-  const onImport = async () => {
-    if (importing || inspecting) return;
-    let paths: string[] = [];
-    try {
-      paths = await api.pickVideoFiles();
-    } catch (err) {
-      toast(`打开文件选择失败：${String(err)}`, "warn");
-      return;
-    }
+  const previewImportPaths = async (paths: string[]) => {
     if (!paths.length) return;
     setImportCandidates([]);
     setPreviewOpen(true);
@@ -232,6 +225,48 @@ export function HomeView() {
       setInspecting(false);
     }
   };
+
+  const onImport = async () => {
+    if (importing || inspecting || scanningFolder) return;
+    let paths: string[] = [];
+    try {
+      paths = await api.pickVideoFiles();
+    } catch (err) {
+      toast(`打开文件选择失败：${String(err)}`, "warn");
+      return;
+    }
+    await previewImportPaths(paths);
+  };
+
+  const onImportFolder = async () => {
+    if (importing || inspecting || scanningFolder) return;
+    let folder: string | null = null;
+    try {
+      folder = await api.pickMediaFolder("选择要导入的视频文件夹");
+    } catch (err) {
+      toast(`打开文件夹选择失败：${String(err)}`, "warn");
+      return;
+    }
+    if (!folder) return;
+    setScanningFolder(true);
+    try {
+      const found = await api.scanMediaFolder(folder, "video");
+      if (!found.paths.length) {
+        toast("这个文件夹里没有找到可导入的视频（支持 MP4 / MOV / MKV / WebM / M4V / AVI）", "info");
+        return;
+      }
+      if (found.truncated) {
+        toast(`文件夹里视频较多，本次先加载前 ${found.paths.length} 个`, "info");
+      }
+      await previewImportPaths(found.paths);
+    } catch (err) {
+      toast(`读取文件夹失败：${String(err)}`, "warn");
+    } finally {
+      setScanningFolder(false);
+    }
+  };
+
+  const importBusy = importing || inspecting || scanningFolder;
 
   const confirmImport = async (paths: string[]) => {
     if (!paths.length) return;
@@ -360,7 +395,7 @@ export function HomeView() {
                 type="button"
                 className="btn btn-primary home-action"
                 onClick={() => void onImport()}
-                disabled={importing || inspecting}
+                disabled={importBusy}
                 title="支持一次选择多个视频，按选择顺序接入同一时间线"
               >
                 <Upload size={16} />
@@ -369,6 +404,16 @@ export function HomeView() {
                     ? `正在导入 ${Math.min(importProgress.done + 1, importProgress.total)}/${importProgress.total}…`
                     : "正在导入…"
                   : "导入视频 · 可多选"}
+              </button>
+              <button
+                type="button"
+                className="btn btn-ghost home-action"
+                onClick={() => void onImportFolder()}
+                disabled={importBusy}
+                title="选择整个文件夹，自动递归查找子文件夹里的视频，并按文件名自然顺序（第 2 集排在第 10 集前）接入同一条时间线"
+              >
+                <FolderOpen size={16} />
+                {scanningFolder ? "正在读取文件夹…" : "导入文件夹"}
               </button>
               <button type="button" className="btn btn-ghost home-action" onClick={goRecord}>
                 <Video size={16} />
@@ -454,7 +499,7 @@ export function HomeView() {
                   </span>
                   <div>
                     <h3>还没有项目</h3>
-                    <p>导入已有视频，或者录一段屏幕开始剪辑。</p>
+                    <p>导入已有视频或整个文件夹，或者录一段屏幕开始剪辑。</p>
                   </div>
                 </div>
                 <div className="home-start-grid">
@@ -462,14 +507,14 @@ export function HomeView() {
                     type="button"
                     className="home-start-card is-primary"
                     onClick={() => void onImport()}
-                    disabled={importing || inspecting}
+                    disabled={importBusy}
                   >
                     <span className="home-start-icon">
                       <Upload size={20} />
                     </span>
                     <div className="home-start-copy">
                       <strong>{importing ? "正在导入…" : "导入已有视频"}</strong>
-                      <span>支持一次多选 MP4 / MOV / MKV / WebM 等格式，新视频会按顺序接在同一条时间线上。</span>
+                      <span>支持一次多选 MP4 / MOV / MKV / WebM 等格式，也可以直接导入整个文件夹，按顺序接在同一条时间线上。</span>
                     </div>
                     <span className="home-start-go">
                       选择视频 <ArrowRight size={14} />
@@ -486,6 +531,17 @@ export function HomeView() {
                     <span className="home-start-go">
                       开始录制 <ArrowRight size={14} />
                     </span>
+                  </button>
+                </div>
+                <div className="home-start-folder">
+                  <button
+                    type="button"
+                    className="btn btn-ghost btn-sm"
+                    onClick={() => void onImportFolder()}
+                    disabled={importBusy}
+                  >
+                    <FolderOpen size={14} />
+                    {scanningFolder ? "正在读取文件夹…" : "直接导入文件夹"}
                   </button>
                 </div>
                 <div className="home-steps">
@@ -530,7 +586,7 @@ export function HomeView() {
                   type="button"
                   className="project-new"
                   onClick={() => void onImport()}
-                  disabled={importing || inspecting}
+                  disabled={importBusy}
                   title="支持一次选择多个视频，按选择顺序接入同一时间线"
                 >
                   <span className="project-new-icon">

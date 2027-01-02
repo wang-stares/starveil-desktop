@@ -127,13 +127,28 @@ export function LibraryBrowser({
     }
   };
 
-  const addOne = async (srcPath: string): Promise<LibraryItem | null> => {
+  const addOne = async (srcPath: string, quiet = false): Promise<LibraryItem | null> => {
     try {
       return await api.addLibraryItem(kind, srcPath);
     } catch (err) {
-      toast(`加入素材库失败：${String(err)}`, "warn");
+      if (!quiet) toast(`加入素材库失败：${String(err)}`, "warn");
       return null;
     }
+  };
+
+  const addPathsToLibrary = async (paths: string[], quietFailures = false) => {
+    let added = 0;
+    for (const p of paths) {
+      if (await addOne(p, quietFailures)) added += 1;
+    }
+    if (added > 0) {
+      await refresh();
+      if (scan) {
+        const libPaths = new Set((await api.listLibrary(kind)).map((i) => i.sourcePath));
+        setScan((prev) => prev?.map((c) => ({ ...c, inLibrary: libPaths.has(c.path) })) ?? prev);
+      }
+    }
+    return added;
   };
 
   const onImport = async () => {
@@ -141,18 +156,42 @@ export function LibraryBrowser({
     try {
       const paths = await api.pickMediaFiles(kind);
       if (!paths.length) return;
-      let added = 0;
-      for (const p of paths) {
-        if (await addOne(p)) added += 1;
-      }
-      await refresh();
-      if (scan) {
-        const libPaths = new Set((await api.listLibrary(kind)).map((i) => i.sourcePath));
-        setScan((prev) => prev?.map((c) => ({ ...c, inLibrary: libPaths.has(c.path) })) ?? prev);
-      }
+      const added = await addPathsToLibrary(paths);
       if (added) toast(`已加入素材库 ${added} 个${kind === "audio" ? "音乐" : "视频"}`, "ok");
     } catch (err) {
       toast(`导入失败：${String(err)}`, "warn");
+    } finally {
+      setImporting(false);
+    }
+  };
+
+  const onImportFolder = async () => {
+    if (importing) return;
+    setImporting(true);
+    try {
+      const folder = await api.pickMediaFolder(kind === "audio" ? "选择要导入的音乐文件夹" : "选择要导入的视频文件夹");
+      if (!folder) return;
+      const found = await api.scanMediaFolder(folder, kind);
+      if (!found.paths.length) {
+        toast(
+          kind === "audio"
+            ? "这个文件夹里没有找到可导入的音乐（支持 MP3 / WAV / M4A / AAC / FLAC / OGG 等）"
+            : "这个文件夹里没有找到可导入的视频（支持 MP4 / MOV / MKV / WebM / M4V / AVI）",
+          "info",
+        );
+        return;
+      }
+      const added = await addPathsToLibrary(found.paths, true);
+      const label = kind === "audio" ? "音乐" : "视频";
+      const failed = found.paths.length - added;
+      const prefix = found.truncated ? `文件夹里文件较多，已读取前 ${found.paths.length} 个；` : "";
+      if (added > 0) {
+        toast(`${prefix}已加入素材库 ${added} 个${label}${failed > 0 ? `，${failed} 个失败` : ""}`, failed > 0 ? "warn" : "ok");
+      } else {
+        toast(`${prefix}这 ${found.paths.length} 个${label}都没能加入素材库，可能文件已损坏或无法读取`, "warn");
+      }
+    } catch (err) {
+      toast(`导入文件夹失败：${String(err)}`, "warn");
     } finally {
       setImporting(false);
     }
@@ -293,11 +332,15 @@ export function LibraryBrowser({
           <Upload size={14} />
           {importing ? "导入中…" : kind === "audio" ? "导入本地音乐" : "导入本地视频"}
         </button>
+        <button type="button" className="btn btn-ghost btn-sm" onClick={() => void onImportFolder()} disabled={importing}>
+          <FolderOpen size={14} />
+          {importing ? "处理中…" : "导入文件夹"}
+        </button>
       </div>
       <p className="lib-hint">
         {kind === "audio"
-          ? "扫描会检查系统音乐、下载、桌面等常用目录；也可以手动选择任意本地音频（mp3 / wav / flac / m4a / aac / ogg）。"
-          : "扫描会检查系统视频、下载、桌面等常用目录；也可以手动选择任意本地视频（mp4 / mov / mkv / webm）。"}
+          ? "扫描会检查系统音乐、下载、桌面等常用目录；也可以手动选择本地音频或直接导入整个文件夹（mp3 / wav / flac / m4a / aac / ogg）。"
+          : "扫描会检查系统视频、下载、桌面等常用目录；也可以手动选择本地视频或直接导入整个文件夹（mp4 / mov / mkv / webm）。"}
       </p>
 
       {scan && (

@@ -78,6 +78,7 @@ pub fn run() {
             commands::import_background_image,
             library::list_library,
             library::scan_local_media,
+            library::scan_media_folder,
             library::add_library_item,
             library::remove_library_item,
             library::create_project_from_library,

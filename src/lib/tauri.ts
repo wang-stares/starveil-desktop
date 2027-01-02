@@ -7,6 +7,7 @@ import type {
   ExportOptions,
   ExportResult,
   FfmpegStatus,
+  FolderScanResult,
   ImportVideoCandidate,
   LibraryItem,
   LibraryKind,
@@ -451,6 +452,20 @@ export const api = {
     });
     if (Array.isArray(res)) return res;
     return typeof res === "string" ? [res] : [];
+  },
+
+  async pickMediaFolder(title = "选择文件夹"): Promise<string | null> {
+    if (!IS_TAURI) return "C:/Users/你/Videos/示例文件夹";
+    const { open } = await import("@tauri-apps/plugin-dialog");
+    const res = await open({ directory: true, multiple: false, title });
+    return typeof res === "string" ? res : null;
+  },
+
+  async scanMediaFolder(folder: string, kind: LibraryKind): Promise<FolderScanResult> {
+    if (!IS_TAURI) {
+      return { paths: BROWSER_SCAN[kind].map((c) => c.path), truncated: false };
+    }
+    return invoke<FolderScanResult>("scan_media_folder", { folder, kind });
   },
 
   async listLibrary(kind?: LibraryKind): Promise<LibraryItem[]> {

@@ -223,6 +223,11 @@ export interface ScanCandidate {
   inLibrary: boolean;
 }
 
+export interface FolderScanResult {
+  paths: string[];
+  truncated: boolean;
+}
+
 export interface ScenePreset {
   id: string;
   name: string;

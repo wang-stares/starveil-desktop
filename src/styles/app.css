@@ -7121,6 +7121,15 @@ body {
 .home-start-card.is-primary .home-start-go {
   color: #1f56e0;
 }
+.home-start-folder {
+  display: flex;
+  justify-content: center;
+  margin-top: 12px;
+}
+.home-start-folder .btn {
+  border-radius: 999px;
+  background: #ffffff;
+}
 .home-steps {
   display: flex;
   align-items: center;
