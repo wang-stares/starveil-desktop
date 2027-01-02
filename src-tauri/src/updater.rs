@@ -2004,8 +2004,8 @@ mod tests {
     #[test]
     fn extracts_declared_cdn_mirror_from_release_body() {
         let body = SAMPLE.replace(
-            "## 新功能\n- 自动更新与多源测速下载",
-            "更新说明\n\n<!-- starveil-mirror: https://aka.doubaocdn.com/s/AbCd_123-x -->",
+            r"## 新功能\n- 自动更新与多源测速下载",
+            r"更新说明\n\n<!-- starveil-mirror: https://aka.doubaocdn.com/s/AbCd_123-x -->",
         );
         let info = parse_release_json(body.as_bytes(), "0.3.2").unwrap();
         let cdn: Vec<_> = info.sources.iter().filter(|s| s.id == "starveil-cdn").collect();
@@ -2016,8 +2016,8 @@ mod tests {
         assert!(info.sources.iter().all(|s| is_allowed_source_url(&s.url)));
 
         let bad = SAMPLE.replace(
-            "## 新功能\n- 自动更新与多源测速下载",
-            "更新说明\n\n<!-- starveil-mirror: https://evil.example.com/s/token -->",
+            r"## 新功能\n- 自动更新与多源测速下载",
+            r"更新说明\n\n<!-- starveil-mirror: https://evil.example.com/s/token -->",
         );
         let info = parse_release_json(bad.as_bytes(), "0.3.2").unwrap();
         assert!(info.sources.iter().all(|s| s.id != "starveil-cdn"));
