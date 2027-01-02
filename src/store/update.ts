@@ -105,6 +105,15 @@ export const useUpdate = create<UpdateStore>((set, get) => ({
       set({ progress: p, phase: nextPhase });
     });
 
+    // 断网导致下载中断时，系统网络一恢复就立即续传，不再等完剩余的退避计时。
+    window.addEventListener("online", () => {
+      const st = get();
+      if (st.phase !== "error" || !st.info?.available || !st.info.asset || cancelRequested) return;
+      clearRetryTimer();
+      downloadRetries = 0;
+      void st.startDownload(true);
+    });
+
     if (api.mode === "tauri" && get().autoCheck) {
       window.setTimeout(() => {
         if (!get().dialogOpen) void get().checkForUpdates({ manual: false });

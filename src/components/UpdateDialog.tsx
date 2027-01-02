@@ -16,12 +16,13 @@ import {
   formatReleaseDate,
   formatSpeed,
   progressPercent,
+  updateBrowserFallbackUrl,
+  updateCdnSourceUrl,
+  DEFAULT_RELEASES_URL,
 } from "../lib/update";
 import { useUpdate } from "../store/update";
 import { BrandMark } from "./Logo";
 import { Modal, ModalHeader, Toggle } from "./ui";
-
-const RELEASES_URL = "https://github.com/wang-stares/starveil-desktop/releases";
 
 export function UpdateDialog() {
   const dialogOpen = useUpdate((s) => s.dialogOpen);
@@ -77,8 +78,12 @@ export function UpdateDialog() {
     }
   };
 
+  const cdnUrl = updateCdnSourceUrl(info);
   const openReleasePage = () => {
-    void api.openExternal(info?.releaseUrl || RELEASES_URL);
+    void api.openExternal(info?.releaseUrl || DEFAULT_RELEASES_URL);
+  };
+  const openBrowserDownload = () => {
+    void api.openExternal(updateBrowserFallbackUrl(info));
   };
 
   return (
@@ -123,7 +128,9 @@ export function UpdateDialog() {
               </>
             )}
             {phase === "error" && !available && "检查更新没有完成，请检查网络后重试。"}
-            {phase === "error" && available && "更新暂时中断：已保留进度并会自动重试，也可以点击下方按钮立即继续，或用浏览器打开发布页。"}
+            {phase === "error" &&
+              available &&
+              `更新暂时中断：已保留进度并会自动重试，网络恢复后会立即续传；也可以点击下方按钮立即重试，或用浏览器${cdnUrl ? "从 CDN 镜像直接下载" : "打开发布页"}。`}
             {phase === "available" && latest && (
               <>
                 发现新版本 <strong>v{latest}</strong>
@@ -202,7 +209,7 @@ export function UpdateDialog() {
         {available && phase === "available" && !hasPartial && (
           <div className="update-source-hint">
             <Download size={15} />
-            <span>官方直连、多条加速线路与 CDN 镜像会自动切换；断网后保留进度并自动重试，完成后校验 SHA-256 与安装包格式。</span>
+            <span>内置 10 条线路（官方直连 + 9 条加速线路）与星幕 CDN 镜像会自动切换；断网后保留进度，网络恢复立即续传，完成后校验 SHA-256 与安装包格式。</span>
           </div>
         )}
       </div>
@@ -242,8 +249,13 @@ export function UpdateDialog() {
                 <button type="button" className="btn btn-primary btn-lg" onClick={() => void startDownload(false)}>
                   <Download size={16} /> {hasPartial || error ? (downloaded > 0 ? "继续下载" : "重试下载") : "立即下载"}
                 </button>
-                <button type="button" className="btn btn-ghost btn-lg" onClick={openReleasePage}>
-                  <ExternalLink size={15} /> 用浏览器打开发布页
+                <button
+                  type="button"
+                  className="btn btn-ghost btn-lg"
+                  onClick={openBrowserDownload}
+                  title={cdnUrl ? "用系统浏览器直接打开 CDN 镜像下载安装包" : "用系统浏览器打开发布页"}
+                >
+                  <ExternalLink size={15} /> {cdnUrl ? "浏览器从 CDN 下载" : "用浏览器打开发布页"}
                 </button>
               </div>
               <button type="button" className="btn btn-ghost update-main-btn" onClick={() => void checkForUpdates({ manual: true })}>

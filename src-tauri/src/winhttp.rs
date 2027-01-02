@@ -11,8 +11,8 @@ use windows::core::PCWSTR;
 use windows::Win32::Networking::WinHttp::{
     WinHttpCloseHandle, WinHttpConnect, WinHttpOpen, WinHttpOpenRequest, WinHttpQueryDataAvailable,
     WinHttpQueryHeaders, WinHttpReadData, WinHttpReceiveResponse, WinHttpSendRequest, WinHttpSetOption,
-    WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_FLAG_REFRESH,
-    WINHTTP_FLAG_SECURE, WINHTTP_OPEN_REQUEST_FLAGS, WINHTTP_OPTION_CONNECT_TIMEOUT, WINHTTP_OPTION_RECEIVE_TIMEOUT,
+    WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_ACCESS_TYPE_NO_PROXY,
+    WINHTTP_FLAG_REFRESH, WINHTTP_FLAG_SECURE, WINHTTP_OPEN_REQUEST_FLAGS, WINHTTP_OPTION_CONNECT_TIMEOUT, WINHTTP_OPTION_RECEIVE_TIMEOUT,
     WINHTTP_OPTION_REDIRECT_POLICY, WINHTTP_OPTION_SEND_TIMEOUT, WINHTTP_QUERY_CONTENT_LENGTH,
     WINHTTP_QUERY_CONTENT_RANGE, WINHTTP_QUERY_CONTENT_TYPE, WINHTTP_QUERY_FLAG_NUMBER,
     WINHTTP_QUERY_LOCATION, WINHTTP_QUERY_STATUS_CODE,
@@ -174,6 +174,7 @@ fn request_once(
     extra_headers: &[(&str, &str)],
     connect_timeout_ms: u32,
     receive_timeout_ms: u32,
+    use_system_proxy: bool,
 ) -> Result<Response, String> {
     let host = url.host_str().ok_or_else(|| "下载地址缺少主机名".to_string())?;
     let secure = url.scheme() == "https";
@@ -188,16 +189,15 @@ fn request_once(
     }
 
     let agent = wide(&format!("StarVeil-Updater/{}", env!("CARGO_PKG_VERSION")));
-    let mut session = unsafe {
-        WinHttpOpen(
-            PCWSTR(agent.as_ptr()),
-            WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
-            PCWSTR::null(),
-            PCWSTR::null(),
-            0,
-        )
+    let access_type = if use_system_proxy {
+        WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY
+    } else {
+        WINHTTP_ACCESS_TYPE_NO_PROXY
     };
-    if session.is_null() {
+    let mut session = unsafe {
+        WinHttpOpen(PCWSTR(agent.as_ptr()), access_type, PCWSTR::null(), PCWSTR::null(), 0)
+    };
+    if session.is_null() && use_system_proxy {
         session = unsafe {
             WinHttpOpen(
                 PCWSTR(agent.as_ptr()),
@@ -292,19 +292,20 @@ fn request_once(
     Ok(Response { handles, status, final_url: url.to_string() })
 }
 
-/// 发起 GET 请求并跟随最多 6 次重定向，返回已收到响应头的响应对象。
-pub fn get(
+fn get_with_mode(
     url_str: &str,
     headers: &[(&str, &str)],
     connect_timeout_ms: u32,
     receive_timeout_ms: u32,
+    use_system_proxy: bool,
 ) -> Result<Response, String> {
     let mut current = Url::parse(url_str).map_err(|e| format!("下载地址无效：{e}"))?;
     if !matches!(current.scheme(), "http" | "https") {
         return Err("仅支持 HTTP/HTTPS 下载地址".into());
     }
     for _ in 0..=6 {
-        let resp = request_once(&current, headers, connect_timeout_ms, receive_timeout_ms)?;
+        let resp =
+            request_once(&current, headers, connect_timeout_ms, receive_timeout_ms, use_system_proxy)?;
         let status = resp.status();
         if matches!(status, 301 | 302 | 303 | 307 | 308) {
             if let Some(location) = resp.header(WINHTTP_QUERY_LOCATION) {
@@ -324,4 +325,23 @@ pub fn get(
         return Ok(resp);
     }
     Err("下载源重定向次数过多".into())
+}
+
+/// 发起 GET 请求并跟随最多 6 次重定向，返回已收到响应头的响应对象。
+/// 先走系统代理 / 自动配置；若连接层失败（例如系统代理失效或 PAC 异常），
+/// 再用较短超时绕过系统代理直连重试一次，避免一条坏代理拖死所有下载线路。
+pub fn get(
+    url_str: &str,
+    headers: &[(&str, &str)],
+    connect_timeout_ms: u32,
+    receive_timeout_ms: u32,
+) -> Result<Response, String> {
+    match get_with_mode(url_str, headers, connect_timeout_ms, receive_timeout_ms, true) {
+        Ok(resp) => Ok(resp),
+        Err(first_err) => {
+            let direct_connect = connect_timeout_ms.min(2_500);
+            let direct_receive = receive_timeout_ms.min(4_000);
+            get_with_mode(url_str, headers, direct_connect, direct_receive, false).map_err(|_| first_err)
+        }
+    }
 }

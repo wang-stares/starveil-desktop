@@ -27,7 +27,7 @@ const RELEASES_ATOM_URL: &str = "https://github.com/wang-stares/starveil-desktop
 const API_FALLBACK_PREFIXES: &[&str] = &[
     "https://gh-proxy.com/",
     "https://gh-proxy.org/",
-    "https://tvv.tw/",
+    "https://cfgh.ikgy.top/",
 ];
 const CDN_MIRROR_PREFIX: &str = "https://aka.doubaocdn.com/s/";
 /// 开发阶段版本号硬上限：只允许 0.x，1.0.0 及以上既不会被更新器选择，也不允许发布。
@@ -35,7 +35,7 @@ pub const DEV_VERSION_MAJOR_EXCLUSIVE: u64 = 1;
 const RELEASE_DOWNLOAD_PREFIX: &str = "https://github.com/wang-stares/starveil-desktop/releases/download/";
 /// 每个分块 2 MiB：既能让单连接不必从头传完，也方便失败时按块续传。
 const CHUNK_BYTES: u64 = 2 * 1024 * 1024;
-const MAX_SOURCES: usize = 12;
+const MAX_SOURCES: usize = 20;
 const CONNECT_TIMEOUT_MS: u32 = 5_000;
 const READ_TIMEOUT_MS: u32 = 8_000;
 /// 更新检查有多个候选线路并发探测，单条线路没必要等太久，避免拖慢设置页显示结果。
@@ -62,10 +62,13 @@ const MIRRORS: &[(&str, &str, &str)] = &[
     ("github-direct", "GitHub 官方直连", ""),
     ("gh-proxy-com", "gh-proxy.com 加速线路", "https://gh-proxy.com/"),
     ("gh-proxy-org", "gh-proxy.org 加速线路", "https://gh-proxy.org/"),
-    ("fastgit", "fastgit.cc 加速线路", "https://fastgit.cc/"),
     ("kdns", "kdns.fr 加速线路", "https://xsadwsd.kdns.fr/"),
     ("ednovas", "ednovas.xyz 加速线路", "https://github.ednovas.xyz/"),
-    ("tvv", "tvv.tw 加速线路", "https://tvv.tw/"),
+    ("geekertao", "geekertao.top 加速线路", "https://gh.geekertao.top/"),
+    ("acmsz", "acmsz.top 加速线路", "https://gh.acmsz.top/"),
+    ("ghm-078465", "078465.xyz 加速线路", "https://ghm.078465.xyz/"),
+    ("cfgh-ikgy", "cfgh.ikgy.top 加速线路", "https://cfgh.ikgy.top/"),
+    ("akaere", "akaere.online 加速线路", "https://cdn.akaere.online/"),
 ];
 
 fn append_cache_buster(url: &str, nonce: u128) -> String {
@@ -405,11 +408,13 @@ fn extract_declared_mirrors(notes: &str) -> Vec<UpdateSource> {
         let Some(end) = after.find("-->") else { break };
         let url = after[..end].trim();
         if is_allowed_cdn_mirror(url) && !out.iter().any(|s| s.url == url) {
-            out.push(UpdateSource {
-                id: "starveil-cdn".into(),
-                label: "星幕 CDN 加速线路".into(),
-                url: url.to_string(),
-            });
+            let (id, label) = if out.is_empty() {
+                ("starveil-cdn".to_string(), "星幕 CDN 加速线路".to_string())
+            } else {
+                let seq = out.len() + 1;
+                (format!("starveil-cdn-{seq}"), format!("星幕 CDN 加速线路 {seq}"))
+            };
+            out.push(UpdateSource { id, label, url: url.to_string() });
         }
         rest = &after[end + 3..];
     }
@@ -1376,7 +1381,8 @@ fn probe_source_speed(source: &UpdateSource, cancel: &AtomicBool) -> Option<u64>
         return None;
     }
     let status = resp.status();
-    if status != 200 && status != 206 {
+    // 并行下载依赖 Range 分块；不接受 206 的线路仍会排在最后，必要时由单连接兜底路径尝试。
+    if status != 206 {
         return None;
     }
     let started = Instant::now();
@@ -1795,10 +1801,13 @@ fn download_chunk(
     }
 
     let status = resp.status();
+    let mut full_stream = false;
     let (mut file, total_hint) = if status == 200 {
         if start > 0 {
             return Err("线路不支持断点续传".into());
         }
+        // 有些线路不支持 Range，但对第一个请求会直接返回完整文件；单连接兜底路径可以一次读完。
+        full_stream = true;
         let hint = if expected_total > 0 {
             expected_total
         } else {
@@ -1837,7 +1846,11 @@ fn download_chunk(
         return Err(format!("HTTP {status}"));
     };
 
-    let limit = (chunk_end - start + 1).min(CHUNK_BYTES);
+    let limit = if full_stream {
+        if total_hint > 0 { total_hint } else { u64::MAX / 4 }
+    } else {
+        (chunk_end - start + 1).min(CHUNK_BYTES)
+    };
     let display_total = expected_total.max(total_hint);
     let start_time = Instant::now();
     let mut last_emit = Instant::now();
@@ -1899,6 +1912,15 @@ fn download_chunk(
     );
 
     let known_total = if expected_total > 0 { expected_total.max(total_hint) } else { total_hint };
+    if full_stream {
+        let completed = start + written;
+        if known_total > 0 && completed < known_total {
+            return Err("连接提前断开".into());
+        }
+        let final_total = if known_total > 0 { known_total } else { completed };
+        emit_progress(app, "downloading", Some(&source.id), &source.label, final_total, final_total, speed);
+        return Ok(final_total);
+    }
     if written < limit && (known_total == 0 || start + written < known_total) {
         return Err("连接提前断开".into());
     }
@@ -1995,7 +2017,8 @@ mod tests {
         assert!(info.sources.iter().all(|s| !s.url.contains("ghproxy.cfd")));
         assert!(info.sources.iter().all(|s| s.label != "ghproxy.cfd 镜像"));
         assert!(info.sources.iter().all(|s| !s.url.contains("ghproxy.net")));
-        assert!(info.sources.iter().any(|s| s.url.starts_with("https://fastgit.cc/")));
+        assert!(info.sources.iter().all(|s| !s.url.contains("fastgit.cc")));
+        assert!(info.sources.iter().any(|s| s.url.starts_with("https://gh.geekertao.top/")));
 
         let same = parse_release_json(SAMPLE.as_bytes(), "0.4.0").unwrap();
         assert!(!same.available);
@@ -2024,6 +2047,24 @@ mod tests {
     }
 
     #[test]
+    fn extracts_multiple_declared_cdn_mirrors() {
+        let body = SAMPLE.replace(
+            r"## 新功能\n- 自动更新与多源测速下载",
+            r"更新说明\n\n<!-- starveil-mirror: https://aka.doubaocdn.com/s/first-link -->\n<!-- starveil-mirror: https://aka.doubaocdn.com/s/second-link -->\n<!-- starveil-mirror: https://aka.doubaocdn.com/s/first-link -->",
+        );
+        let info = parse_release_json(body.as_bytes(), "0.3.2").unwrap();
+        let cdn: Vec<_> = info.sources.iter().filter(|s| s.id.starts_with("starveil-cdn")).collect();
+        assert_eq!(cdn.len(), 2);
+        assert_eq!(cdn[0].id, "starveil-cdn");
+        assert_eq!(cdn[1].id, "starveil-cdn-2");
+        assert_eq!(cdn[0].url, "https://aka.doubaocdn.com/s/first-link");
+        assert_eq!(cdn[1].url, "https://aka.doubaocdn.com/s/second-link");
+        assert!(cdn[1].label.contains("2"));
+        assert!(info.sources.iter().all(|s| is_allowed_source_url(&s.url)));
+        assert!(info.sources.len() <= MAX_SOURCES);
+    }
+
+    #[test]
     fn rejects_api_error_payload() {
         let body = br#"{"message":"API rate limit exceeded for 1.2.3.4"}"#;
         let err = parse_release_json(body, "0.3.2").unwrap_err();
@@ -2038,9 +2079,21 @@ mod tests {
         assert!(is_allowed_source_url(
             "https://gh-proxy.com/https://github.com/wang-stares/starveil-desktop/releases/download/v0.4.0/StarVeil_0.4.0_x64-setup.exe"
         ));
-        assert!(is_allowed_source_url(
+        assert!(!is_allowed_source_url(
             "https://fastgit.cc/https://github.com/wang-stares/starveil-desktop/releases/download/v0.4.0/StarVeil_0.4.0_x64-setup.exe"
         ));
+        for prefix in [
+            "https://gh.geekertao.top/",
+            "https://gh.acmsz.top/",
+            "https://ghm.078465.xyz/",
+            "https://cfgh.ikgy.top/",
+            "https://cdn.akaere.online/",
+        ] {
+            let url = format!(
+                "{prefix}https://github.com/wang-stares/starveil-desktop/releases/download/v0.4.0/StarVeil_0.4.0_x64-setup.exe"
+            );
+            assert!(is_allowed_source_url(&url), "should allow {url}");
+        }
         assert!(is_allowed_source_url("https://aka.doubaocdn.com/s/AbCd_123-x"));
         assert!(!is_allowed_source_url("https://aka.doubaocdn.com/s/../evil"));
         assert!(!is_allowed_source_url("https://aka.doubaocdn.com/other/abc"));
@@ -2051,7 +2104,7 @@ mod tests {
         assert!(!is_allowed_source_url("https://evil.example.com/file.exe"));
         assert!(!is_allowed_source_url("http://github.com/wang-stares/starveil-desktop/releases/download/x.exe"));
         assert!(!is_allowed_source_url(
-            "https://fastgit.cc/https://github.com/other/repo/releases/download/v1/a.exe"
+            "https://gh.geekertao.top/https://github.com/other/repo/releases/download/v1/a.exe"
         ));
         assert!(is_safe_asset_name("StarVeil_0.4.0_x64-setup.exe"));
         assert!(!is_safe_asset_name("../evil.exe"));
@@ -2075,7 +2128,7 @@ mod tests {
         assert!(urls[0].starts_with("https://api.github.com/"));
         assert!(urls[1].starts_with("https://gh-proxy.com/https://api.github.com/"));
         assert!(urls[2].starts_with("https://gh-proxy.org/https://api.github.com/"));
-        assert!(urls[3].starts_with("https://tvv.tw/https://api.github.com/"));
+        assert!(urls[3].starts_with("https://cfgh.ikgy.top/https://api.github.com/"));
 
         let list = release_list_api_urls(12345);
         assert_eq!(list.len(), API_FALLBACK_PREFIXES.len() + 1);

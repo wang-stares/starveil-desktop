@@ -7,6 +7,9 @@ import {
   progressPercent,
   updateRetryDelay,
   MAX_UPDATE_AUTO_RETRIES,
+  updateBrowserFallbackUrl,
+  updateCdnSourceUrl,
+  DEFAULT_RELEASES_URL,
 } from "../update";
 
 describe("update helpers", () => {
@@ -42,6 +45,23 @@ describe("update helpers", () => {
     expect(updateRetryDelay(4)).toBe(24_000);
     expect(updateRetryDelay(5)).toBe(30_000);
     expect(updateRetryDelay(20)).toBe(30_000);
+  });
+
+
+  it("prefers the CDN mirror for the browser fallback", () => {
+    const sources = [
+      { id: "github-direct", label: "GitHub 官方直连", url: "https://github.com/a/b.exe" },
+      { id: "starveil-cdn", label: "星幕 CDN 加速线路", url: "https://aka.doubaocdn.com/s/abc123" },
+    ];
+    expect(updateCdnSourceUrl({ sources })).toBe("https://aka.doubaocdn.com/s/abc123");
+    expect(updateBrowserFallbackUrl({ releaseUrl: "https://github.com/releases", sources })).toBe(
+      "https://aka.doubaocdn.com/s/abc123",
+    );
+    expect(updateBrowserFallbackUrl({ releaseUrl: "https://github.com/releases", sources: [] })).toBe(
+      "https://github.com/releases",
+    );
+    expect(updateBrowserFallbackUrl(null)).toBe(DEFAULT_RELEASES_URL);
+    expect(updateCdnSourceUrl({ sources: [{ id: "x", label: "x", url: "https://evil.example.com/x.exe" }] })).toBeNull();
   });
 
   it("formats release dates", () => {
