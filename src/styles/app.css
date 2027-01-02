@@ -8618,12 +8618,15 @@ html.island-preview body {
 .settings-release-row {
   display: flex;
   align-items: center;
-  gap: 10px;
-  margin-top: 10px;
-  padding-top: 10px;
+  flex-wrap: wrap;
+  gap: 8px 10px;
+  padding: 12px 16px 14px;
   border-top: 1px solid var(--line-soft);
 }
 .settings-release-hint {
+  flex: 1 1 160px;
+  min-width: 0;
   font-size: 11px;
+  line-height: 1.4;
   color: var(--muted);
 }
