@@ -7,6 +7,8 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering as AtomicOrdering};
 use std::sync::{Arc, Mutex};
+#[cfg(windows)]
+use std::sync::mpsc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -20,8 +22,6 @@ const REPO: &str = "wang-stares/starveil-desktop";
 const LATEST_API_URL: &str = "https://api.github.com/repos/wang-stares/starveil-desktop/releases/latest";
 const RELEASES_LIST_URL: &str = "https://api.github.com/repos/wang-stares/starveil-desktop/releases?per_page=30";
 const RELEASE_TAG_API_PREFIX: &str = "https://api.github.com/repos/wang-stares/starveil-desktop/releases/tags/";
-const CHANGELOG_JSDELIVR_URL: &str = "https://cdn.jsdelivr.net/gh/wang-stares/starveil-desktop@main/CHANGELOG.md";
-const CHANGELOG_FASTLY_URL: &str = "https://fastly.jsdelivr.net/gh/wang-stares/starveil-desktop@main/CHANGELOG.md";
 const CHANGELOG_RAW_URL: &str = "https://raw.githubusercontent.com/wang-stares/starveil-desktop/main/CHANGELOG.md";
 const RELEASES_ATOM_URL: &str = "https://github.com/wang-stares/starveil-desktop/releases.atom";
 const API_FALLBACK_PREFIXES: &[&str] = &["https://gh-proxy.com/", "https://gh-proxy.org/"];
@@ -33,6 +33,11 @@ const CHUNK_BYTES: u64 = 2 * 1024 * 1024;
 const MAX_SOURCES: usize = 8;
 const CONNECT_TIMEOUT_MS: u32 = 5_000;
 const READ_TIMEOUT_MS: u32 = 8_000;
+/// 更新检查有多个候选线路并发探测，单条线路没必要等太久，避免拖慢设置页显示结果。
+#[cfg(windows)]
+const CHECK_CONNECT_TIMEOUT_MS: u32 = 2_500;
+#[cfg(windows)]
+const CHECK_READ_TIMEOUT_MS: u32 = 4_000;
 const SLOW_WINDOW_MS: u64 = 6_000;
 const SLOW_MIN_BYTES: u64 = 128 * 1024;
 const MAX_FAILURES_PER_SOURCE: u32 = 2;
@@ -83,14 +88,10 @@ pub fn release_list_api_urls(nonce: u128) -> Vec<String> {
     urls
 }
 
-/// CHANGELOG 的候选地址（jsDelivr 双节点 + raw GitHub 直连 / 加速线路）。
+/// CHANGELOG 的候选地址（raw GitHub 直连 + 加速线路；不用 @main CDN，避免缓存滞后数小时）。
 /// 它用来交叉验证接口是否返回了旧缓存：仓库里的 CHANGELOG 在每次发版时同步更新，体积只有几十 KB。
 pub fn changelog_urls(nonce: u128) -> Vec<String> {
-    let mut urls = vec![
-        append_cache_buster(CHANGELOG_JSDELIVR_URL, nonce),
-        append_cache_buster(CHANGELOG_FASTLY_URL, nonce),
-        append_cache_buster(CHANGELOG_RAW_URL, nonce),
-    ];
+    let mut urls = vec![append_cache_buster(CHANGELOG_RAW_URL, nonce)];
     for prefix in API_FALLBACK_PREFIXES {
         urls.push(append_cache_buster(&format!("{prefix}{CHANGELOG_RAW_URL}"), nonce));
     }
@@ -751,7 +752,7 @@ fn fetch_update_info(api_url: &str, current: &str, list: bool) -> Result<UpdateI
         ("Cache-Control", "no-cache"),
         ("Pragma", "no-cache"),
     ];
-    let resp = winhttp::get(api_url, &headers, CONNECT_TIMEOUT_MS, READ_TIMEOUT_MS)
+    let resp = winhttp::get(api_url, &headers, CHECK_CONNECT_TIMEOUT_MS, CHECK_READ_TIMEOUT_MS)
         .map_err(|e| e.to_string())?;
     if is_html_content_type(resp.content_type().as_deref()) {
         return Err("线路返回了网页而不是版本信息".into());
@@ -777,7 +778,7 @@ fn fetch_update_info(api_url: &str, current: &str, list: bool) -> Result<UpdateI
 #[cfg(windows)]
 fn fetch_signal_text(url: &str) -> Result<String, String> {
     let headers = [("Cache-Control", "no-cache"), ("Pragma", "no-cache")];
-    let resp = winhttp::get(url, &headers, CONNECT_TIMEOUT_MS, READ_TIMEOUT_MS)
+    let resp = winhttp::get(url, &headers, CHECK_CONNECT_TIMEOUT_MS, CHECK_READ_TIMEOUT_MS)
         .map_err(|e| e.to_string())?;
     if is_html_content_type(resp.content_type().as_deref()) {
         return Err("线路返回了网页而不是版本文本".into());
@@ -805,6 +806,103 @@ fn pick_latest_signal(current: Option<String>, candidate: String) -> Option<Stri
     }
 }
 
+/// 并发探测多条更新接口线路，在总时限内汇总结果并保留最高版本。
+/// 单条线路挂起不会阻塞其它线路，也不会让设置页一直停在“正在检查更新”。
+#[cfg(windows)]
+fn fetch_update_candidates_parallel(
+    requests: Vec<(String, bool)>,
+    current: &str,
+    overall_ms: u64,
+) -> (Option<UpdateInfo>, String) {
+    let total = requests.len();
+    if total == 0 {
+        return (None, "没有可用的更新接口".into());
+    }
+    let (tx, rx) = mpsc::channel::<Result<UpdateInfo, String>>();
+    for (url, list) in requests {
+        let tx = tx.clone();
+        let current = current.to_string();
+        std::thread::spawn(move || {
+            let _ = tx.send(fetch_update_info(&url, &current, list));
+        });
+    }
+    drop(tx);
+
+    let started = Instant::now();
+    let overall_deadline = started + Duration::from_millis(overall_ms);
+    let mut grace_deadline: Option<Instant> = None;
+    let mut best: Option<UpdateInfo> = None;
+    let mut last_error = String::from("检查更新超时，请检查网络后重试");
+    let mut received = 0usize;
+    while received < total {
+        // 拿到第一条成功响应后再给其它线路 1.2 秒的汇合时间，慢线路不再拖住整轮检查。
+        let deadline = match grace_deadline {
+            Some(grace) if grace < overall_deadline => grace,
+            _ => overall_deadline,
+        };
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        match rx.recv_timeout(remaining) {
+            Ok(Ok(info)) => {
+                best = Some(prefer_newer_info(best, info));
+                received += 1;
+                if grace_deadline.is_none() {
+                    grace_deadline = Some(Instant::now() + Duration::from_millis(1_200));
+                }
+            }
+            Ok(Err(err)) => {
+                last_error = err;
+                received += 1;
+            }
+            Err(_) => break,
+        }
+    }
+    (best, last_error)
+}
+
+/// 并发获取 CHANGELOG / Releases Atom 文本信号，在总时限内返回所有成功响应。
+#[cfg(windows)]
+fn fetch_signal_texts_parallel(urls: Vec<String>, overall_ms: u64) -> Vec<String> {
+    let (tx, rx) = mpsc::channel::<String>();
+    for url in urls {
+        let tx = tx.clone();
+        std::thread::spawn(move || {
+            if let Ok(text) = fetch_signal_text(&url) {
+                let _ = tx.send(text);
+            }
+        });
+    }
+    drop(tx);
+
+    let started = Instant::now();
+    let overall_deadline = started + Duration::from_millis(overall_ms);
+    let mut grace_deadline: Option<Instant> = None;
+    let mut texts = Vec::new();
+    loop {
+        // 收到第一份信号后再等 0.9 秒，让其它快速线路一起返回，但不被挂起的直连拖到总时限。
+        let deadline = match grace_deadline {
+            Some(grace) if grace < overall_deadline => grace,
+            _ => overall_deadline,
+        };
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        match rx.recv_timeout(remaining) {
+            Ok(text) => {
+                texts.push(text);
+                if grace_deadline.is_none() {
+                    grace_deadline = Some(Instant::now() + Duration::from_millis(900));
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    texts
+}
+
 fn check_update_blocking(app: &AppHandle) -> Result<UpdateInfo, String> {
     #[cfg(windows)]
     {
@@ -813,45 +911,32 @@ fn check_update_blocking(app: &AppHandle) -> Result<UpdateInfo, String> {
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_millis())
             .unwrap_or(0);
-        let mut last_error = String::from("未知错误");
-        let mut best: Option<UpdateInfo> = None;
 
-        // 先查 Releases 列表：列表比 releases/latest 更新更及时，并且能过滤掉误发布的 1.x / 预发布。
-        // 所有候选线路都查一遍再取最高版本：不能只信第一条成功响应，某条加速线路可能还缓存着旧版本。
-        for api_url in release_list_api_urls(nonce) {
-            match fetch_update_info(&api_url, current, true) {
-                Ok(info) => best = Some(prefer_newer_info(best, info)),
-                Err(err) => last_error = err,
-            }
-        }
-
-        // 再查 latest 接口交叉验证。即使列表已经找到“可用更新”，也继续查：
-        // 列表缓存可能只看到较旧的版本，latest 才认识刚发布的新版本。
-        for api_url in latest_api_urls(nonce) {
-            match fetch_update_info(&api_url, current, false) {
-                Ok(info) => best = Some(prefer_newer_info(best, info)),
-                Err(err) => last_error = err,
-            }
-        }
+        // 把 Releases 列表与 latest 两条接口的所有线路一起并发探测，汇总后取最高版本：
+        // 既不会只信第一条成功响应（某条加速线路可能还缓存着旧版本），也不会被慢线路拖住。
+        let mut requests: Vec<(String, bool)> = release_list_api_urls(nonce)
+            .into_iter()
+            .map(|url| (url, true))
+            .collect();
+        requests.extend(latest_api_urls(nonce).into_iter().map(|url| (url, false)));
+        let (mut best, mut last_error) = fetch_update_candidates_parallel(requests, current, 5_000);
 
         // 接口结果仍显示“已是最新”时，用两个独立于 GitHub API 的信号再核对一次：
-        // 仓库 CHANGELOG（jsDelivr / raw GitHub）与 Releases Atom 订阅。
+        // 仓库 CHANGELOG（raw GitHub / jsDelivr）与 Releases Atom 订阅。
         // 任一信号看到更高版本，就按该 tag 去查详情接口（新地址不会命中旧缓存），仍失败则按发布命名补齐安装包地址。
         let reported_available = best.as_ref().map(|i| i.available).unwrap_or(false);
         if !reported_available {
+            let mut signal_urls = changelog_urls(nonce);
+            signal_urls.extend(release_atom_urls(nonce));
             let mut signal: Option<String> = None;
-            for url in changelog_urls(nonce) {
-                if let Ok(text) = fetch_signal_text(&url) {
-                    if let Some(version) = parse_changelog_latest_version(&text) {
-                        signal = pick_latest_signal(signal, version);
-                    }
-                }
-            }
-            for url in release_atom_urls(nonce) {
-                if let Ok(xml) = fetch_signal_text(&url) {
-                    if let Some(version) = parse_atom_latest_version(&xml) {
-                        signal = pick_latest_signal(signal, version);
-                    }
+            for text in fetch_signal_texts_parallel(signal_urls, 3_000) {
+                let version = if text.contains("<feed") {
+                    parse_atom_latest_version(&text)
+                } else {
+                    parse_changelog_latest_version(&text)
+                };
+                if let Some(version) = version {
+                    signal = pick_latest_signal(signal, version);
                 }
             }
             let signal_is_newer = signal
@@ -863,19 +948,17 @@ fn check_update_blocking(app: &AppHandle) -> Result<UpdateInfo, String> {
                 .unwrap_or(false);
             if signal_is_newer {
                 if let Some(version) = signal {
-                    let mut resolved = false;
-                    for api_url in release_tag_api_urls(&version, nonce) {
-                        match fetch_update_info(&api_url, current, false) {
-                            Ok(info) => {
-                                let same_version = info.latest_version == version;
-                                best = Some(prefer_newer_info(best, info));
-                                if same_version {
-                                    resolved = true;
-                                    break;
-                                }
-                            }
-                            Err(err) => last_error = err,
-                        }
+                    let tag_requests: Vec<(String, bool)> = release_tag_api_urls(&version, nonce)
+                        .into_iter()
+                        .map(|url| (url, false))
+                        .collect();
+                    let (candidate, _err) = fetch_update_candidates_parallel(tag_requests, current, 4_000);
+                    let resolved = candidate
+                        .as_ref()
+                        .map(|info| info.latest_version == version)
+                        .unwrap_or(false);
+                    if let Some(info) = candidate {
+                        best = Some(prefer_newer_info(best, info));
                     }
                     if !resolved {
                         if let Some(fallback) = synthesize_update_from_version(&version, current) {
@@ -884,6 +967,9 @@ fn check_update_blocking(app: &AppHandle) -> Result<UpdateInfo, String> {
                     }
                 }
             }
+        }
+        if best.is_none() && last_error.contains("超时") {
+            last_error = "检查更新超时，请检查网络后重试".into();
         }
 
         let mut info = best.ok_or_else(|| format!("检查更新失败，请检查网络后重试（{last_error}）"))?;
@@ -1868,8 +1954,10 @@ mod tests {
         assert!(tags[0].starts_with("https://api.github.com/repos/wang-stares/starveil-desktop/releases/tags/v0.21.4?_=999"));
         assert!(tags[1].starts_with("https://gh-proxy.com/https://api.github.com/"));
         let changelog = changelog_urls(999);
-        assert!(changelog.iter().any(|u| u.starts_with("https://cdn.jsdelivr.net/gh/wang-stares/starveil-desktop@main/CHANGELOG.md?_=999")));
-        assert!(changelog.iter().any(|u| u.starts_with("https://gh-proxy.com/https://raw.githubusercontent.com/")));
+        assert_eq!(changelog.len(), 3);
+        assert!(changelog[0].starts_with("https://raw.githubusercontent.com/wang-stares/starveil-desktop/main/CHANGELOG.md?_=999"));
+        assert!(changelog[1].starts_with("https://gh-proxy.com/https://raw.githubusercontent.com/"));
+        assert!(changelog.iter().all(|u| !u.contains("jsdelivr")));
         let atom = release_atom_urls(999);
         assert!(atom[0].starts_with("https://github.com/wang-stares/starveil-desktop/releases.atom?_=999"));
     }
