@@ -90,6 +90,34 @@ jobs:
           Get-ChildItem src-tauri/target/release/bundle/nsis -Filter *.exe | Copy-Item -Destination dist-artifacts
           Get-ChildItem dist-artifacts | Format-Table Name, Length
 
+      - name: Smoke-test upgrade from v0.20.0 custom installer
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $oldInstaller = Join-Path $env:RUNNER_TEMP "StarVeil_0.20.0_x64-setup.exe"
+          & curl.exe -fL --retry 3 --retry-delay 2 -o $oldInstaller "https://github.com/wang-stares/starveil-desktop/releases/download/v0.20.0/StarVeil_0.20.0_x64-setup.exe"
+          if ($LASTEXITCODE -ne 0 -or -not (Test-Path $oldInstaller)) { throw "failed to download v0.20.0 installer" }
+          $oldProc = Start-Process -FilePath $oldInstaller -ArgumentList "/S" -Wait -PassThru
+          if ($oldProc.ExitCode -ne 0) { throw "v0.20.0 installer exited with $($oldProc.ExitCode)" }
+          $oldKey = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\StarVeil"
+          if (-not (Test-Path $oldKey)) { throw "legacy uninstall key was not created by v0.20.0 installer" }
+          $legacyDir = [string](Get-ItemProperty $oldKey).InstallLocation
+          $newInstaller = Get-ChildItem dist-artifacts -Filter "StarVeil_*_x64-setup.exe" | Select-Object -First 1
+          if (-not $newInstaller) { throw "new installer not found" }
+          $newProc = Start-Process -FilePath $newInstaller.FullName -ArgumentList "/S" -Wait -PassThru
+          if ($newProc.ExitCode -ne 0) { throw "new installer exited with $($newProc.ExitCode)" }
+          $newKey = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\cn.wangstares.starveil"
+          if (-not (Test-Path $newKey)) { throw "new uninstall key missing after upgrade" }
+          if (Test-Path $oldKey) { throw "legacy uninstall key still exists after upgrade" }
+          $installLocation = ([string](Get-ItemProperty $newKey).InstallLocation).Trim('"')
+          if ($installLocation -ne $legacyDir) { throw "install dir changed: $legacyDir -> $installLocation" }
+          if (-not (Test-Path (Join-Path $installLocation "starveil.exe"))) { throw "starveil.exe missing after upgrade" }
+          if (-not (Test-Path (Join-Path $installLocation "uninstall.exe"))) { throw "uninstall.exe missing after upgrade" }
+          $expected = (Get-Content package.json -Raw | ConvertFrom-Json).version
+          $displayVersion = [string](Get-ItemProperty $newKey).DisplayVersion
+          if ($displayVersion -ne $expected) { throw "registered version $displayVersion != expected $expected" }
+          Write-Host "Upgrade smoke test passed: $legacyDir -> v$displayVersion (legacy key removed)"
+
       - name: Upload installer artifact
         uses: actions/upload-artifact@v4
         with:

@@ -1,4 +1,4 @@
-﻿Target {{installer_target}}
+Target {{installer_target}}
 Unicode {{unicode}}
 ManifestDPIAware true
 ; Add in `dpiAwareness` `PerMonitorV2` to manifest for Windows 10 1607+ (note this should not affect lower versions since they should be able to ignore this and pick up `dpiAware` `true` set by `ManifestDPIAware true`)
@@ -532,9 +532,6 @@ Section Install
   ; Drop the legacy product-name uninstall entry now that the new one is written.
   ${If} $LegacyInstallDetected = 1
     DeleteRegKey SHCTX "${LEGACYUNINSTKEY}"
-    ; Shortcuts created by the legacy custom NSIS installer (v0.19.x / v0.20.0).
-    Delete "$SMPROGRAMS\星幕 StarVeil.lnk"
-    Delete "$DESKTOP\星幕 StarVeil.lnk"
   ${EndIf}
 
   ; Create start menu shortcut
