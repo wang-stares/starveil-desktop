@@ -7,21 +7,21 @@ const read = (rel) => fs.readFileSync(path.join(root, rel), "utf8");
 
 const pkg = JSON.parse(read("package.json"));
 const pkgLock = JSON.parse(read("package-lock.json"));
+const tauriConf = JSON.parse(read("src-tauri/tauri.conf.json"));
 const cargoToml = read("src-tauri/Cargo.toml");
 const cargoLock = read("src-tauri/Cargo.lock");
-const versionFile = read("VERSION").trim();
 
 const pkgSection = cargoToml.match(/^\[package\][\s\S]*?(?=^\[|\Z)/m)?.[0] ?? "";
 const cargoVersion = pkgSection.match(/^version\s*=\s*"([^"]+)"/m)?.[1];
 const cargoLockVersion = cargoLock.match(/\[\[package\]\]\s*\r?\nname = "starveil"\s*\r?\nversion = "([^"]+)"/)?.[1];
 
 const versions = {
-  VERSION: versionFile,
   "package.json": pkg.version,
   "package-lock.json": pkgLock.version,
   "package-lock root": pkgLock.packages?.[""]?.version,
   "src-tauri/Cargo.toml": cargoVersion,
   "src-tauri/Cargo.lock": cargoLockVersion,
+  "src-tauri/tauri.conf.json": tauriConf.version,
 };
 
 const unique = new Set(Object.values(versions));
@@ -54,7 +54,7 @@ if (ref.startsWith("v")) {
     process.exit(1);
   }
   if (ref !== `v${pkg.version}`) {
-    console.error(`标签 ${ref} 与版本 v${pkg.version} 不一致`);
+    console.error(`标签 ${ref} 与 package.json 版本 v${pkg.version} 不一致`);
     process.exit(1);
   }
 }

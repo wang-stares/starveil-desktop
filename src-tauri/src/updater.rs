@@ -11,7 +11,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use crate::paths::AppPaths;
+use tauri::{AppHandle, Emitter, Manager, State};
 
 #[cfg(windows)]
 use crate::winhttp;
@@ -114,13 +114,13 @@ pub struct UpdateInfo {
 
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct UpdateProgress {
-    pub phase: String,
-    pub source_id: Option<String>,
-    pub source_label: String,
-    pub downloaded: u64,
-    pub total: u64,
-    pub speed_bps: u64,
+struct UpdateProgress {
+    phase: String,
+    source_id: Option<String>,
+    source_label: String,
+    downloaded: u64,
+    total: u64,
+    speed_bps: u64,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -147,9 +147,6 @@ impl Default for UpdateState {
         Self { cancel: Arc::new(AtomicBool::new(false)), busy: Arc::new(AtomicBool::new(false)) }
     }
 }
-
-/// 更新下载进度回调（由原生界面传入，在后台线程中被调用）。
-pub type UpdateProgressSink = Arc<dyn Fn(UpdateProgress) + Send + Sync>;
 
 struct BusyGuard(Arc<AtomicBool>);
 
@@ -501,15 +498,18 @@ fn prefer_newer_info(current: Option<UpdateInfo>, candidate: UpdateInfo) -> Upda
 
 /* ============================ 文件路径与校验 ============================ */
 
-fn updates_root(paths: &AppPaths) -> Result<PathBuf, String> {
-    paths.updates_dir()
+fn updates_root(app: &AppHandle) -> Result<PathBuf, String> {
+    let base = app.path().app_data_dir().map_err(|e| format!("无法定位数据目录：{e}"))?;
+    let dir = base.join("updates");
+    fs::create_dir_all(&dir).map_err(|e| format!("无法创建更新目录：{e}"))?;
+    Ok(dir)
 }
 
-fn version_dir(paths: &AppPaths, version: &str) -> Result<PathBuf, String> {
+fn version_dir(app: &AppHandle, version: &str) -> Result<PathBuf, String> {
     if !is_safe_token(version) {
         return Err("版本号包含非法字符".into());
     }
-    let dir = updates_root(paths)?.join(format!("v{version}"));
+    let dir = updates_root(app)?.join(format!("v{version}"));
     fs::create_dir_all(&dir).map_err(|e| format!("无法创建更新目录：{e}"))?;
     Ok(dir)
 }
@@ -533,26 +533,47 @@ fn sha256_file(path: &Path) -> Result<String, String> {
     Ok(out)
 }
 
-/* ============================ 原生入口 ============================ */
+/* ============================ Tauri 命令 ============================ */
 
-pub fn check_update(paths: &AppPaths) -> Result<UpdateInfo, String> {
-    check_update_blocking(paths)
+#[tauri::command]
+pub async fn check_update(app: AppHandle) -> Result<UpdateInfo, String> {
+    tauri::async_runtime::spawn_blocking(move || check_update_blocking(&app))
+        .await
+        .map_err(|e| format!("检查更新失败：{e}"))?
 }
 
-pub fn download_update(
-    paths: &AppPaths,
-    req: &DownloadRequest,
-    cancel: &AtomicBool,
-    on_progress: UpdateProgressSink,
+#[tauri::command]
+pub async fn download_update(
+    app: AppHandle,
+    state: State<'_, UpdateState>,
+    req: DownloadRequest,
 ) -> Result<String, String> {
-    validate_download_request(req)?;
-    download_blocking(paths, req, cancel, &on_progress)
+    validate_download_request(&req)?;
+    if state.busy.swap(true, AtomicOrdering::SeqCst) {
+        return Err("已有更新正在下载".into());
+    }
+    state.cancel.store(false, AtomicOrdering::SeqCst);
+    let cancel = state.cancel.clone();
+    let busy = state.busy.clone();
+    let result = tauri::async_runtime::spawn_blocking(move || {
+        let _guard = BusyGuard(busy);
+        download_blocking(&app, &req, &cancel)
+    })
+    .await
+    .map_err(|e| format!("下载任务异常：{e}"))?;
+    result
 }
 
-pub fn install_update(paths: &AppPaths, path: &str) -> Result<(), String> {
-    let root = updates_root(paths).map_err(|e| e.to_string())?;
+#[tauri::command]
+pub fn cancel_update_download(state: State<'_, UpdateState>) {
+    state.cancel.store(true, AtomicOrdering::SeqCst);
+}
+
+#[tauri::command]
+pub fn install_update(app: AppHandle, path: String) -> Result<(), String> {
+    let root = updates_root(&app).map_err(|e| e.to_string())?;
     let root = fs::canonicalize(&root).map_err(|e| format!("无法定位更新目录：{e}"))?;
-    let candidate = fs::canonicalize(PathBuf::from(path)).map_err(|e| format!("安装包不存在：{e}"))?;
+    let candidate = fs::canonicalize(PathBuf::from(&path)).map_err(|e| format!("安装包不存在：{e}"))?;
     if !candidate.starts_with(&root) {
         return Err("安装包路径不在更新目录内，已拒绝执行".into());
     }
@@ -567,16 +588,22 @@ pub fn install_update(paths: &AppPaths, path: &str) -> Result<(), String> {
     {
         return Err("只允许运行 Windows 安装程序".into());
     }
+
     #[cfg(windows)]
     {
         std::process::Command::new(&candidate)
             .spawn()
             .map_err(|e| format!("启动安装程序失败：{e}"))?;
+        let handle = app.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(450));
+            handle.exit(0);
+        });
         Ok(())
     }
     #[cfg(not(windows))]
     {
-        let _ = candidate;
+        let _ = (app, candidate);
         Err("在线更新安装仅支持 Windows 桌面端".into())
     }
 }
@@ -639,7 +666,7 @@ fn fetch_update_info(api_url: &str, current: &str, list: bool) -> Result<UpdateI
     }
 }
 
-fn check_update_blocking(paths: &AppPaths) -> Result<UpdateInfo, String> {
+fn check_update_blocking(app: &AppHandle) -> Result<UpdateInfo, String> {
     #[cfg(windows)]
     {
         let current = env!("CARGO_PKG_VERSION");
@@ -677,7 +704,7 @@ fn check_update_blocking(paths: &AppPaths) -> Result<UpdateInfo, String> {
         let mut info = best.ok_or_else(|| format!("检查更新失败，请检查网络后重试（{last_error}）"))?;
         if info.available {
             if let Some(asset) = &info.asset {
-                if let Ok(dir) = version_dir(paths, &info.latest_version) {
+                if let Ok(dir) = version_dir(app, &info.latest_version) {
                     let file = dir.join(&asset.name);
                     if let Ok(meta) = fs::metadata(&file) {
                         if meta.is_file() && (asset.size == 0 || meta.len() == asset.size) {
@@ -691,13 +718,13 @@ fn check_update_blocking(paths: &AppPaths) -> Result<UpdateInfo, String> {
     }
     #[cfg(not(windows))]
     {
-        let _ = paths;
+        let _ = app;
         Err("在线更新仅支持 Windows 桌面端".into())
     }
 }
 
 fn emit_progress(
-    progress: &UpdateProgressSink,
+    app: &AppHandle,
     phase: &str,
     source_id: Option<&str>,
     source_label: &str,
@@ -713,7 +740,7 @@ fn emit_progress(
         total,
         speed_bps,
     };
-    progress(payload);
+    let _ = app.emit("update:progress", payload);
 }
 
 fn validate_install_path_cached(req: &DownloadRequest) -> Result<String, String> {
@@ -722,10 +749,10 @@ fn validate_install_path_cached(req: &DownloadRequest) -> Result<String, String>
 }
 
 #[cfg(windows)]
-fn download_blocking(paths: &AppPaths, req: &DownloadRequest, cancel: &AtomicBool, progress: &UpdateProgressSink) -> Result<String, String> {
+fn download_blocking(app: &AppHandle, req: &DownloadRequest, cancel: &AtomicBool) -> Result<String, String> {
     let version = normalize_version(&req.version).ok_or_else(|| "版本号格式不正确".to_string())?;
     let _ = validate_install_path_cached(req)?;
-    let dir = version_dir(paths, &version)?;
+    let dir = version_dir(app, &version)?;
     let final_path = dir.join(&req.asset_name);
     let total = req.size;
 
@@ -739,7 +766,7 @@ fn download_blocking(paths: &AppPaths, req: &DownloadRequest, cancel: &AtomicBoo
                 None => true,
             };
             if digest_ok {
-                emit_progress(progress, "done", None, "安装包已就绪", meta.len(), meta.len(), 0);
+                emit_progress(app, "done", None, "安装包已就绪", meta.len(), meta.len(), 0);
                 return Ok(final_path.to_string_lossy().to_string());
             }
             let _ = fs::remove_file(&final_path);
@@ -753,13 +780,13 @@ fn download_blocking(paths: &AppPaths, req: &DownloadRequest, cancel: &AtomicBoo
         offset = 0;
     }
     if offset == 0 || total == 0 || offset < total {
-        emit_progress(progress, "connecting", None, "正在连接下载线路", offset, total, 0);
+        emit_progress(app, "connecting", None, "正在连接下载线路", offset, total, 0);
     }
 
     let done_total = if total > 0 {
-        download_parallel(progress, req, &part_path, total, cancel)?
+        download_parallel(app, req, &part_path, total, cancel)?
     } else {
-        download_adaptive(progress, req, &part_path, offset, total, cancel)?
+        download_adaptive(app, req, &part_path, offset, total, cancel)?
     };
     let actual_size = fs::metadata(&part_path).map(|m| m.len()).unwrap_or(0);
     let expected_total = if done_total > 0 { done_total } else { total };
@@ -770,7 +797,7 @@ fn download_blocking(paths: &AppPaths, req: &DownloadRequest, cancel: &AtomicBoo
         ));
     }
 
-    emit_progress(progress, "verifying", None, "正在校验安装包", actual_size, actual_size.max(expected_total), 0);
+    emit_progress(app, "verifying", None, "正在校验安装包", actual_size, actual_size.max(expected_total), 0);
     if let Some(expected) = &req.sha256 {
         let actual = sha256_file(&part_path)?;
         if !actual.eq_ignore_ascii_case(expected) {
@@ -795,12 +822,12 @@ fn download_blocking(paths: &AppPaths, req: &DownloadRequest, cancel: &AtomicBoo
     }
     fs::rename(&part_path, &final_path).map_err(|e| format!("无法保存安装包：{e}"))?;
     let _ = fs::remove_file(mask_path_for(&part_path));
-    emit_progress(progress, "done", None, "安装包已就绪", actual_size, actual_size, 0);
+    emit_progress(app, "done", None, "安装包已就绪", actual_size, actual_size, 0);
     Ok(final_path.to_string_lossy().to_string())
 }
 
 #[cfg(not(windows))]
-fn download_blocking(_paths: &AppPaths, _req: &DownloadRequest, _cancel: &AtomicBool, _progress: &UpdateProgressSink) -> Result<String, String> {
+fn download_blocking(_app: &AppHandle, _req: &DownloadRequest, _cancel: &AtomicBool) -> Result<String, String> {
     Err("在线更新下载仅支持 Windows 桌面端".into())
 }
 
@@ -808,7 +835,7 @@ fn download_blocking(_paths: &AppPaths, _req: &DownloadRequest, _cancel: &Atomic
 /// 每条线路最多连续失败 2 次；失败时保留 `.part`，重试时从已写入的字节数继续。
 #[cfg(windows)]
 fn download_adaptive(
-    progress: &UpdateProgressSink,
+    app: &AppHandle,
     req: &DownloadRequest,
     part_path: &Path,
     initial_offset: u64,
@@ -844,7 +871,7 @@ fn download_adaptive(
             match active {
                 Some(i) => {
                     let source = &req.sources[i];
-                    emit_progress(progress, "connecting", Some(&source.id), &source.label, offset, total, 0);
+                    emit_progress(app, "connecting", Some(&source.id), &source.label, offset, total, 0);
                 }
                 None => {
                     return Err(format!(
@@ -861,7 +888,7 @@ fn download_adaptive(
             offset + CHUNK_BYTES - 1
         };
 
-        match download_chunk(progress, source, part_path, offset, chunk_end, total, cancel) {
+        match download_chunk(app, source, part_path, offset, chunk_end, total, cancel) {
             Ok(server_total) => {
                 let new_offset = fs::metadata(part_path).map(|m| m.len()).unwrap_or(0);
                 if new_offset <= offset {
@@ -1072,13 +1099,13 @@ fn fetch_block_range(
 /// 当前线路失败时只重试这一块并自动切到下一条线路，其它已完成的块不受影响。
 #[cfg(windows)]
 fn download_parallel(
-    progress: &UpdateProgressSink,
+    app: &AppHandle,
     req: &DownloadRequest,
     part_path: &Path,
     total: u64,
     cancel: &AtomicBool,
 ) -> Result<u64, String> {
-    emit_progress(progress, "connecting", None, "正在测试下载线路速度", 0, total, 0);
+    emit_progress(app, "connecting", None, "正在测试下载线路速度", 0, total, 0);
     let mut order = rank_sources_by_probe(&req.sources, cancel);
     if cancel.load(AtomicOrdering::SeqCst) {
         return Err("已取消下载".into());
@@ -1138,7 +1165,7 @@ fn download_parallel(
         })
         .sum();
     if missing.is_empty() {
-        emit_progress(progress, "downloading", None, "安装包下载完成", total, total, 0);
+        emit_progress(app, "downloading", None, "安装包下载完成", total, total, 0);
         return Ok(total);
     }
 
@@ -1153,7 +1180,7 @@ fn download_parallel(
     let workers = PARALLEL_WORKERS.min(missing_len);
 
     std::thread::scope(|scope| {
-        let app_ref = progress.clone();
+        let app_ref = app;
         let sources = &req.sources;
         let order_ref = &order;
         let part_path_ref = part_path;
@@ -1179,7 +1206,7 @@ fn download_parallel(
                 let raw = delta as f64 / dt;
                 smoothed = if smoothed <= 0.0 { raw } else { smoothed * 0.55 + raw * 0.45 };
                 let label = format!("{} · 并行加速", sources[preferred_ref.load(AtomicOrdering::SeqCst)].label);
-                emit_progress(&app_ref, "downloading", None, &label, now_bytes, total, smoothed.max(0.0) as u64);
+                emit_progress(app_ref, "downloading", None, &label, now_bytes, total, smoothed.max(0.0) as u64);
                 last_bytes = now_bytes;
                 last_tick = now;
                 if stop_ref.load(AtomicOrdering::SeqCst)
@@ -1325,7 +1352,7 @@ fn download_parallel(
             "分块下载未完成（{done}/{total} 字节）。已下载的部分会保留，重试可继续。"
         ));
     }
-    emit_progress(progress, "downloading", None, "安装包下载完成", total, total, 0);
+    emit_progress(app, "downloading", None, "安装包下载完成", total, total, 0);
     Ok(total)
 }
 
@@ -1333,7 +1360,7 @@ fn download_parallel(
 /// 返回服务器给出的文件总大小（未知时返回 0）；失败时已写入的字节保留供续传。
 #[cfg(windows)]
 fn download_chunk(
-    progress: &UpdateProgressSink,
+    app: &AppHandle,
     source: &UpdateSource,
     part_path: &Path,
     start: u64,
@@ -1430,7 +1457,7 @@ fn download_chunk(
         if last_emit.elapsed() >= Duration::from_millis(120) {
             let speed = (written as f64 / elapsed.as_secs_f64().max(0.001)) as u64;
             emit_progress(
-                progress,
+                app,
                 "downloading",
                 Some(&source.id),
                 &source.label,
@@ -1445,7 +1472,7 @@ fn download_chunk(
     let elapsed = start_time.elapsed().as_secs_f64().max(0.001);
     let speed = (written as f64 / elapsed) as u64;
     emit_progress(
-        progress,
+        app,
         "downloading",
         Some(&source.id),
         &source.label,

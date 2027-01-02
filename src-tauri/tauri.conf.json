@@ -1,0 +1,82 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "StarVeil",
+  "version": "0.21.0",
+  "identifier": "cn.wangstares.starveil",
+  "build": {
+    "beforeDevCommand": "npm run dev",
+    "devUrl": "http://localhost:1420",
+    "beforeBuildCommand": "npm run build",
+    "frontendDist": "../dist"
+  },
+  "app": {
+    "windows": [
+      {
+        "label": "main",
+        "title": "星幕 StarVeil",
+        "width": 1440,
+        "height": 920,
+        "minWidth": 1180,
+        "minHeight": 760,
+        "center": true,
+        "decorations": false,
+        "resizable": true,
+        "backgroundColor": "#0B0913"
+      },
+      {
+        "label": "island",
+        "title": "StarVeil 录制悬浮岛",
+        "url": "index.html",
+        "width": 420,
+        "height": 56,
+        "resizable": false,
+        "decorations": false,
+        "transparent": true,
+        "alwaysOnTop": true,
+        "skipTaskbar": true,
+        "visible": false,
+        "focus": false,
+        "shadow": false
+      }
+    ],
+    "security": {
+      "csp": null,
+      "assetProtocol": {
+        "enable": true,
+        "scope": [
+          "$APPDATA/**",
+          "$APPLOCALDATA/**"
+        ]
+      }
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": [
+      "nsis"
+    ],
+    "icon": [
+      "icons/32x32.png",
+      "icons/128x128.png",
+      "icons/128x128@2x.png",
+      "icons/icon.ico",
+      "icons/icon.png"
+    ],
+    "resources": [
+      "resources/ffmpeg.exe"
+    ],
+    "shortDescription": "星幕 StarVeil — 自动运镜录屏与剪辑工作室",
+    "longDescription": "星幕 StarVeil 是一款为 Windows 打造的录屏与剪辑工作室：每次点击都会变成一次从容的镜头推近，配合场景预设、双语字幕、时间线精剪与成片导出，把屏幕录成一块星幕。",
+    "windows": {
+      "webviewInstallMode": {
+        "type": "downloadBootstrapper"
+      },
+      "nsis": {
+        "languages": [
+          "SimpChinese"
+        ],
+        "installerIcon": "icons/icon.ico"
+      }
+    }
+  }
+}

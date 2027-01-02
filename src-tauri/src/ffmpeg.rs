@@ -1,7 +1,7 @@
 use crate::model::FfmpegStatus;
-use crate::paths::AppPaths;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use tauri::{AppHandle, Manager};
 
 /// 在 Windows 上启动子进程时不弹出黑色控制台窗口。
 pub fn command(program: &Path) -> Command {
@@ -14,18 +14,53 @@ pub fn command(program: &Path) -> Command {
     cmd
 }
 
-pub fn find_ffmpeg(paths: &AppPaths) -> Option<PathBuf> {
-    paths.find_ffmpeg()
+pub fn find_ffmpeg(app: &AppHandle) -> Option<PathBuf> {
+    if let Ok(p) = std::env::var("STARVEIL_FFMPEG") {
+        let pb = PathBuf::from(&p);
+        if pb.is_file() {
+            return Some(pb);
+        }
+    }
+    if let Ok(dir) = app.path().resource_dir() {
+        for cand in [
+            dir.join("ffmpeg.exe"),
+            dir.join("resources").join("ffmpeg.exe"),
+            dir.join("resources").join("resources").join("ffmpeg.exe"),
+        ] {
+            if cand.is_file() {
+                return Some(cand);
+            }
+        }
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            for cand in [dir.join("ffmpeg.exe"), dir.join("resources").join("ffmpeg.exe")] {
+                if cand.is_file() {
+                    return Some(cand);
+                }
+            }
+        }
+    }
+    // PATH 中查找
+    if let Ok(path) = std::env::var("PATH") {
+        for p in std::env::split_paths(&path) {
+            let cand = p.join("ffmpeg.exe");
+            if cand.is_file() {
+                return Some(cand);
+            }
+        }
+    }
+    None
 }
 
-pub fn ffmpeg_or_err(paths: &AppPaths) -> Result<PathBuf, String> {
-    find_ffmpeg(paths).ok_or_else(|| {
+pub fn ffmpeg_or_err(app: &AppHandle) -> Result<PathBuf, String> {
+    find_ffmpeg(app).ok_or_else(|| {
         "没有找到 FFmpeg。请将 ffmpeg.exe 放到安装目录的 resources 文件夹，或设置环境变量 STARVEIL_FFMPEG。".to_string()
     })
 }
 
-pub fn ffmpeg_status(paths: &AppPaths) -> FfmpegStatus {
-    match find_ffmpeg(paths) {
+pub fn ffmpeg_status(app: &AppHandle) -> FfmpegStatus {
+    match find_ffmpeg(app) {
         None => FfmpegStatus { ok: false, path: String::new(), version: "未找到 FFmpeg".into() },
         Some(path) => {
             let out = command(&path).arg("-version").output();

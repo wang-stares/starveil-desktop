@@ -1,0 +1,72 @@
+<svg width="1024" height="1024" viewBox="0 0 1024 1024" fill="none" xmlns="http://www.w3.org/2000/svg">
+  <defs>
+    <linearGradient id="bg" x1="120" y1="60" x2="900" y2="980" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#1B2B63"/>
+      <stop offset="0.52" stop-color="#101A40"/>
+      <stop offset="1" stop-color="#070C1E"/>
+    </linearGradient>
+    <radialGradient id="violet" cx="0" cy="0" r="1" gradientUnits="userSpaceOnUse" gradientTransform="translate(760 250) rotate(126) scale(560 500)">
+      <stop offset="0" stop-color="#4E86FF" stop-opacity="0.62"/>
+      <stop offset="0.55" stop-color="#2E6BFF" stop-opacity="0.16"/>
+      <stop offset="1" stop-color="#2E6BFF" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="moon" cx="0" cy="0" r="1" gradientUnits="userSpaceOnUse" gradientTransform="translate(190 850) rotate(-40) scale(420 360)">
+      <stop offset="0" stop-color="#CFE0FF" stop-opacity="0.24"/>
+      <stop offset="0.6" stop-color="#CFE0FF" stop-opacity="0.05"/>
+      <stop offset="1" stop-color="#CFE0FF" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="star" x1="360" y1="260" x2="700" y2="780" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#FFFFFF"/>
+      <stop offset="0.42" stop-color="#DCE9FF"/>
+      <stop offset="0.78" stop-color="#A9C4FF"/>
+      <stop offset="1" stop-color="#3E78FF"/>
+    </linearGradient>
+    <linearGradient id="orbit" x1="210" y1="640" x2="810" y2="380" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#FFFFFF" stop-opacity="0.95"/>
+      <stop offset="0.45" stop-color="#D9E6FF" stop-opacity="0.72"/>
+      <stop offset="1" stop-color="#6E9BFF" stop-opacity="0.28"/>
+    </linearGradient>
+    <linearGradient id="edge" x1="512" y1="20" x2="512" y2="1004" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#FFFFFF" stop-opacity="0.2"/>
+      <stop offset="0.5" stop-color="#FFFFFF" stop-opacity="0.04"/>
+      <stop offset="1" stop-color="#FFFFFF" stop-opacity="0.1"/>
+    </linearGradient>
+    <filter id="soft" x="140" y="220" width="760" height="600" filterUnits="userSpaceOnUse" color-interpolation-filters="sRGB">
+      <feGaussianBlur stdDeviation="26"/>
+    </filter>
+    <filter id="bloom" x="280" y="240" width="480" height="560" filterUnits="userSpaceOnUse" color-interpolation-filters="sRGB">
+      <feGaussianBlur stdDeviation="36"/>
+    </filter>
+  </defs>
+
+  <rect width="1024" height="1024" rx="232" fill="url(#bg)"/>
+  <rect x="3" y="3" width="1018" height="1018" rx="229" fill="url(#violet)"/>
+  <rect x="3" y="3" width="1018" height="1018" rx="229" fill="url(#moon)"/>
+  <rect x="5" y="5" width="1014" height="1014" rx="227" stroke="url(#edge)" stroke-width="10"/>
+
+  <!-- veil arc -->
+  <path d="M188 690C286 780 470 836 648 800C760 778 846 722 888 646" stroke="#BBD3FF" stroke-opacity="0.18" stroke-width="26" stroke-linecap="round" filter="url(#soft)"/>
+
+  <!-- orbit -->
+  <g transform="rotate(-24 512 512)">
+    <ellipse cx="512" cy="512" rx="336" ry="150" stroke="url(#orbit)" stroke-width="18" stroke-linecap="round"/>
+    <ellipse cx="512" cy="512" rx="336" ry="150" stroke="#FFFFFF" stroke-opacity="0.09" stroke-width="5" stroke-linecap="round"/>
+  </g>
+
+  <!-- star glow -->
+  <path d="M512 246C540 426 598 484 778 512C598 540 540 598 512 778C484 598 426 540 246 512C426 484 484 426 512 246Z" fill="#4E86FF" fill-opacity="0.55" filter="url(#bloom)"/>
+  <!-- four-point star -->
+  <path d="M512 232C541 420 604 483 792 512C604 541 541 604 512 792C483 604 420 541 232 512C420 483 483 420 512 232Z" fill="url(#star)"/>
+  <path d="M512 232C541 420 604 483 792 512C604 541 541 604 512 792C483 604 420 541 232 512C420 483 483 420 512 232Z" stroke="#FFFFFF" stroke-opacity="0.35" stroke-width="4"/>
+
+  <!-- small companion star -->
+  <path d="M322 268C329 308 342 321 382 328C342 335 329 348 322 388C315 348 302 335 262 328C302 321 315 308 322 268Z" fill="#EAF2FF" fill-opacity="0.92"/>
+
+  <!-- satellite / click point -->
+  <g transform="translate(712 318)">
+    <circle r="64" stroke="#D6E4FF" stroke-opacity="0.28" stroke-width="8"/>
+    <circle r="34" fill="#F2F7FF"/>
+    <circle r="34" stroke="#7FA8FF" stroke-opacity="0.7" stroke-width="6"/>
+    <circle cx="-10" cy="-11" r="8" fill="#FFFFFF"/>
+  </g>
+</svg>

@@ -6,11 +6,6 @@ pub struct MonitorEntry {
     pub info: MonitorInfo,
 }
 
-#[cfg(not(windows))]
-pub fn enumerate_monitors() -> Vec<MonitorEntry> {
-    Vec::new()
-}
-
 #[cfg(windows)]
 pub fn enumerate_monitors() -> Vec<MonitorEntry> {
     use windows::core::BOOL;
