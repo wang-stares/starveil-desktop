@@ -1315,7 +1315,7 @@ pub async fn write_text_file(path: String, content: String) -> Result<(), String
 
 #[cfg(test)]
 mod tests {
-    use super::{asset_preview_name, copy_into_project, mp4_is_faststart, preview_scale_filter, preview_source_is_light, strip_offsets};
+    use super::{asset_preview_name, copy_into_project, mp4_is_faststart, preview_scale_filter, preview_source_is_light, strip_offsets, waveform_peaks_from_raw};
     use crate::ffmpeg::VideoMeta;
 
     #[test]
