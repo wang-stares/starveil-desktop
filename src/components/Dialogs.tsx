@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import {
   ArrowUpRight,
   Info,
@@ -103,7 +103,14 @@ export function SettingsDialog({ open, onClose }: { open: boolean; onClose: () =
   const setAutoCheck = useUpdate((s) => s.setAutoCheck);
   const setAutoDownload = useUpdate((s) => s.setAutoDownload);
   const openUpdate = useUpdate((s) => s.openDialog);
+  const checkForUpdates = useUpdate((s) => s.checkForUpdates);
   const installUpdate = useUpdate((s) => s.install);
+
+  // 打开「关于与更新」时重新检查一次：启动时的结果可能已经过时（例如期间刚发了新版本）。
+  useEffect(() => {
+    if (!open || tab !== "about") return;
+    void checkForUpdates({ manual: false });
+  }, [open, tab, checkForUpdates]);
 
   const updateAvailable = info?.available === true;
   const latest = info?.latestVersion ?? "";
@@ -112,7 +119,11 @@ export function SettingsDialog({ open, onClose }: { open: boolean; onClose: () =
   const ready = phase === "ready";
 
   let updateTitle = `当前版本 v${APP_VERSION}`;
-  let updateSub = IS_DEV_VERSION ? "开发阶段 0.x，只接收低于 1.0.0 的版本。" : "星幕会在启动时按设置自动检查更新。";
+  let updateSub = IS_DEV_VERSION
+    ? "开发阶段 0.x，只接收低于 1.0.0 的版本。"
+    : autoCheck
+      ? "星幕会在启动时按设置自动检查更新。"
+      : "启动时自动检查已关闭，可随时点击检查更新。";
   let updateAction = "检查更新";
   if (phase === "checking") {
     updateTitle = "正在检查更新…";
@@ -138,7 +149,9 @@ export function SettingsDialog({ open, onClose }: { open: boolean; onClose: () =
     updateSub = "点击查看更新内容和安装包。";
     updateAction = "查看更新";
   } else if (phase === "upToDate") {
-    updateSub = "当前已是最新版本，星幕会在启动时按设置自动检查更新。";
+    updateSub = autoCheck
+      ? "当前已是最新版本，星幕会在启动时按设置自动检查更新。"
+      : "当前已是最新版本。启动时自动检查已关闭，可随时点击检查更新。";
   }
 
   const toggleAutostart = async (next: boolean) => {

@@ -1,7 +1,7 @@
 {
   "name": "starveil-desktop",
   "private": true,
-  "version": "0.21.3",
+  "version": "0.21.4",
   "license": "MIT-0",
   "description": "星幕 StarVeil — 为 Windows 打造的自动运镜录屏与剪辑工作室",
   "type": "module",

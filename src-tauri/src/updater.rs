@@ -19,6 +19,11 @@ use crate::winhttp;
 const REPO: &str = "wang-stares/starveil-desktop";
 const LATEST_API_URL: &str = "https://api.github.com/repos/wang-stares/starveil-desktop/releases/latest";
 const RELEASES_LIST_URL: &str = "https://api.github.com/repos/wang-stares/starveil-desktop/releases?per_page=30";
+const RELEASE_TAG_API_PREFIX: &str = "https://api.github.com/repos/wang-stares/starveil-desktop/releases/tags/";
+const CHANGELOG_JSDELIVR_URL: &str = "https://cdn.jsdelivr.net/gh/wang-stares/starveil-desktop@main/CHANGELOG.md";
+const CHANGELOG_FASTLY_URL: &str = "https://fastly.jsdelivr.net/gh/wang-stares/starveil-desktop@main/CHANGELOG.md";
+const CHANGELOG_RAW_URL: &str = "https://raw.githubusercontent.com/wang-stares/starveil-desktop/main/CHANGELOG.md";
+const RELEASES_ATOM_URL: &str = "https://github.com/wang-stares/starveil-desktop/releases.atom";
 const API_FALLBACK_PREFIXES: &[&str] = &["https://gh-proxy.com/", "https://gh-proxy.org/"];
 /// 开发阶段版本号硬上限：只允许 0.x，1.0.0 及以上既不会被更新器选择，也不允许发布。
 pub const DEV_VERSION_MAJOR_EXCLUSIVE: u64 = 1;
@@ -71,6 +76,40 @@ pub fn latest_api_urls(nonce: u128) -> Vec<String> {
 /// Release 列表接口的候选地址。列表比 `releases/latest` 更及时，也能过滤掉误发布的 1.x / 预发布版本。
 pub fn release_list_api_urls(nonce: u128) -> Vec<String> {
     let base = append_cache_buster(RELEASES_LIST_URL, nonce);
+    let mut urls = vec![base.clone()];
+    for prefix in API_FALLBACK_PREFIXES {
+        urls.push(format!("{prefix}{base}"));
+    }
+    urls
+}
+
+/// CHANGELOG 的候选地址（jsDelivr 双节点 + raw GitHub 直连 / 加速线路）。
+/// 它用来交叉验证接口是否返回了旧缓存：仓库里的 CHANGELOG 在每次发版时同步更新，体积只有几十 KB。
+pub fn changelog_urls(nonce: u128) -> Vec<String> {
+    let mut urls = vec![
+        append_cache_buster(CHANGELOG_JSDELIVR_URL, nonce),
+        append_cache_buster(CHANGELOG_FASTLY_URL, nonce),
+        append_cache_buster(CHANGELOG_RAW_URL, nonce),
+    ];
+    for prefix in API_FALLBACK_PREFIXES {
+        urls.push(append_cache_buster(&format!("{prefix}{CHANGELOG_RAW_URL}"), nonce));
+    }
+    urls
+}
+
+/// Releases Atom 订阅（不经过 GitHub API，适合在 API 被限流或线路缓存滞后时交叉验证最新 tag）。
+pub fn release_atom_urls(nonce: u128) -> Vec<String> {
+    let mut urls = vec![append_cache_buster(RELEASES_ATOM_URL, nonce)];
+    for prefix in API_FALLBACK_PREFIXES {
+        urls.push(append_cache_buster(&format!("{prefix}{RELEASES_ATOM_URL}"), nonce));
+    }
+    urls
+}
+
+/// 指定 tag 的 Release 详情接口：新 tag 的地址从未被请求过，不会命中旧版本缓存。
+pub fn release_tag_api_urls(version: &str, nonce: u128) -> Vec<String> {
+    let tag = format!("v{}", version.trim().trim_start_matches('v'));
+    let base = append_cache_buster(&format!("{RELEASE_TAG_API_PREFIX}{tag}"), nonce);
     let mut urls = vec![base.clone()];
     for prefix in API_FALLBACK_PREFIXES {
         urls.push(format!("{prefix}{base}"));
@@ -473,6 +512,74 @@ pub fn parse_releases_json(body: &[u8], current: &str) -> Result<UpdateInfo, Str
     update_info_from_release(release, current)
 }
 
+/// 从仓库 CHANGELOG 中读出最高的 0.x 正式版本号，用于交叉验证更新接口是否还在返回旧缓存。
+pub fn parse_changelog_latest_version(text: &str) -> Option<String> {
+    let mut best: Option<(u64, u64, u64, Option<String>)> = None;
+    for line in text.lines() {
+        let Some(rest) = line.trim().strip_prefix("## ") else { continue };
+        let rest = rest.trim_start_matches(|c| c == 'v' || c == 'V').trim();
+        let token = rest.split(|c: char| c.is_whitespace() || c == '·').next().unwrap_or("");
+        let Some(version) = parse_semver(token) else { continue };
+        if version.0 >= DEV_VERSION_MAJOR_EXCLUSIVE || version.3.is_some() {
+            continue;
+        }
+        if best.as_ref().map(|b| compare_semver(&version, b) == Ordering::Greater).unwrap_or(true) {
+            best = Some(version);
+        }
+    }
+    best.map(|(major, minor, patch, _)| format!("{major}.{minor}.{patch}"))
+}
+
+/// 从 GitHub Releases Atom 订阅中读出最高的 0.x 正式 tag；不依赖 GitHub API。
+pub fn parse_atom_latest_version(xml: &str) -> Option<String> {
+    let marker = "/releases/tag/";
+    let mut best: Option<(u64, u64, u64, Option<String>)> = None;
+    for entry in xml.split("<entry").skip(1) {
+        let Some(pos) = entry.find(marker) else { continue };
+        let tail = &entry[pos + marker.len()..];
+        let end = tail
+            .find(|c: char| c == '"' || c == '\'' || c == '<' || c == '&' || c.is_whitespace())
+            .unwrap_or(tail.len());
+        let Some(version) = parse_semver(&tail[..end]) else { continue };
+        if version.0 >= DEV_VERSION_MAJOR_EXCLUSIVE || version.3.is_some() {
+            continue;
+        }
+        if best.as_ref().map(|b| compare_semver(&version, b) == Ordering::Greater).unwrap_or(true) {
+            best = Some(version);
+        }
+    }
+    best.map(|(major, minor, patch, _)| format!("{major}.{minor}.{patch}"))
+}
+
+/// 所有 Release JSON 接口都被限流或缓存滞后、但 CHANGELOG / Atom 已经看到新版本时，
+/// 按固定发布命名规则补齐安装包地址，让界面仍能提示更新并尝试下载。
+fn synthesize_update_from_version(version: &str, current: &str) -> Option<UpdateInfo> {
+    let latest = normalize_version(version)?;
+    if !is_newer_version(&latest, current) {
+        return None;
+    }
+    let asset_name = format!("StarVeil_{latest}_x64-setup.exe");
+    let url = format!("{RELEASE_DOWNLOAD_PREFIX}v{latest}/{asset_name}");
+    let sources = build_sources(&url).ok()?;
+    Some(UpdateInfo {
+        current_version: normalize_version(current).unwrap_or_else(|| current.to_string()),
+        latest_version: latest.clone(),
+        available: true,
+        release_name: format!("星幕 v{latest}"),
+        notes: String::new(),
+        published_at: String::new(),
+        release_url: format!("https://github.com/{REPO}/releases/tag/v{latest}"),
+        asset: Some(UpdateAsset {
+            name: asset_name,
+            size: 0,
+            sha256: None,
+            url,
+        }),
+        sources,
+        downloaded_path: None,
+    })
+}
+
 /// 合并多个接口的结果，保留版本号更高的那一份；同版本优先保留带可用安装包/可用更新的结果。
 fn prefer_newer_info(current: Option<UpdateInfo>, candidate: UpdateInfo) -> UpdateInfo {
     let Some(cur) = current else { return candidate };
@@ -666,6 +773,38 @@ fn fetch_update_info(api_url: &str, current: &str, list: bool) -> Result<UpdateI
     }
 }
 
+/// 读取 CHANGELOG / Atom 这类小体积文本信号，不计入更新接口错误。
+#[cfg(windows)]
+fn fetch_signal_text(url: &str) -> Result<String, String> {
+    let headers = [("Cache-Control", "no-cache"), ("Pragma", "no-cache")];
+    let resp = winhttp::get(url, &headers, CONNECT_TIMEOUT_MS, READ_TIMEOUT_MS)
+        .map_err(|e| e.to_string())?;
+    if is_html_content_type(resp.content_type().as_deref()) {
+        return Err("线路返回了网页而不是版本文本".into());
+    }
+    let status = resp.status();
+    let body = resp
+        .read_all_limited(2 * 1024 * 1024)
+        .map_err(|e| format!("读取版本文本失败：{e}"))?;
+    if status != 200 {
+        return Err(format!("HTTP {status}"));
+    }
+    String::from_utf8(body).map_err(|_| "版本文本不是有效的 UTF-8".to_string())
+}
+
+fn pick_latest_signal(current: Option<String>, candidate: String) -> Option<String> {
+    match current {
+        None => Some(candidate),
+        Some(existing) => {
+            if is_newer_version(&candidate, &existing) {
+                Some(candidate)
+            } else {
+                Some(existing)
+            }
+        }
+    }
+}
+
 fn check_update_blocking(app: &AppHandle) -> Result<UpdateInfo, String> {
     #[cfg(windows)]
     {
@@ -678,25 +817,71 @@ fn check_update_blocking(app: &AppHandle) -> Result<UpdateInfo, String> {
         let mut best: Option<UpdateInfo> = None;
 
         // 先查 Releases 列表：列表比 releases/latest 更新更及时，并且能过滤掉误发布的 1.x / 预发布。
+        // 所有候选线路都查一遍再取最高版本：不能只信第一条成功响应，某条加速线路可能还缓存着旧版本。
         for api_url in release_list_api_urls(nonce) {
             match fetch_update_info(&api_url, current, true) {
-                Ok(info) => {
-                    best = Some(prefer_newer_info(best, info));
-                    // 列表显示已是最新时，后面还会用 latest 接口交叉验证一次，防止任一线路缓存滞后造成漏检。
-                    break;
-                }
+                Ok(info) => best = Some(prefer_newer_info(best, info)),
                 Err(err) => last_error = err,
             }
         }
 
-        if !best.as_ref().map(|i| i.available).unwrap_or(false) {
-            for api_url in latest_api_urls(nonce) {
-                match fetch_update_info(&api_url, current, false) {
-                    Ok(candidate) => {
-                        best = Some(prefer_newer_info(best, candidate));
-                        break;
+        // 再查 latest 接口交叉验证。即使列表已经找到“可用更新”，也继续查：
+        // 列表缓存可能只看到较旧的版本，latest 才认识刚发布的新版本。
+        for api_url in latest_api_urls(nonce) {
+            match fetch_update_info(&api_url, current, false) {
+                Ok(info) => best = Some(prefer_newer_info(best, info)),
+                Err(err) => last_error = err,
+            }
+        }
+
+        // 接口结果仍显示“已是最新”时，用两个独立于 GitHub API 的信号再核对一次：
+        // 仓库 CHANGELOG（jsDelivr / raw GitHub）与 Releases Atom 订阅。
+        // 任一信号看到更高版本，就按该 tag 去查详情接口（新地址不会命中旧缓存），仍失败则按发布命名补齐安装包地址。
+        let reported_available = best.as_ref().map(|i| i.available).unwrap_or(false);
+        if !reported_available {
+            let mut signal: Option<String> = None;
+            for url in changelog_urls(nonce) {
+                if let Ok(text) = fetch_signal_text(&url) {
+                    if let Some(version) = parse_changelog_latest_version(&text) {
+                        signal = pick_latest_signal(signal, version);
                     }
-                    Err(err) => last_error = err,
+                }
+            }
+            for url in release_atom_urls(nonce) {
+                if let Ok(xml) = fetch_signal_text(&url) {
+                    if let Some(version) = parse_atom_latest_version(&xml) {
+                        signal = pick_latest_signal(signal, version);
+                    }
+                }
+            }
+            let signal_is_newer = signal
+                .as_ref()
+                .map(|version| match &best {
+                    Some(info) => is_newer_version(version, &info.latest_version),
+                    None => is_newer_version(version, current),
+                })
+                .unwrap_or(false);
+            if signal_is_newer {
+                if let Some(version) = signal {
+                    let mut resolved = false;
+                    for api_url in release_tag_api_urls(&version, nonce) {
+                        match fetch_update_info(&api_url, current, false) {
+                            Ok(info) => {
+                                let same_version = info.latest_version == version;
+                                best = Some(prefer_newer_info(best, info));
+                                if same_version {
+                                    resolved = true;
+                                    break;
+                                }
+                            }
+                            Err(err) => last_error = err,
+                        }
+                    }
+                    if !resolved {
+                        if let Some(fallback) = synthesize_update_from_version(&version, current) {
+                            best = Some(prefer_newer_info(best, fallback));
+                        }
+                    }
                 }
             }
         }
@@ -1640,6 +1825,53 @@ mod tests {
         let latest = latest_api_urls(12345);
         assert_eq!(latest.len(), 3);
         assert!(latest.iter().all(|u| u.ends_with("/releases/latest?_=12345")));
+    }
+
+    #[test]
+    fn parses_changelog_and_atom_signal_versions() {
+        let changelog = "# 更新公告\n\n## v0.21.4 · 修复更新检查\n\n### 修复\n\n- **说明：** 内容\n\n## v0.21.3 · 旧版本\n\n## v1.0.0 · 不允许\n\n## v0.22.0-beta.1 · 预发布\n";
+        assert_eq!(parse_changelog_latest_version(changelog).as_deref(), Some("0.21.4"));
+        assert_eq!(parse_changelog_latest_version("# 没有版本标题\n"), None);
+
+        let atom = r#"<feed xmlns="http://www.w3.org/2005/Atom">
+          <entry><id>tag:github.com,2008:Repository/1/v0.21.5-beta.1</id><link rel="alternate" href="https://github.com/wang-stares/starveil-desktop/releases/tag/v0.21.5-beta.1"/></entry>
+          <entry><id>tag:github.com,2008:Repository/1/v0.21.4</id><link rel="alternate" href="https://github.com/wang-stares/starveil-desktop/releases/tag/v0.21.4"/></entry>
+          <entry><id>tag:github.com,2008:Repository/1/v0.21.3</id><link rel="alternate" href="https://github.com/wang-stares/starveil-desktop/releases/tag/v0.21.3"/></entry>
+        </feed>"#;
+        assert_eq!(parse_atom_latest_version(atom).as_deref(), Some("0.21.4"));
+        assert_eq!(parse_atom_latest_version("<feed></feed>"), None);
+
+        assert_eq!(pick_latest_signal(Some("0.21.3".into()), "0.21.4".into()), Some("0.21.4".into()));
+        assert_eq!(pick_latest_signal(Some("0.21.4".into()), "0.21.3".into()), Some("0.21.4".into()));
+    }
+
+    #[test]
+    fn synthesizes_update_when_api_cache_is_lagging() {
+        let info = synthesize_update_from_version("0.21.4", "0.21.3").expect("fallback info");
+        assert!(info.available);
+        assert_eq!(info.latest_version, "0.21.4");
+        let asset = info.asset.expect("asset");
+        assert_eq!(asset.name, "StarVeil_0.21.4_x64-setup.exe");
+        assert_eq!(asset.size, 0);
+        assert_eq!(asset.sha256, None);
+        assert!(asset.url.ends_with("/v0.21.4/StarVeil_0.21.4_x64-setup.exe"));
+        assert_eq!(info.sources.len(), MIRRORS.len());
+        assert!(info.sources.iter().all(|s| is_allowed_source_url(&s.url)));
+        assert!(synthesize_update_from_version("0.21.3", "0.21.3").is_none());
+        assert!(synthesize_update_from_version("0.21.2", "0.21.3").is_none());
+    }
+
+    #[test]
+    fn builds_tag_and_signal_urls() {
+        let tags = release_tag_api_urls("0.21.4", 999);
+        assert_eq!(tags.len(), 3);
+        assert!(tags[0].starts_with("https://api.github.com/repos/wang-stares/starveil-desktop/releases/tags/v0.21.4?_=999"));
+        assert!(tags[1].starts_with("https://gh-proxy.com/https://api.github.com/"));
+        let changelog = changelog_urls(999);
+        assert!(changelog.iter().any(|u| u.starts_with("https://cdn.jsdelivr.net/gh/wang-stares/starveil-desktop@main/CHANGELOG.md?_=999")));
+        assert!(changelog.iter().any(|u| u.starts_with("https://gh-proxy.com/https://raw.githubusercontent.com/")));
+        let atom = release_atom_urls(999);
+        assert!(atom[0].starts_with("https://github.com/wang-stares/starveil-desktop/releases.atom?_=999"));
     }
 
     #[test]
