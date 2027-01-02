@@ -48,3 +48,11 @@ export function formatReleaseDate(iso: string): string {
   if (Number.isNaN(date.getTime())) return "";
   return `${date.getFullYear()}年${date.getMonth() + 1}月${date.getDate()}日`;
 }
+
+/** 下载因网络波动失败后的自动重试上限与退避间隔：3s、6s、12s、24s，之后每 30s 一次。 */
+export const MAX_UPDATE_AUTO_RETRIES = 10;
+
+export function updateRetryDelay(attempt: number): number {
+  const exp = Math.max(0, attempt - 1);
+  return Math.min(30_000, 3_000 * 2 ** Math.min(exp, 4));
+}

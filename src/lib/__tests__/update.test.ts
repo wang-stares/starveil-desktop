@@ -5,6 +5,8 @@ import {
   formatReleaseDate,
   formatSpeed,
   progressPercent,
+  updateRetryDelay,
+  MAX_UPDATE_AUTO_RETRIES,
 } from "../update";
 
 describe("update helpers", () => {
@@ -30,6 +32,16 @@ describe("update helpers", () => {
     const notes = "## 新功能\n- **自动更新**与分块断点续传\n[详情](https://example.com)\n![截图](a.png)\n\n\n\n> 提示 `Ctrl+U`";
     expect(cleanReleaseNotes(notes)).toBe("新功能\n• 自动更新与分块断点续传\n详情\n\n提示 Ctrl+U");
     expect(cleanReleaseNotes("")).toBe("");
+  });
+
+  it("backs off update auto-retries", () => {
+    expect(MAX_UPDATE_AUTO_RETRIES).toBeGreaterThanOrEqual(8);
+    expect(updateRetryDelay(1)).toBe(3_000);
+    expect(updateRetryDelay(2)).toBe(6_000);
+    expect(updateRetryDelay(3)).toBe(12_000);
+    expect(updateRetryDelay(4)).toBe(24_000);
+    expect(updateRetryDelay(5)).toBe(30_000);
+    expect(updateRetryDelay(20)).toBe(30_000);
   });
 
   it("formats release dates", () => {

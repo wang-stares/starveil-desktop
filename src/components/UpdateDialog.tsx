@@ -85,7 +85,7 @@ export function UpdateDialog() {
     <Modal open={dialogOpen} onClose={closeDialog} width={620} className="update-dialog">
       <ModalHeader
         title="版本更新"
-        sub={`${IS_DEV_VERSION ? "开发阶段 0.x · " : ""}自动识别新版本 · 断点续传 · 线路自动切换`}
+        sub={`${IS_DEV_VERSION ? "开发阶段 0.x · " : ""}自动识别新版本 · 断点续传 · 线路自动切换 · 失败自动重试`}
         onClose={closeDialog}
       />
       <div className="update-body">
@@ -123,7 +123,7 @@ export function UpdateDialog() {
               </>
             )}
             {phase === "error" && !available && "检查更新没有完成，请检查网络后重试。"}
-            {phase === "error" && available && "更新没有完成，点击下方按钮继续下载，或用浏览器打开发布页。"}
+            {phase === "error" && available && "更新暂时中断：已保留进度并会自动重试，也可以点击下方按钮立即继续，或用浏览器打开发布页。"}
             {phase === "available" && latest && (
               <>
                 发现新版本 <strong>v{latest}</strong>
@@ -146,7 +146,7 @@ export function UpdateDialog() {
           <div className="update-auto-row">
             <div>
               <strong>自动下载更新</strong>
-              <span>发现新版本后自动分块下载，支持断点续传与线路切换。</span>
+              <span>发现新版本后自动分块下载，支持断点续传、自动换线与断网续传。</span>
             </div>
             <Toggle checked={autoDownload} onChange={setAutoDownload} label="自动下载更新" />
           </div>
@@ -184,7 +184,7 @@ export function UpdateDialog() {
               {phase === "downloading" &&
                 (progress?.sourceId
                   ? `${formatBytes(downloaded)} / ${formatBytes(total)} · ${formatSpeed(progress?.speedBps ?? 0)} · 已开启断点续传`
-                  : "线路失败会自动切换，已下载的部分不会丢")}
+                  : "线路失败自动换线重试，已下载的部分不会丢")}
               {phase === "verifying" && "正在核对文件大小、SHA-256 与安装包格式，请稍候"}
             </div>
           </div>
@@ -202,7 +202,7 @@ export function UpdateDialog() {
         {available && phase === "available" && !hasPartial && (
           <div className="update-source-hint">
             <Download size={15} />
-            <span>官方直连与加速线路会自动切换；下载中断后继续下载会从断点恢复，完成后校验 SHA-256 与安装包格式。</span>
+            <span>官方直连、多条加速线路与 CDN 镜像会自动切换；断网后保留进度并自动重试，完成后校验 SHA-256 与安装包格式。</span>
           </div>
         )}
       </div>

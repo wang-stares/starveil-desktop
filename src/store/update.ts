@@ -1,6 +1,7 @@
 import { create } from "zustand";
 import { api } from "../lib/tauri";
 import type { UpdateInfo, UpdateProgress } from "../lib/types";
+import { MAX_UPDATE_AUTO_RETRIES, updateRetryDelay } from "../lib/update";
 import { useApp } from "./app";
 
 export type UpdatePhase =
@@ -66,6 +67,21 @@ interface UpdateStore {
 let initialized = false;
 let downloadToken = 0;
 let cancelRequested = false;
+let retryTimer: number | null = null;
+let downloadRetries = 0;
+
+const MAX_AUTO_RETRIES = MAX_UPDATE_AUTO_RETRIES;
+
+function clearRetryTimer() {
+  if (retryTimer != null) {
+    window.clearTimeout(retryTimer);
+    retryTimer = null;
+  }
+}
+
+function trimTailPunct(text: string): string {
+  return text.replace(/[。.；;，,\s]+$/u, "");
+}
 
 export const useUpdate = create<UpdateStore>((set, get) => ({
   dialogOpen: false,
@@ -140,6 +156,8 @@ export const useUpdate = create<UpdateStore>((set, get) => ({
 
     downloadToken += 1;
     cancelRequested = false;
+    clearRetryTimer();
+    downloadRetries = 0;
     set({ phase: "checking", error: null, progress: null, cancelling: false });
     try {
       const info = await api.checkUpdate();
@@ -179,6 +197,10 @@ export const useUpdate = create<UpdateStore>((set, get) => ({
     if (!info?.available || !info.asset) return;
     if (["downloading", "verifying", "ready"].includes(st.phase)) return;
 
+    if (!auto) {
+      clearRetryTimer();
+      downloadRetries = 0;
+    }
     const token = ++downloadToken;
     cancelRequested = false;
     const prev = st.progress;
@@ -205,6 +227,8 @@ export const useUpdate = create<UpdateStore>((set, get) => ({
         sources: info.sources,
       });
       if (token !== downloadToken) return;
+      clearRetryTimer();
+      downloadRetries = 0;
       const size = info.asset.size;
       set({
         phase: "ready",
@@ -220,10 +244,34 @@ export const useUpdate = create<UpdateStore>((set, get) => ({
       if (token !== downloadToken) return;
       const msg = errorMessage(err);
       if (cancelRequested || msg.includes("取消")) {
+        clearRetryTimer();
         set({ phase: "available", error: null, cancelling: false });
         return;
       }
-      set({ phase: "error", error: msg, cancelling: false });
+      const base = trimTailPunct(msg);
+      if (downloadRetries < MAX_AUTO_RETRIES) {
+        downloadRetries += 1;
+        const delay = updateRetryDelay(downloadRetries);
+        const seconds = Math.max(1, Math.round(delay / 1000));
+        clearRetryTimer();
+        retryTimer = window.setTimeout(() => {
+          retryTimer = null;
+          const cur = get();
+          if (cancelRequested || cur.phase !== "error" || !cur.info?.available) return;
+          void cur.startDownload(true);
+        }, delay);
+        set({
+          phase: "error",
+          error: `${base}；已保留下载进度，${seconds} 秒后自动继续重试（第 ${downloadRetries}/${MAX_AUTO_RETRIES} 次）`,
+          cancelling: false,
+        });
+      } else {
+        set({
+          phase: "error",
+          error: `${base}；自动重试已达上限，请点击「继续下载」手动重试，已下载部分不会丢失。`,
+          cancelling: false,
+        });
+      }
     }
   },
 
@@ -231,6 +279,8 @@ export const useUpdate = create<UpdateStore>((set, get) => ({
     const st = get();
     if (!["downloading", "verifying"].includes(st.phase)) return;
     cancelRequested = true;
+    clearRetryTimer();
+    downloadRetries = 0;
     set({ cancelling: true });
     void api.cancelUpdateDownload();
   },

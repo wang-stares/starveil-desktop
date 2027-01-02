@@ -24,13 +24,18 @@ const RELEASES_LIST_URL: &str = "https://api.github.com/repos/wang-stares/starve
 const RELEASE_TAG_API_PREFIX: &str = "https://api.github.com/repos/wang-stares/starveil-desktop/releases/tags/";
 const CHANGELOG_RAW_URL: &str = "https://raw.githubusercontent.com/wang-stares/starveil-desktop/main/CHANGELOG.md";
 const RELEASES_ATOM_URL: &str = "https://github.com/wang-stares/starveil-desktop/releases.atom";
-const API_FALLBACK_PREFIXES: &[&str] = &["https://gh-proxy.com/", "https://gh-proxy.org/"];
+const API_FALLBACK_PREFIXES: &[&str] = &[
+    "https://gh-proxy.com/",
+    "https://gh-proxy.org/",
+    "https://tvv.tw/",
+];
+const CDN_MIRROR_PREFIX: &str = "https://aka.doubaocdn.com/s/";
 /// 开发阶段版本号硬上限：只允许 0.x，1.0.0 及以上既不会被更新器选择，也不允许发布。
 pub const DEV_VERSION_MAJOR_EXCLUSIVE: u64 = 1;
 const RELEASE_DOWNLOAD_PREFIX: &str = "https://github.com/wang-stares/starveil-desktop/releases/download/";
 /// 每个分块 2 MiB：既能让单连接不必从头传完，也方便失败时按块续传。
 const CHUNK_BYTES: u64 = 2 * 1024 * 1024;
-const MAX_SOURCES: usize = 8;
+const MAX_SOURCES: usize = 12;
 const CONNECT_TIMEOUT_MS: u32 = 5_000;
 const READ_TIMEOUT_MS: u32 = 8_000;
 /// 更新检查有多个候选线路并发探测，单条线路没必要等太久，避免拖慢设置页显示结果。
@@ -45,7 +50,8 @@ const MAX_FAILURES_PER_SOURCE: u32 = 2;
 /// 块越小，线路抖动时丢掉的未完成数据越少，也能让重试更快接上。
 const PARALLEL_BLOCK_BYTES: u64 = 256 * 1024;
 const PARALLEL_WORKERS: usize = 8;
-const PARALLEL_BLOCK_ROUNDS: u32 = 5;
+/// 连续这么久没有任何新数据读到才判定下载失败并留给自动重试，短暂断网 / 换线期间会自动死磕恢复。
+const DOWNLOAD_STALL_TIMEOUT_MS: u64 = 120_000;
 const PROBE_BYTES: u64 = 128 * 1024;
 const PROBE_MAX_MS: u64 = 4_500;
 
@@ -56,7 +62,10 @@ const MIRRORS: &[(&str, &str, &str)] = &[
     ("github-direct", "GitHub 官方直连", ""),
     ("gh-proxy-com", "gh-proxy.com 加速线路", "https://gh-proxy.com/"),
     ("gh-proxy-org", "gh-proxy.org 加速线路", "https://gh-proxy.org/"),
-    ("ghproxy-net", "ghproxy.net 加速线路", "https://ghproxy.net/"),
+    ("fastgit", "fastgit.cc 加速线路", "https://fastgit.cc/"),
+    ("kdns", "kdns.fr 加速线路", "https://xsadwsd.kdns.fr/"),
+    ("ednovas", "ednovas.xyz 加速线路", "https://github.ednovas.xyz/"),
+    ("tvv", "tvv.tw 加速线路", "https://tvv.tw/"),
 ];
 
 fn append_cache_buster(url: &str, nonce: u128) -> String {
@@ -378,9 +387,41 @@ fn has_pe_magic(bytes: &[u8]) -> bool {
     bytes.len() >= 2 && bytes[0] == b'M' && bytes[1] == b'Z'
 }
 
+fn is_allowed_cdn_mirror(url: &str) -> bool {
+    let Some(token) = url.strip_prefix(CDN_MIRROR_PREFIX) else { return false };
+    !token.is_empty()
+        && token.len() <= 64
+        && token.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+}
+
+/// 从 Release 正文的隐藏注释里读出发布时声明的备用镜像：
+/// `<!-- starveil-mirror: https://aka.doubaocdn.com/s/xxxx -->`。
+fn extract_declared_mirrors(notes: &str) -> Vec<UpdateSource> {
+    const MARKER: &str = "<!-- starveil-mirror:";
+    let mut out: Vec<UpdateSource> = Vec::new();
+    let mut rest = notes;
+    while let Some(pos) = rest.find(MARKER) {
+        let after = &rest[pos + MARKER.len()..];
+        let Some(end) = after.find("-->") else { break };
+        let url = after[..end].trim();
+        if is_allowed_cdn_mirror(url) && !out.iter().any(|s| s.url == url) {
+            out.push(UpdateSource {
+                id: "starveil-cdn".into(),
+                label: "星幕 CDN 加速线路".into(),
+                url: url.to_string(),
+            });
+        }
+        rest = &after[end + 3..];
+    }
+    out
+}
+
 fn is_allowed_source_url(url: &str) -> bool {
     if !url.starts_with("https://") {
         return false;
+    }
+    if is_allowed_cdn_mirror(url) {
+        return true;
     }
     if let Some(rest) = url.strip_prefix(RELEASE_DOWNLOAD_PREFIX) {
         return !rest.is_empty() && !rest.contains("..");
@@ -451,16 +492,27 @@ fn update_info_from_release(release: GhRelease, current: &str) -> Result<UpdateI
     if available && asset.is_none() {
         return Err("最新版本的安装包下载地址无效".into());
     }
-    let sources = match &asset {
+    let notes = release.body.unwrap_or_default();
+    let mut sources = match &asset {
         Some(a) => build_sources(&a.url)?,
         None => Vec::new(),
     };
+    // 发布时在正文里声明的直达镜像（如豆包 CDN）排在内置线路之后作为兜底；
+    // 所有下载仍强制校验 GitHub Release 给出的文件大小与 SHA-256。
+    for mirror in extract_declared_mirrors(&notes) {
+        if sources.len() >= MAX_SOURCES {
+            break;
+        }
+        if !sources.iter().any(|s| s.url == mirror.url) {
+            sources.push(mirror);
+        }
+    }
     Ok(UpdateInfo {
         current_version: normalize_version(current).unwrap_or_else(|| current.to_string()),
         latest_version: latest_core,
         available,
         release_name: release.name.unwrap_or_default(),
-        notes: release.body.unwrap_or_default(),
+        notes,
         published_at: release.published_at.unwrap_or_default(),
         release_url: release
             .html_url
@@ -1251,6 +1303,44 @@ struct BlockLedger {
     mask: File,
 }
 
+/// 单条线路连错后的冷却时间：0.5s 起步逐次翻倍，最多 8s，避免一条死线路被 8 条连接反复撞，同时过几秒又会重新试用。
+fn source_cooldown_ms(failures: u32) -> u64 {
+    let shift = failures.saturating_sub(1).min(4);
+    (500u64.saturating_mul(1u64 << shift)).min(8_000)
+}
+
+#[cfg(windows)]
+struct SourceHealth {
+    failures: AtomicU32,
+    cooldown_until_ms: AtomicU64,
+}
+
+#[cfg(windows)]
+impl SourceHealth {
+    fn new() -> Self {
+        Self { failures: AtomicU32::new(0), cooldown_until_ms: AtomicU64::new(0) }
+    }
+
+    fn is_ready(&self, now_ms: u64) -> bool {
+        now_ms >= self.cooldown_until_ms.load(AtomicOrdering::SeqCst)
+    }
+
+    fn remaining_cooldown(&self, now_ms: u64) -> u64 {
+        self.cooldown_until_ms.load(AtomicOrdering::SeqCst).saturating_sub(now_ms)
+    }
+
+    fn note_failure(&self, now_ms: u64) {
+        let count = self.failures.fetch_add(1, AtomicOrdering::SeqCst).saturating_add(1);
+        let until = now_ms.saturating_add(source_cooldown_ms(count));
+        self.cooldown_until_ms.store(until, AtomicOrdering::SeqCst);
+    }
+
+    fn note_success(&self) {
+        self.failures.store(0, AtomicOrdering::SeqCst);
+        self.cooldown_until_ms.store(0, AtomicOrdering::SeqCst);
+    }
+}
+
 /// 并发探测各下载源的首段速度，按从快到慢返回 source 下标；失败的源排在最后兜底。
 #[cfg(windows)]
 fn rank_sources_by_probe(sources: &[UpdateSource], cancel: &AtomicBool) -> Vec<usize> {
@@ -1321,6 +1411,8 @@ fn fetch_block_range(
     file: &mut File,
     cancel: &AtomicBool,
     stop: &AtomicBool,
+    clock_start: &Instant,
+    activity_ms: &AtomicU64,
 ) -> Result<(), String> {
     let range = format!("bytes={start}-{end}");
     let headers = [("Accept", "*/*"), ("Range", range.as_str())];
@@ -1361,13 +1453,15 @@ fn fetch_block_range(
         }
         file.write_all(&buf[..n]).map_err(|e| format!("写入安装包失败：{e}"))?;
         written += n as u64;
+        activity_ms.store(clock_start.elapsed().as_millis() as u64, AtomicOrdering::SeqCst);
     }
     Ok(())
 }
 
 /// 并行分段下载：先并发测速选出最快的线路，再用 8 条连接同时拉不同分块。
 /// 每块完成即写入 `.mask` 位图，取消、断网或进程退出后都能按块续传；
-/// 当前线路失败时只重试这一块并自动切到下一条线路，其它已完成的块不受影响。
+/// 单条线路失败进入短冷却后自动换线，单块暂时卡住时会在后台持续换线重试，
+/// 直到恢复或连续两分钟没有任何新数据才返回错误，交给界面自动重试继续续传。
 #[cfg(windows)]
 fn download_parallel(
     app: &AppHandle,
@@ -1425,7 +1519,8 @@ fn download_parallel(
     mask_file.write_all(&mask_bytes).map_err(|e| format!("无法保存下载进度：{e}"))?;
     let _ = mask_file.flush();
 
-    let missing: Vec<usize> = completed.iter().enumerate().filter_map(|(i, b)| if *b { None } else { Some(i) }).collect();
+    let missing: Vec<usize> =
+        completed.iter().enumerate().filter_map(|(i, b)| if *b { None } else { Some(i) }).collect();
     let initial_done: u64 = completed
         .iter()
         .enumerate()
@@ -1447,7 +1542,9 @@ fn download_parallel(
     let preferred = AtomicUsize::new(order.first().copied().unwrap_or(0));
     let failed: Mutex<Option<String>> = Mutex::new(None);
     let stop = AtomicBool::new(false);
-    let source_failures: Vec<AtomicU32> = (0..req.sources.len()).map(|_| AtomicU32::new(0)).collect();
+    let health: Vec<SourceHealth> = (0..req.sources.len()).map(|_| SourceHealth::new()).collect();
+    let clock_start = Instant::now();
+    let activity_ms = AtomicU64::new(0);
     let workers = PARALLEL_WORKERS.min(missing_len);
 
     std::thread::scope(|scope| {
@@ -1462,7 +1559,9 @@ fn download_parallel(
         let failed_ref = &failed;
         let stop_ref = &stop;
         let missing_ref = &missing;
-        let failures_ref = &source_failures;
+        let health_ref = &health;
+        let clock_ref = &clock_start;
+        let activity_ref = &activity_ms;
 
         scope.spawn(move || {
             let mut last_bytes = done_ref.load(AtomicOrdering::SeqCst);
@@ -1476,8 +1575,19 @@ fn download_parallel(
                 let delta = now_bytes.saturating_sub(last_bytes);
                 let raw = delta as f64 / dt;
                 smoothed = if smoothed <= 0.0 { raw } else { smoothed * 0.55 + raw * 0.45 };
-                let label = format!("{} · 并行加速", sources[preferred_ref.load(AtomicOrdering::SeqCst)].label);
-                emit_progress(app_ref, "downloading", None, &label, now_bytes, total, smoothed.max(0.0) as u64);
+                let now_ms = clock_ref.elapsed().as_millis() as u64;
+                let stalled = now_ms
+                    .saturating_sub(activity_ref.load(AtomicOrdering::SeqCst))
+                    > 5_000;
+                let (label, speed) = if stalled {
+                    ("网络波动，正在自动换线重试（进度已保留）".to_string(), 0)
+                } else {
+                    (
+                        format!("{} · 并行加速", sources[preferred_ref.load(AtomicOrdering::SeqCst)].label),
+                        smoothed.max(0.0) as u64,
+                    )
+                };
+                emit_progress(app_ref, "downloading", None, &label, now_bytes, total, speed);
                 last_bytes = now_bytes;
                 last_tick = now;
                 if stop_ref.load(AtomicOrdering::SeqCst)
@@ -1514,31 +1624,57 @@ fn download_parallel(
                     let (start, end) = parallel_block_span(block_index, total, PARALLEL_BLOCK_BYTES);
                     let mut block_ok = false;
                     let mut last_error = String::new();
-                    // 单个分块最多轮询 5 轮：每轮把仍可用的线路都试一遍，
-                    // 中间退避 0.25s → 2s；瞬断几秒后自动续上这一块，不拖累已完成的块。
-                    for round in 0..PARALLEL_BLOCK_ROUNDS {
+                    let mut attempts: u32 = 0;
+                    loop {
                         if cancel.load(AtomicOrdering::SeqCst) || stop_ref.load(AtomicOrdering::SeqCst) {
                             break;
                         }
-                        // 连续失败两次的线路暂时跳过；全部线路都在失败时清零计数重新轮询。
+                        let now_ms = clock_ref.elapsed().as_millis() as u64;
+                        let idle_ms = now_ms.saturating_sub(activity_ref.load(AtomicOrdering::SeqCst));
+                        if idle_ms > DOWNLOAD_STALL_TIMEOUT_MS {
+                            let mut slot = failed_ref.lock().unwrap();
+                            if slot.is_none() {
+                                let detail = if last_error.is_empty() {
+                                    "网络连接中断".to_string()
+                                } else {
+                                    last_error.clone()
+                                };
+                                *slot = Some(format!(
+                                    "网络暂时不可用（{detail}）。已保留下载进度，稍后会自动继续重试。"
+                                ));
+                            }
+                            stop_ref.store(true, AtomicOrdering::SeqCst);
+                            break;
+                        }
+                        // 本轮只尝试不在冷却期的线路；全部都在冷却时等最快恢复的那条，避免空转撞死线路。
                         let mut local_order: Vec<usize> = order_ref
                             .iter()
                             .copied()
-                            .filter(|si| failures_ref[*si].load(AtomicOrdering::SeqCst) < 2)
+                            .filter(|si| health_ref[*si].is_ready(now_ms))
                             .collect();
                         if local_order.is_empty() {
-                            for counter in failures_ref.iter() {
-                                counter.store(0, AtomicOrdering::SeqCst);
+                            let wait_ms = health_ref
+                                .iter()
+                                .map(|h| h.remaining_cooldown(now_ms))
+                                .min()
+                                .unwrap_or(100)
+                                .clamp(50, 400);
+                            let deadline = Instant::now() + Duration::from_millis(wait_ms);
+                            while Instant::now() < deadline
+                                && !cancel.load(AtomicOrdering::SeqCst)
+                                && !stop_ref.load(AtomicOrdering::SeqCst)
+                            {
+                                std::thread::sleep(Duration::from_millis(25));
                             }
-                            local_order = order_ref.clone();
+                            continue;
                         }
                         let best = preferred_ref.load(AtomicOrdering::SeqCst);
+                        let candidates = local_order.len();
                         if let Some(idx) = local_order.iter().position(|s| *s == best) {
                             local_order.rotate_left(idx);
-                        } else if round == 0 && local_order.len() > 1 {
-                            // 首选线路正被其它连接使用时，从下一条可靠线路开始分担。
-                            let start_i = worker_id % local_order.len();
-                            local_order.rotate_left(start_i);
+                        } else if attempts == 0 && candidates > 1 {
+                            // 首选线路正被其它连接使用时，从下一条可用线路开始分担。
+                            local_order.rotate_left(worker_id % candidates);
                         }
                         for si_pos in 0..local_order.len() {
                             if cancel.load(AtomicOrdering::SeqCst) || stop_ref.load(AtomicOrdering::SeqCst) {
@@ -1546,9 +1682,19 @@ fn download_parallel(
                             }
                             let si = local_order[si_pos];
                             let source = &sources[si];
-                            match fetch_block_range(source, start, end, total, &mut file, cancel, stop_ref) {
+                            match fetch_block_range(
+                                source,
+                                start,
+                                end,
+                                total,
+                                &mut file,
+                                cancel,
+                                stop_ref,
+                                clock_ref,
+                                activity_ref,
+                            ) {
                                 Ok(()) => {
-                                    failures_ref[si].store(0, AtomicOrdering::SeqCst);
+                                    health_ref[si].note_success();
                                     {
                                         let mut led = ledger_ref.lock().unwrap();
                                         if !led.completed[block_index] {
@@ -1562,6 +1708,8 @@ fn download_parallel(
                                         }
                                     }
                                     preferred_ref.store(si, AtomicOrdering::SeqCst);
+                                    activity_ref
+                                        .store(clock_ref.elapsed().as_millis() as u64, AtomicOrdering::SeqCst);
                                     block_ok = true;
                                     break;
                                 }
@@ -1569,41 +1717,39 @@ fn download_parallel(
                                     if cancel.load(AtomicOrdering::SeqCst) || stop_ref.load(AtomicOrdering::SeqCst) {
                                         break;
                                     }
-                                    failures_ref[si].fetch_add(1, AtomicOrdering::SeqCst);
+                                    let failed_at = clock_ref.elapsed().as_millis() as u64;
+                                    health_ref[si].note_failure(failed_at);
                                     last_error = format!("{}：{}", source.label, err);
                                     if preferred_ref.load(AtomicOrdering::SeqCst) == si {
-                                        let next_pref = local_order
+                                        let next_pref = order_ref
                                             .iter()
                                             .copied()
-                                            .find(|other| *other != si && failures_ref[*other].load(AtomicOrdering::SeqCst) < 2)
+                                            .find(|other| {
+                                                *other != si && health_ref[*other].is_ready(failed_at)
+                                            })
                                             .unwrap_or(si);
                                         preferred_ref.store(next_pref, AtomicOrdering::SeqCst);
                                     }
                                 }
                             }
                         }
-                        if block_ok || cancel.load(AtomicOrdering::SeqCst) || stop_ref.load(AtomicOrdering::SeqCst) {
+                        if block_ok
+                            || cancel.load(AtomicOrdering::SeqCst)
+                            || stop_ref.load(AtomicOrdering::SeqCst)
+                        {
                             break;
                         }
-                        let backoff = parallel_retry_backoff_ms(round);
+                        attempts = attempts.saturating_add(1);
+                        let backoff = parallel_retry_backoff_ms(attempts.saturating_sub(1)).min(1_500);
                         let deadline = Instant::now() + Duration::from_millis(backoff);
                         while Instant::now() < deadline
                             && !cancel.load(AtomicOrdering::SeqCst)
                             && !stop_ref.load(AtomicOrdering::SeqCst)
                         {
-                            std::thread::sleep(Duration::from_millis(50));
+                            std::thread::sleep(Duration::from_millis(25));
                         }
                     }
                     if !block_ok {
-                        if !cancel.load(AtomicOrdering::SeqCst) && !stop_ref.load(AtomicOrdering::SeqCst) {
-                            let mut slot = failed_ref.lock().unwrap();
-                            if slot.is_none() {
-                                *slot = Some(format!(
-                                    "分块下载连续重试 {PARALLEL_BLOCK_ROUNDS} 轮仍未完成（{last_error}）。已下载的部分会保留，重试可继续。"
-                                ));
-                            }
-                            stop_ref.store(true, AtomicOrdering::SeqCst);
-                        }
                         break;
                     }
                 }
@@ -1620,7 +1766,7 @@ fn download_parallel(
     let done = done_bytes.load(AtomicOrdering::SeqCst);
     if done < total {
         return Err(format!(
-            "分块下载未完成（{done}/{total} 字节）。已下载的部分会保留，重试可继续。"
+            "下载暂停（{done}/{total} 字节）。已下载的部分会保留，稍后会自动继续。"
         ));
     }
     emit_progress(app, "downloading", None, "安装包下载完成", total, total, 0);
@@ -1848,9 +1994,33 @@ mod tests {
         assert!(info.sources.iter().all(|s| is_allowed_source_url(&s.url)));
         assert!(info.sources.iter().all(|s| !s.url.contains("ghproxy.cfd")));
         assert!(info.sources.iter().all(|s| s.label != "ghproxy.cfd 镜像"));
+        assert!(info.sources.iter().all(|s| !s.url.contains("ghproxy.net")));
+        assert!(info.sources.iter().any(|s| s.url.starts_with("https://fastgit.cc/")));
 
         let same = parse_release_json(SAMPLE.as_bytes(), "0.4.0").unwrap();
         assert!(!same.available);
+    }
+
+    #[test]
+    fn extracts_declared_cdn_mirror_from_release_body() {
+        let body = SAMPLE.replace(
+            "## 新功能\n- 自动更新与多源测速下载",
+            "更新说明\n\n<!-- starveil-mirror: https://aka.doubaocdn.com/s/AbCd_123-x -->",
+        );
+        let info = parse_release_json(body.as_bytes(), "0.3.2").unwrap();
+        let cdn: Vec<_> = info.sources.iter().filter(|s| s.id == "starveil-cdn").collect();
+        assert_eq!(cdn.len(), 1);
+        assert_eq!(cdn[0].url, "https://aka.doubaocdn.com/s/AbCd_123-x");
+        assert!(cdn[0].label.contains("CDN"));
+        assert!(is_allowed_source_url(&cdn[0].url));
+        assert!(info.sources.iter().all(|s| is_allowed_source_url(&s.url)));
+
+        let bad = SAMPLE.replace(
+            "## 新功能\n- 自动更新与多源测速下载",
+            "更新说明\n\n<!-- starveil-mirror: https://evil.example.com/s/token -->",
+        );
+        let info = parse_release_json(bad.as_bytes(), "0.3.2").unwrap();
+        assert!(info.sources.iter().all(|s| s.id != "starveil-cdn"));
     }
 
     #[test]
@@ -1869,15 +2039,19 @@ mod tests {
             "https://gh-proxy.com/https://github.com/wang-stares/starveil-desktop/releases/download/v0.4.0/StarVeil_0.4.0_x64-setup.exe"
         ));
         assert!(is_allowed_source_url(
-            "https://ghproxy.net/https://github.com/wang-stares/starveil-desktop/releases/download/v0.4.0/StarVeil_0.4.0_x64-setup.exe"
+            "https://fastgit.cc/https://github.com/wang-stares/starveil-desktop/releases/download/v0.4.0/StarVeil_0.4.0_x64-setup.exe"
         ));
+        assert!(is_allowed_source_url("https://aka.doubaocdn.com/s/AbCd_123-x"));
+        assert!(!is_allowed_source_url("https://aka.doubaocdn.com/s/../evil"));
+        assert!(!is_allowed_source_url("https://aka.doubaocdn.com/other/abc"));
+        assert!(!is_allowed_source_url("http://aka.doubaocdn.com/s/abc"));
         assert!(!is_allowed_source_url(
             "https://ghproxy.cfd/https://github.com/wang-stares/starveil-desktop/releases/download/v0.4.0/StarVeil_0.4.0_x64-setup.exe"
         ));
         assert!(!is_allowed_source_url("https://evil.example.com/file.exe"));
         assert!(!is_allowed_source_url("http://github.com/wang-stares/starveil-desktop/releases/download/x.exe"));
         assert!(!is_allowed_source_url(
-            "https://ghproxy.net/https://github.com/other/repo/releases/download/v1/a.exe"
+            "https://fastgit.cc/https://github.com/other/repo/releases/download/v1/a.exe"
         ));
         assert!(is_safe_asset_name("StarVeil_0.4.0_x64-setup.exe"));
         assert!(!is_safe_asset_name("../evil.exe"));
@@ -1897,19 +2071,20 @@ mod tests {
     #[test]
     fn builds_fallback_api_urls() {
         let urls = update_api_urls();
-        assert_eq!(urls.len(), 3);
+        assert_eq!(urls.len(), API_FALLBACK_PREFIXES.len() + 1);
         assert!(urls[0].starts_with("https://api.github.com/"));
         assert!(urls[1].starts_with("https://gh-proxy.com/https://api.github.com/"));
         assert!(urls[2].starts_with("https://gh-proxy.org/https://api.github.com/"));
+        assert!(urls[3].starts_with("https://tvv.tw/https://api.github.com/"));
 
         let list = release_list_api_urls(12345);
-        assert_eq!(list.len(), 3);
+        assert_eq!(list.len(), API_FALLBACK_PREFIXES.len() + 1);
         assert!(list[0].contains("/releases?per_page=30&_=12345"));
         assert!(list[1].starts_with("https://gh-proxy.com/https://api.github.com/"));
         assert!(list[2].starts_with("https://gh-proxy.org/https://api.github.com/"));
 
         let latest = latest_api_urls(12345);
-        assert_eq!(latest.len(), 3);
+        assert_eq!(latest.len(), API_FALLBACK_PREFIXES.len() + 1);
         assert!(latest.iter().all(|u| u.ends_with("/releases/latest?_=12345")));
     }
 
@@ -1950,11 +2125,11 @@ mod tests {
     #[test]
     fn builds_tag_and_signal_urls() {
         let tags = release_tag_api_urls("0.21.4", 999);
-        assert_eq!(tags.len(), 3);
+        assert_eq!(tags.len(), API_FALLBACK_PREFIXES.len() + 1);
         assert!(tags[0].starts_with("https://api.github.com/repos/wang-stares/starveil-desktop/releases/tags/v0.21.4?_=999"));
         assert!(tags[1].starts_with("https://gh-proxy.com/https://api.github.com/"));
         let changelog = changelog_urls(999);
-        assert_eq!(changelog.len(), 3);
+        assert_eq!(changelog.len(), API_FALLBACK_PREFIXES.len() + 1);
         assert!(changelog[0].starts_with("https://raw.githubusercontent.com/wang-stares/starveil-desktop/main/CHANGELOG.md?_=999"));
         assert!(changelog[1].starts_with("https://gh-proxy.com/https://raw.githubusercontent.com/"));
         assert!(changelog.iter().all(|u| !u.contains("jsdelivr")));
@@ -1993,6 +2168,12 @@ mod tests {
         assert_eq!(parallel_retry_backoff_ms(2), 1_000);
         assert_eq!(parallel_retry_backoff_ms(3), 2_000);
         assert_eq!(parallel_retry_backoff_ms(9), 2_000);
+        assert_eq!(source_cooldown_ms(1), 500);
+        assert_eq!(source_cooldown_ms(2), 1_000);
+        assert_eq!(source_cooldown_ms(3), 2_000);
+        assert_eq!(source_cooldown_ms(4), 4_000);
+        assert_eq!(source_cooldown_ms(5), 8_000);
+        assert_eq!(source_cooldown_ms(20), 8_000);
     }
 
     #[test]
