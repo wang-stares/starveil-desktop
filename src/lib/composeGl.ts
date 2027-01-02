@@ -238,6 +238,8 @@ interface VideoSlot {
   tex: WebGLTexture;
   src: FrameSource;
   key: string;
+  width: number;
+  height: number;
 }
 
 function compileShader(gl: WebGL2RenderingContext, type: number, source: string): WebGLShader {
@@ -354,7 +356,8 @@ export class StageGlRenderer {
     this.canvas = canvas;
     const gl = canvas.getContext("webgl2", {
       alpha: false,
-      antialias: true,
+      // 圆角、遮罩都在片元着色器里按像素算好了，不需要 MSAA；关闭抗锯齿能明显降低合成开销。
+      antialias: false,
       depth: false,
       stencil: false,
       premultipliedAlpha: true,
@@ -389,8 +392,8 @@ export class StageGlRenderer {
     this.initNoise();
     this.bgTex = this.makeTexture(gl.TEXTURE0, gl.CLAMP_TO_EDGE);
     this.videoSlots = [
-      { tex: this.makeTexture(gl.TEXTURE0, gl.CLAMP_TO_EDGE), src: null, key: "" },
-      { tex: this.makeTexture(gl.TEXTURE1, gl.CLAMP_TO_EDGE), src: null, key: "" },
+      { tex: this.makeTexture(gl.TEXTURE0, gl.CLAMP_TO_EDGE), src: null, key: "", width: 0, height: 0 },
+      { tex: this.makeTexture(gl.TEXTURE1, gl.CLAMP_TO_EDGE), src: null, key: "", width: 0, height: 0 },
     ];
 
     this.lostHandler = (e: Event) => {
@@ -568,7 +571,14 @@ export class StageGlRenderer {
     gl.bindTexture(gl.TEXTURE_2D, rec.tex);
     gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
     gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false);
-    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, src as TexImageSource);
+    if (rec.width === w && rec.height === h) {
+      // 尺寸不变时只更新像素，避免每帧 texImage2D 重新分配纹理存储。
+      gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, gl.RGBA, gl.UNSIGNED_BYTE, src as TexImageSource);
+    } else {
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, src as TexImageSource);
+      rec.width = w;
+      rec.height = h;
+    }
     rec.src = src;
     rec.key = key;
   }

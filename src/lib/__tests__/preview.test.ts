@@ -345,6 +345,45 @@ describe("PreviewEngine 播放与定位", () => {
     expect(h.engine.isPlaying()).toBe(false);
   });
 
+  it("画面在正常推进时，即使 readyState 短暂为 2 也不会误报缓冲", () => {
+    const project = makeProject();
+    const h = harness(project, 0);
+    h.engine.start(h.params({ t: 0 }), 0);
+    h.run(2);
+    h.a.readyState = 2;
+    h.run(20);
+    expect(h.a.currentTime).toBeGreaterThan(0.4);
+    expect(h.engine.isBuffering()).toBe(false);
+  });
+
+  it("画面停住超过 220ms 才显示缓冲，恢复推进后立即消失", () => {
+    const project = makeProject();
+    const h = harness(project, 0);
+    const p = h.params();
+    h.engine.start(p, 0);
+    let now = 1000;
+    const dt = 1 / 30;
+    const step = (n: number) => {
+      for (let i = 0; i < n; i += 1) {
+        h.a.frame(dt);
+        h.b.frame(dt);
+        now += dt * 1000;
+        h.engine.tick(p, now);
+      }
+    };
+    step(5);
+    expect(h.engine.isBuffering()).toBe(false);
+    h.a.playbackRate = 0; // 画面时间停住，但视频元素没有 paused
+    step(3);
+    expect(h.engine.isBuffering()).toBe(false);
+    step(8);
+    expect(h.engine.isBuffering()).toBe(true);
+    h.a.playbackRate = 1;
+    step(2);
+    expect(h.a.currentTime).toBeGreaterThan(0.1);
+    expect(h.engine.isBuffering()).toBe(false);
+  });
+
   it("起播后视频被浏览器暂停，隔 1.5 秒会重新 play 恢复播放", () => {
     const project = makeProject();
     const h = harness(project, 0);

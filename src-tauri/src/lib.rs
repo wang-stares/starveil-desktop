@@ -5,6 +5,7 @@ pub mod exporter;
 mod library;
 pub mod ffmpeg;
 pub mod input_hook;
+pub mod media_server;
 pub mod model;
 pub mod presenter;
 pub mod recorder;
@@ -66,6 +67,7 @@ pub fn run() {
             commands::preview_file,
             commands::ensure_project_preview,
             commands::ensure_asset_preview,
+            commands::project_media_url,
             commands::import_video,
             commands::add_video_asset,
             commands::inspect_import_videos,

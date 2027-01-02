@@ -293,7 +293,14 @@ fn has_compat_preview(dir: &std::path::Path) -> bool {
 
 /// 兼容预览缓存版本。旧版本生成的高分辨率 / 高帧率预览没有缓存标记，
 /// 首次打开时会按新参数重新生成更轻的流媒体代理，避免一直复用又大又卡的旧文件。
-const PREVIEW_CACHE_VERSION: u64 = 2;
+const PREVIEW_CACHE_VERSION: u64 = 3;
+
+/// 预览代理的上限：长边 1280、帧率 31、平均码率 10Mbps。
+/// 1080p 原片在 WebView2 里逐帧上传给 WebGL 合成时仍然偏重，编辑器预览统一用更轻的代理保证流畅；
+/// 导出仍使用原素材，不受影响。
+const PREVIEW_MAX_LONG: u32 = 1280;
+const PREVIEW_MAX_FPS: f64 = 31.0;
+const PREVIEW_MAX_MBPS: f64 = 10.0;
 
 fn file_signature(path: &Path) -> Option<(u64, u64)> {
     let meta = std::fs::metadata(path).ok()?;
@@ -350,7 +357,7 @@ fn preview_scale_filter(width: u32, height: u32, fps: f64) -> String {
     } else {
         "scale='min(1280,iw)':-2:flags=fast_bilinear".to_string()
     };
-    if fps > 31.0 {
+    if fps > PREVIEW_MAX_FPS {
         format!("fps=30,{scale}")
     } else {
         scale
@@ -415,17 +422,17 @@ pub async fn preview_file(app: AppHandle, project_id: String) -> Result<String, 
 }
 
 /// 原始素材是否足够“轻”，可以直接交给 WebView2 预览：
-/// 长边不超过 1920、帧率不超过 31fps、平均码率不超过 16Mbps；否则先生成 720p / 30 的代理。
+/// 长边不超过 1280、帧率不超过 31fps、平均码率不超过 10Mbps；否则先生成 720p / 30 的代理。
 fn preview_source_is_light(meta: &VideoMeta, file_bytes: u64) -> bool {
     if meta.width == 0 || meta.height == 0 {
         return false;
     }
-    if meta.width.max(meta.height) > 1920 || meta.fps > 31.0 {
+    if meta.width.max(meta.height) > PREVIEW_MAX_LONG || meta.fps > PREVIEW_MAX_FPS {
         return false;
     }
     if meta.duration.is_finite() && meta.duration > 0.1 {
         let mbps = (file_bytes as f64 * 8.0) / meta.duration / 1_000_000.0;
-        if mbps > 16.0 {
+        if mbps > PREVIEW_MAX_MBPS {
             return false;
         }
     }
@@ -482,8 +489,9 @@ fn ensure_preview_file(
             if let Ok(pm) = probe_video(ffmpeg, &out) {
                 let covers = pm.duration <= 0.0 || pm.duration >= meta.duration * 0.92;
                 if pm.video_codec == "h264"
-                    && pm.width.max(pm.height) <= 1920
-                    && pm.fps <= 31.0
+                    && matches!(pm.pixel_format.as_str(), "yuv420p" | "yuvj420p")
+                    && pm.width.max(pm.height) <= PREVIEW_MAX_LONG
+                    && pm.fps <= PREVIEW_MAX_FPS
                     && covers
                 {
                     write_preview_marker(dir, src, preview_name);
@@ -616,6 +624,25 @@ pub async fn ensure_asset_preview(
     })
     .await
     .map_err(|e| format!("准备素材预览失败: {e}"))?
+}
+
+/// 为工程目录内已经准备好的预览视频 / 配乐登记一个本机流媒体地址。
+/// 视频走本地 HTTP Range 流，比 asset 协议整文件读入内存更适合大文件预读与拖动。
+#[tauri::command]
+pub async fn project_media_url(app: AppHandle, project_id: String, file: String) -> Result<String, String> {
+    if !valid_id(&project_id) {
+        return Err("工程 ID 不合法".into());
+    }
+    let name = file.trim();
+    if name.is_empty() || name.contains('/') || name.contains('\\') || name.contains("..") {
+        return Err("媒体文件名不合法".into());
+    }
+    let dir = projects_root(&app)?.join(&project_id);
+    let path = dir.join(name);
+    if !path.is_file() {
+        return Err("媒体文件不存在".into());
+    }
+    crate::media_server::url_for(&path)
 }
 
 /* ============================ 视频预览封面 ============================ */
@@ -1344,17 +1371,17 @@ mod tests {
 
     #[test]
     fn preview_light_check_flags_4k_high_fps_and_high_bitrate() {
+        // 1080×1920 24fps 6.3Mbps：长边超过 1280，也要转轻量代理，避免预览逐帧上传 1080p 纹理卡顿
         let hd = VideoMeta { width: 1080, height: 1920, fps: 24.0, duration: 197.83, ..Default::default() };
-        // 1080×1920 24fps 6.3Mbps：可以直接播
-        assert!(preview_source_is_light(&hd, 161_357_408));
+        assert!(!preview_source_is_light(&hd, 161_357_408));
         // 4K 即使 30fps 也要转代理
         let uhd = VideoMeta { width: 3840, height: 2160, fps: 30.0, duration: 10.0, ..Default::default() };
         assert!(!preview_source_is_light(&uhd, 10_000_000));
         // 1080p 60fps 也要转代理
         let hfr = VideoMeta { width: 1920, height: 1080, fps: 60.0, duration: 10.0, ..Default::default() };
         assert!(!preview_source_is_light(&hfr, 10_000_000));
-        // 1080p 30fps 但码率超过 16Mbps 也要转代理
-        let fat = VideoMeta { width: 1920, height: 1080, fps: 30.0, duration: 10.0, ..Default::default() };
+        // 720p 30fps 但码率超过 10Mbps 也要转代理
+        let fat = VideoMeta { width: 1280, height: 720, fps: 30.0, duration: 10.0, ..Default::default() };
         assert!(!preview_source_is_light(&fat, 25_000_000));
         // 小分辨率低码率直接播
         let lite = VideoMeta { width: 1280, height: 720, fps: 30.0, duration: 20.0, ..Default::default() };

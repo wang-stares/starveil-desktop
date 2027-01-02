@@ -290,6 +290,13 @@ export const api = {
 
   async projectPreviewUrl(projectId: string, file: string): Promise<string> {
     if (!IS_TAURI) return `/demo/${file}`;
+    // 视频 / 配乐走本机 HTTP Range 流媒体服务：WebView2 能正常预读、拖动和快速定位，
+    // 不再受 asset 协议整文件读入内存 / 单次 1MB Range 的限制。
+    try {
+      return await invoke<string>("project_media_url", { projectId, file });
+    } catch {
+      /* 旧版本后端没有 project_media_url 时退回 asset 协议 */
+    }
     const dir = await dataDir();
     const path = `${dir}/projects/${projectId}/${file}`.replace(/\\/g, "/");
     return convertFileSrc(path);
@@ -526,6 +533,11 @@ export const api = {
 
   async projectMusicUrl(project: Project): Promise<string | null> {
     if (!project.music?.file || !IS_TAURI) return null;
+    try {
+      return await invoke<string>("project_media_url", { projectId: project.id, file: project.music.file });
+    } catch {
+      /* 退回 asset 协议 */
+    }
     const dir = await dataDir();
     const path = `${dir}/projects/${project.id}/${project.music.file}`.replace(/\\/g, "/");
     return convertFileSrc(path);

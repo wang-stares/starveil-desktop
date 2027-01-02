@@ -65,9 +65,11 @@ interface SeekWish {
 
 const SEEK_EPS = 0.035;
 const SEEK_REISSUE_MS = 220;
-const PRIME_AHEAD = 4.0;
+const PRIME_AHEAD = 8.0;
 /** 播放中画面连续多久没有前进就判定为卡死，自动停播并给出可重试的错误，避免永远转圈。 */
 const PLAY_STALL_MS = 8000;
+/** 播放中主轨真实时间超过这么久没有前进才显示“缓冲中…”，避免 readyState 短暂为 2 时提示频繁闪烁。 */
+const STALL_SHOW_MS = 220;
 /** 视频元素被浏览器暂停但仍处于“想播放”状态时，隔多久尝试重新 play 一次。 */
 const PAUSED_RETRY_MS = 1500;
 
@@ -417,9 +419,10 @@ export class PreviewEngine {
       if (nextStart - t <= PRIME_AHEAD && nextStart - t > 0) {
         this.primeDeck(this.leadDeck === 0 ? 1 : 0, nextSpan, p, params, now);
       }
-      this.setBuffering(deck.readyState < 3);
       const advanced = this.emitTime(t, now);
       if (!advanced && failIfStalled()) return;
+      // 只有画面时间真的停住才提示缓冲；readyState 短暂降到 2 但时间还在推进时不打扰用户。
+      this.setBuffering(now - this.progressAt > STALL_SHOW_MS);
       return;
     }
 
@@ -435,9 +438,9 @@ export class PreviewEngine {
       return;
     }
 
-    this.setBuffering(deck.readyState < 3);
     const advanced = this.emitTime(t, now);
     if (!advanced && failIfStalled()) return;
+    this.setBuffering(now - this.progressAt > STALL_SHOW_MS);
   }
 
   /** 返回本次是否真的推进了时间（用于判断画面是否卡住不前进）。 */
@@ -488,6 +491,7 @@ export class PreviewEngine {
     this.starting = false;
     this.playing = true;
     this.playCalled = true;
+    this.progressAt = now;
     this.setBuffering(false);
     const run = this.runId;
     this.safePlay(this.leadDeck, run);
@@ -565,6 +569,7 @@ export class PreviewEngine {
     this.starting = false;
     this.playing = true;
     this.playCalled = true;
+    this.progressAt = now;
     this.applyRate(auxDeck, params, nextSpan);
     this.setAudio(auxDeck, params, 1, hasTransition ? 0 : 1);
     const run = this.runId;

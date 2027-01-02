@@ -35,9 +35,6 @@ import type { Project } from "../lib/types";
 const SPEEDS = [0.5, 1, 1.5, 2];
 /** 大屏预览内部画布的最长边：比 CSS 显示大一点保证清晰，又避免 2K/4K 面板把合成像素数翻倍。 */
 const MAX_PREVIEW_LONG = 1280;
-const RVFC_SUPPORTED =
-  typeof HTMLVideoElement !== "undefined" &&
-  typeof (HTMLVideoElement.prototype as HTMLVideoElement & { requestVideoFrameCallback?: unknown }).requestVideoFrameCallback === "function";
 
 type MediaPhase = "preparing" | "loading" | "ready" | "error";
 
@@ -71,7 +68,6 @@ export function Monitor() {
   const internal = useRef(false);
   const hasFrame = useRef(false);
   const glRef = useRef<StageGlRenderer | null>(null);
-  const frameSeqRef = useRef<[number, number]>([0, 0]);
   const overlayDirtyRef = useRef(false);
   const [rendererKind, setRendererKind] = useState<"webgl" | "canvas2d">("webgl");
   const [size, setSize] = useState({ w: 640, h: 360 });
@@ -143,35 +139,6 @@ export function Monitor() {
     return () => engine.unbind();
   }, []);
 
-  // 跟随视频真实呈现的新帧计数：播放时只在解码器交付新画面后重绘大屏，避免 60Hz 重复合成同一帧。
-  useEffect(() => {
-    if (!RVFC_SUPPORTED) return;
-    const cleanups: (() => void)[] = [];
-    const attach = (el: HTMLVideoElement | null, idx: 0 | 1) => {
-      if (!el) return;
-      type Vfc = HTMLVideoElement & {
-        requestVideoFrameCallback: (cb: () => void) => number;
-        cancelVideoFrameCallback?: (handle: number) => void;
-      };
-      const vfc = el as Vfc;
-      let stopped = false;
-      let handle = 0;
-      const onFrame = () => {
-        if (stopped) return;
-        frameSeqRef.current[idx] += 1;
-        handle = vfc.requestVideoFrameCallback(onFrame);
-      };
-      handle = vfc.requestVideoFrameCallback(onFrame);
-      cleanups.push(() => {
-        stopped = true;
-        if (handle) vfc.cancelVideoFrameCallback?.(handle);
-      });
-    };
-    attach(videoRef.current, 0);
-    attach(altVideoRef.current, 1);
-    return () => cleanups.forEach((fn) => fn());
-  }, []);
-
   // 载入各原始素材的兼容预览 URL 与缩略图
   useEffect(() => {
     let alive = true;
@@ -236,10 +203,10 @@ export function Monitor() {
     const timer = window.setTimeout(() => {
       if (useEditor.getState().project?.id !== project.id) return;
       setPhase("error");
-      setPhaseError("视频载入超时，可能是文件被其他程序占用或编码不受支持，请点“重新加载”再试");
+      setPhaseError("素材预览准备超时，可能是文件被其他程序占用或磁盘繁忙，请点“重新加载”再试");
       useEditor.getState().setPlaying(false);
       engineRef.current?.reset();
-    }, 20000);
+    }, 120000);
     return () => window.clearTimeout(timer);
   }, [phase, project.id, retryTick]);
 
@@ -546,7 +513,7 @@ export function Monitor() {
       const p2 = nowSt.project!;
       const nowT = nowSt.t;
 
-      // 配乐：循环对齐 + 淡入淡出 + 音量 + 预览倍速
+      // 配乐：只跟视频真实播放同步；主轨缓冲 / 定位时暂停配乐，避免画面停住而音乐继续跑导致音画错位。
       const m = musicRef.current;
       const musicDur = m && Number.isFinite(m.duration) ? m.duration : 0;
       if (m && musicUrl) {
@@ -554,11 +521,12 @@ export function Monitor() {
         m.volume = clamp(((p2.music?.volume ?? 80) / 100) * volume * musicGain(p2.music, nowT, totalDur), 0, 1);
         m.muted = muted;
         m.playbackRate = nowSt.speed;
-        if (nowSt.playing && musicDur > 0.1) {
+        const musicShouldPlay = nowSt.playing && engine.isPlaying() && !engine.isBuffering() && !engine.hasPendingSeek();
+        if (musicShouldPlay && musicDur > 0.1) {
           const want = ((nowT % musicDur) + musicDur) % musicDur;
           let diff = Math.abs(m.currentTime - want);
           diff = Math.min(diff, Math.abs(musicDur - diff));
-          if ((diff > 0.28 || m.ended) && m.readyState >= 1) {
+          if ((diff > 0.2 || m.ended) && m.readyState >= 1) {
             try {
               m.currentTime = want;
             } catch {
@@ -566,7 +534,7 @@ export function Monitor() {
             }
           }
           if (m.paused) void m.play().catch(() => {});
-        } else if (m.paused === false && !nowSt.playing) {
+        } else if (!m.paused) {
           m.pause();
         }
       }
@@ -597,12 +565,12 @@ export function Monitor() {
 
       const uiSel = `${nowSt.selectedCaptionId ?? ""}|${nowSt.selectedTitleId ?? ""}`;
       let key: string;
-      if (nowSt.playing && RVFC_SUPPORTED) {
-        // 播放中：画面只在解码器交付新视频帧时合成（24/30fps 素材就只合成 24/30 次/秒）；
-        // 时间线、时间码等 DOM 仍然走 rAF 60fps，不受影响。
-        const seqLead = frameSeqRef.current[roles.leadDeck];
-        const seqPrev = hasTransition && roles.prevDeck !== null ? frameSeqRef.current[roles.prevDeck] : 0;
-        key = `p|${nowSt.revision}|${roles.leadDeck}|${roles.prevDeck}|${hasTransition ? 1 : 0}|${seqLead}|${seqPrev}|${uiSel}|${cw}|${ch}`;
+      if (nowSt.playing) {
+        // 播放中按成片时间 30Hz 节拍合成：不再依赖隐藏 <video> 的 requestVideoFrameCallback
+        // （隐藏的 2×2 视频在部分 WebView2 环境里回调会变稀甚至停住，画面就比声音慢半拍）；
+        // 预览代理已限制到 30fps 以内，所以最多也就合成 30 次/秒。
+        const frameBucket = Math.floor(nowT * 30 + 0.0001);
+        key = `p|${nowSt.revision}|${roles.leadDeck}|${roles.prevDeck}|${hasTransition ? 1 : 0}|${frameBucket}|${uiSel}|${cw}|${ch}`;
       } else {
         key = `s|${nowSt.revision}|${nowT.toFixed(4)}|${roles.leadDeck}|${roles.prevDeck}|${leadEl!.currentTime.toFixed(4)}|${leadEl!.readyState}|${prevEl?.currentTime.toFixed(4) ?? ""}|${prevEl?.readyState ?? ""}|${uiSel}|${cw}|${ch}`;
       }
@@ -750,8 +718,8 @@ export function Monitor() {
 
   const loadingText =
     phase === "preparing"
-      ? "正在准备流畅预览（高清或特殊编码素材仅首次自动优化，之后秒开）…"
-      : "正在载入视频…";
+      ? "正在准备流畅预览（首次打开会自动生成轻量代理，之后秒开）…"
+      : "正在准备素材预览（首次打开会自动生成轻量代理，之后秒开）…";
 
   return (
     <div className={`monitor ${fullscreen ? "is-fullscreen" : ""}`}>
